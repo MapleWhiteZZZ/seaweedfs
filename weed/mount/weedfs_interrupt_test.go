@@ -249,3 +249,44 @@ func TestInterruptedRequestEndsAfterTheGrace(t *testing.T) {
 		}
 	}
 }
+
+// stuckLockFiler answers no call for a lock.
+type stuckLockFiler struct {
+	*hardLinkFiler
+	asked chan struct{}
+}
+
+func (f *stuckLockFiler) PosixLock(ctx context.Context, _ *filer_pb.PosixLockRequest) (*filer_pb.PosixLockResponse, error) {
+	close(f.asked)
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// A call for a lock that the filer does not answer ends with EINTR once its
+// program was interrupted, as the wait for a lock does.
+func TestStuckLockCallEndsInterrupted(t *testing.T) {
+	endInterrupted(t, 0)
+	for name, request := range map[string]func(wfs *WFS, cancel <-chan struct{}, in *fuse.LkIn) fuse.Status{
+		"asked for": func(wfs *WFS, cancel <-chan struct{}, in *fuse.LkIn) fuse.Status {
+			return wfs.routedGetLk(cancel, in, &fuse.LkOut{})
+		},
+		"tried": (*WFS).routedSetLk,
+	} {
+		t.Run(name, func(t *testing.T) {
+			wfs, store, _, inode := openPeerUnlinkTestFile(t)
+			wfs.posixHint, wfs.posixOwn = newPosixLockHint(), posixlock.NewManager()
+			fake := &stuckLockFiler{hardLinkFiler: store, asked: make(chan struct{})}
+			startFakeFiler(t, wfs, fake)
+			in := &fuse.LkIn{InHeader: rootCaller(), Owner: 7, Lk: fuse.FileLock{End: 99, Typ: f_WRLCK, Pid: 7}}
+			in.NodeId = inode
+			cancel := make(chan struct{})
+			go func() {
+				<-fake.asked
+				close(cancel)
+			}()
+			if got := request(wfs, cancel, in); got != fuse.EINTR {
+				t.Errorf("%v, want EINTR", got)
+			}
+		})
+	}
+}

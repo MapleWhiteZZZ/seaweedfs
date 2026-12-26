@@ -151,6 +151,15 @@ func (wfs *WFS) callPosixLock(ctx context.Context, key string, op filer_pb.Posix
 	return resp, err
 }
 
+// posixLockCallStatus answers a failed lock call: EINTR once its request was
+// interrupted and given up on, else EIO.
+func posixLockCallStatus(ctx context.Context) fuse.Status {
+	if ctx.Err() != nil {
+		return fuse.EINTR
+	}
+	return fuse.EIO
+}
+
 func (wfs *WFS) routedGetLk(cancel <-chan struct{}, in *fuse.LkIn, out *fuse.LkOut) fuse.Status {
 	key, ok := wfs.posixLockKeyForInode(in.NodeId)
 	if !ok {
@@ -161,7 +170,7 @@ func (wfs *WFS) routedGetLk(cancel <-chan struct{}, in *fuse.LkIn, out *fuse.LkO
 	resp, err := wfs.callPosixLock(ctx, key, filer_pb.PosixLockOp_GET_LK, wfs.posixRangeFromLkIn(in))
 	if err != nil {
 		glog.Warningf("routed GetLk %s: %v", key, err)
-		return fuse.EIO
+		return posixLockCallStatus(ctx)
 	}
 	if resp.GetHasConflict() {
 		c := resp.GetConflict()
@@ -187,7 +196,7 @@ func (wfs *WFS) routedSetLk(cancel <-chan struct{}, in *fuse.LkIn) fuse.Status {
 	resp, err := wfs.callPosixLock(ctx, key, filer_pb.PosixLockOp_TRY_LOCK, lk)
 	if err != nil {
 		glog.Warningf("routed SetLk %s: %v", key, err)
-		return fuse.EIO
+		return posixLockCallStatus(ctx)
 	}
 	if !resp.GetGranted() {
 		return fuse.EAGAIN
