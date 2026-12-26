@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"net/url"
@@ -607,13 +608,19 @@ func entryMatchesServerSideWholeFileCopy(copyRequest wholeFileServerCopyRequest,
 }
 
 // storedInterruptedCopy reports whether stored, which refused a flush of the
-// handle over base, is the copy into its file that a signal had ended: the filer
-// was storing it already. It copies only into an empty file, and gives each
-// chunk the time of the source's. A peer that wrote as much did so at another
-// time. A source with manifests is not told apart, as their copies have no time.
+// handle over base (in filer ids), is the copy into its file that a signal had
+// ended: the filer was storing it already. It copies only into an empty file,
+// keeps the file's own metadata, and gives each chunk the time of the source's.
+// A peer that wrote as much did so at another time, and one that changed the
+// metadata since is merged as any other. A source with manifests is not told
+// apart, as their copies have no time.
 func (fh *FileHandle) storedInterruptedCopy(base, stored *filer_pb.Entry) bool {
 	ended := fh.interruptedCopy
+	a, b := base.GetAttributes(), stored.GetAttributes()
 	return ended != nil && filer.FileSize(base) == 0 && entryMatchesServerSideWholeFileCopy(ended.request, stored) &&
+		b.GetFileMode() == a.GetFileMode() && b.GetUid() == a.GetUid() && b.GetGid() == a.GetGid() && b.GetCrtime() == a.GetCrtime() &&
+		maps.EqualFunc(stored.Extended, base.Extended, bytes.Equal) &&
+		bytes.Equal(stored.HardLinkId, base.HardLinkId) && stored.HardLinkCounter == base.HardLinkCounter &&
 		bytes.Equal(ended.source.GetContent(), stored.GetContent()) &&
 		slices.EqualFunc(ended.source.GetChunks(), stored.GetChunks(), func(a, b *filer_pb.FileChunk) bool {
 			return !a.IsChunkManifest && a.Offset == b.Offset && a.Size == b.Size && a.ETag == b.ETag && a.ModifiedTsNs == b.ModifiedTsNs

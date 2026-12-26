@@ -572,6 +572,9 @@ func TestFlushAfterAnInterruptedCopy(t *testing.T) {
 		e.Content = []byte(content)
 		return e
 	}
+	chmodded, xattred := proto.Clone(copied).(*filer_pb.Entry), proto.Clone(copied).(*filer_pb.Entry)
+	chmodded.Attributes.FileMode = 0600
+	xattred.Extended = map[string][]byte{"xattr-user.note": []byte("x")}
 	for _, tc := range []struct {
 		name      string
 		source    *filer_pb.Entry
@@ -585,6 +588,8 @@ func TestFlushAfterAnInterruptedCopy(t *testing.T) {
 		{"a peer wrote as much", source, true, nil, written, fuse.EIO},
 		{"a peer wrote as much inside the entry", inline("abc"), true, nil, inline("xyz"), fuse.EIO},
 		{"the file had content since", source, true, flushConditionEntry(1), copied, fuse.EIO},
+		{"a peer changed the mode since", source, true, nil, chmodded, fuse.EIO},
+		{"a peer set an xattr since", source, true, nil, xattred, fuse.EIO},
 		{"nothing was interrupted", source, false, nil, copied, fuse.EIO},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
