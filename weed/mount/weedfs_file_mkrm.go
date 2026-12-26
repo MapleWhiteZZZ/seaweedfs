@@ -459,6 +459,7 @@ func (wfs *WFS) Unlink(cancel <-chan struct{}, header *fuse.InHeader, name strin
 		glog.V(0).Infof("remove %s: %v", entryFullPath, err)
 		return fuse.EIO
 	}
+	wfs.noteAnswer(resp)
 	if !isHardLink || !wfs.keepOtherName(openHandle, entryFullPath, entry.HardLinkId) {
 		// By the filer's count, not the cached one: a peer may have linked the
 		// file since.

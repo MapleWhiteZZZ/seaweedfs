@@ -152,9 +152,11 @@ func (wfs *WFS) noteTakenName(fh *FileHandle, path util.FullPath) {
 	wfs.dropNameLease(fh)
 }
 
-// noteAnswer learns from the filer's answer to a create whether its answers carry
-// the event of the change, see answersTell.
-func (wfs *WFS) noteAnswer(resp *filer_pb.CreateEntryResponse) {
+// noteAnswer learns from the filer's answer to a create or a delete whether its
+// answers carry the event of the change, see answersTell.
+func (wfs *WFS) noteAnswer(resp interface {
+	GetMetadataEvent() *filer_pb.SubscribeMetadataResponse
+}) {
 	if resp.GetMetadataEvent() != nil {
 		wfs.answersTell.Store(true)
 	}

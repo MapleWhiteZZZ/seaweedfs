@@ -443,6 +443,18 @@ func TestAnswerToAnExclusiveCreateTells(t *testing.T) {
 	}
 }
 
+// The answer to a delete tells it as well.
+func TestAnswerToADeleteTells(t *testing.T) {
+	wfs, _, _, _ := openPeerUnlinkTestFile(t)
+	if wfs.answersTell.Load() {
+		t.Fatal("the filer has answered nothing yet")
+	}
+	unlinkInRoot(t, wfs, "tmp")
+	if !wfs.answersTell.Load() {
+		t.Error("the answer carried an event")
+	}
+}
+
 // What the filer has at a name that a rename is about to replace tells whether
 // another client took it from the file that is open here. When the filer cannot
 // say, the rename goes by what is known here.

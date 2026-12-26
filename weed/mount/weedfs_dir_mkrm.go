@@ -228,6 +228,7 @@ func (wfs *WFS) Rmdir(cancel <-chan struct{}, header *fuse.InHeader, name string
 		// a directory someone else removed.
 		return fuse.EIO
 	}
+	wfs.noteAnswer(resp)
 
 	event := metadataDeleteEvent(string(dirFullPath), name, true)
 	if resp != nil && resp.MetadataEvent != nil {
