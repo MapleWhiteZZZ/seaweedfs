@@ -4,6 +4,7 @@ package mount
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
@@ -80,6 +81,39 @@ func TestFlushOfRewrittenChunksWhoseAnswerWasLost(t *testing.T) {
 				t.Errorf("the stored size is %d, the open file's %d", size, fh.GetEntry().GetEntry().Attributes.FileSize)
 			}
 		})
+	}
+}
+
+// The filer refuses a resend over the rewrite a lost answer stored, and then
+// stalls. The refusal was over the handle's own entry: its writeback content
+// stays pending for a later flush.
+func TestFlushOfRewriteWhoseMergedResendStalls(t *testing.T) {
+	fake := newLostCreateFiler(nil)
+	wfs, fh := newLostCreate(t, fake, []*filer_pb.FileChunk{lostCreateChunk(1), lostCreateChunk(2)}, nil)
+	if code := wfs.doFlush(context.Background(), fh, 0, 0, false, 0); code != fuse.OK {
+		t.Fatalf("first flush: %v", code)
+	}
+	rewriteChunks(fh, 50, 200)
+	wfs.option.WritebackCache = true
+	fh.writebackContentError = new(atomic.Bool)
+	fh.dirtyContent = true
+	var lost atomic.Bool
+	fake.afterLost = func(*lostCreateFiler) { lost.Store(true) }
+	fake.afterLookup = func(s *lostCreateFiler) {
+		if lost.Load() {
+			s.stalled.Store(true)
+		}
+	}
+	fake.lose.Store(1)
+	if code := wfs.doFlush(context.Background(), fh, 0, 0, false, metadataFlushTimeout/20); code == fuse.OK {
+		t.Fatal("the flush succeeded with the filer stalled")
+	}
+	if !lost.Load() {
+		t.Fatal("the rewrite was not stored")
+	}
+	wantChunks(t, "the filer", fake.stored(), 50)
+	if fh.writebackContentError.Load() {
+		t.Error("the writeback content was abandoned after a refusal over the handle's own rewrite")
 	}
 }
 

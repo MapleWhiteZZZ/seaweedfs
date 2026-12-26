@@ -860,8 +860,8 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 		unfoldedLocal := fold.unfold(local)
 		if mark.rewrote && mark.storedRewrite(fold.unfold(stored), fold.unfold(sent)) {
 			// Not a peer's change, which the rewrite must not go over, but the
-			// rewrite itself, its answer lost.
-			mark.rewrote = false
+			// rewrite itself, its answer lost: the refusal was over it.
+			mark.rewrote, publication.refused = false, false
 		}
 		next, ok := wfs.mergeOwnContent(fold.unfold(stored), base, unfoldedLocal, fold.unfold(sent), mark)
 		if !ok && sameContentFile(stored, base) {
@@ -872,7 +872,7 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 				// is compared whole: unfoldOwn drops a peer's cut of a chunk
 				// the handle sent.
 				if all := wfs.expandStoredManifests(ctx, path, mark.unfold(fold.unfold(stored)), base, unfoldedLocal); all != nil && mark.storedRewrite(all, fold.unfold(sent)) {
-					mark.rewrote, expanded = false, all
+					mark.rewrote, publication.refused, expanded = false, false, all
 				}
 			}
 			if expanded == nil {
