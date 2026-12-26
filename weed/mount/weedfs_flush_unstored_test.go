@@ -107,6 +107,11 @@ func (r *partlyStored) write(offset int64, value byte, size int) {
 	require.EqualValues(r, size, n)
 }
 
+func (r *partlyStored) allocate(size uint64) {
+	r.Helper()
+	require.Equal(r, fuse.OK, r.wfs.Fallocate(nil, &fuse.FallocateIn{InHeader: fuse.InHeader{NodeId: 42}, Fh: uint64(r.fh.fh), Length: size}))
+}
+
 func (r *partlyStored) truncate(size uint64) {
 	r.Helper()
 	in := &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{InHeader: fuse.InHeader{NodeId: 42}, Valid: fuse.FATTR_SIZE | fuse.FATTR_FH, Fh: uint64(r.fh.fh), Size: size}}
@@ -339,23 +344,29 @@ func TestRefusedPeriodicFlushPastAHoleKeepsTheAppendPath(t *testing.T) {
 	r.release()
 }
 
-// An fsync stores the size a truncate gave the file before it, also when a
-// write that lands while it flushes the pages is in no chunk yet.
+// An fsync stores the size a truncate or fallocate gave the file before it,
+// also when a write that lands while it flushes the pages is in no chunk yet.
 func TestFsyncStoresAGrowthBeforeARacingWrite(t *testing.T) {
 	for _, c := range []struct {
 		name     string
 		at       int64
 		periodic bool
+		allocate bool
 	}{
-		{"2048", 2048, false},
-		{"3900", 3900, false},
-		{"3950", 3950, false},
-		{"after a periodic flush without it", 2048, true},
+		{"2048", 2048, false, false},
+		{"3900", 3900, false, false},
+		{"3950", 3950, false, false},
+		{"after a periodic flush without it", 2048, true, false},
+		{"fallocate", 2048, false, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			r := openPartlyStored(t, "", []int64{1024}, nil, true)
 			sealed := sealedAt(r.fh, 1024)
-			r.truncate(4000)
+			if c.allocate {
+				r.allocate(4000)
+			} else {
+				r.truncate(4000)
+			}
 			r.write(1024, 'a', 100)
 			if c.periodic {
 				require.Equal(t, strings.Repeat("O", 1024), r.flushPeriodically())

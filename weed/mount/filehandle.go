@@ -667,7 +667,8 @@ func (fh *FileHandle) noteTruncate(size uint64) {
 	fh.growth.cut(int64(size))
 }
 
-// noteGrow records a truncate that grew the file to size over the current base.
+// noteGrow records a truncate or fallocate that grew the file to size over the
+// current base.
 func (fh *FileHandle) noteGrow(size uint64) {
 	fh.markBase(func(m *baseMark) { m.grew = true })
 	fh.growth.grow(int64(size))

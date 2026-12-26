@@ -31,9 +31,9 @@ type contentPublication struct {
 	mayStore bool
 }
 
-// fileGrowth is the size a truncate grew a handle's file to, cut each time the
-// file got shorter since. The file is no shorter: past what its chunks hold, it
-// reads zeros up to there.
+// fileGrowth is the size a truncate or fallocate grew a handle's file to, cut
+// each time the file got shorter since. The file is no shorter: past what its
+// chunks hold, it reads zeros up to there.
 type fileGrowth struct {
 	sync.Mutex
 	to    int64
