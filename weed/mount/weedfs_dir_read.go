@@ -386,6 +386,9 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 				dh.entryStream = append(dh.entryStream, entry)
 				return true, nil
 			})
+			if errors.Is(loadErr, meta_cache.ErrDirectoryNotCached) {
+				return wfs.readDirectoryDirect(ctx, input, out, dh, dirPath, processEachEntryFn)
+			}
 			dh.lastListedName = storeLastName
 			if loadErr != nil {
 				return dirReadStatus(ctx, loadErr, "list meta cache: %v", loadErr)
@@ -469,6 +472,9 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 				}
 				return true, nil
 			})
+			if errors.Is(loadErr, meta_cache.ErrDirectoryNotCached) {
+				return wfs.readDirectoryDirect(ctx, &resumed, out, dh, dirPath, processEachEntryFn)
+			}
 			if loadErr != nil {
 				return dirReadStatus(ctx, loadErr, "list meta cache: %v", loadErr)
 			}

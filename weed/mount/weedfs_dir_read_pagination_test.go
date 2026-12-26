@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -434,6 +435,12 @@ func TestReadDirHandOverToTheFilerMidWalkSendsEachNameOnce(t *testing.T) {
 // listing order without "." and "..".
 func listWholeDirectory(t *testing.T, wfs *WFS, dir util.FullPath, sinkLimit int, afterReply func(reply int)) []string {
 	t.Helper()
+	return listDirectoryFrom(t, wfs, dir, 0, sinkLimit, afterReply)
+}
+
+// listDirectoryFrom is listWholeDirectory for a handle that starts at offset.
+func listDirectoryFrom(t *testing.T, wfs *WFS, dir util.FullPath, offset uint64, sinkLimit int, afterReply func(reply int)) []string {
+	t.Helper()
 	dirInode, found := wfs.inodeToPath.GetInode(dir)
 	if !found {
 		t.Fatalf("no inode for %s", dir)
@@ -442,7 +449,6 @@ func listWholeDirectory(t *testing.T, wfs *WFS, dir util.FullPath, sinkLimit int
 	defer wfs.ReleaseDirectoryHandle(dhid)
 
 	sink := &pagingSink{limit: sinkLimit}
-	var offset uint64
 	for reply := 0; reply < 100000; reply++ {
 		sink.round = 0
 		before := len(sink.names)
@@ -628,6 +634,82 @@ func TestReadDirHandOverOnOvergrownSectionSendsEachNameOnce(t *testing.T) {
 		}
 	})
 	requireListing(t, got, filerNames)
+}
+
+// droppingFilerServer lets the cached listing go when it is asked to list.
+type droppingFilerServer struct {
+	listingFilerServer
+	once sync.Once
+	drop func()
+}
+
+func (s *droppingFilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
+	s.once.Do(s.drop)
+	return s.listingFilerServer.ListEntries(req, stream)
+}
+
+// A request finds the directory cached and first refreshes a part of the listing
+// that many changes have made stale. Meanwhile the cached listing expires and is
+// wiped, for another program that lists the directory. The end of the empty
+// cache was taken for the end of the directory, and names were missing.
+func TestReadDirOfAListingDroppedMeanwhile(t *testing.T) {
+	ctx := context.Background()
+	dir := util.FullPath("/d")
+	var names []string
+	for i := 0; i < 2000; i++ {
+		names = append(names, fmt.Sprintf("f%05d", i))
+	}
+	for _, tc := range []struct {
+		name    string
+		first   int // the handle starts at this name
+		replies int // before the listing goes
+	}{
+		{"before the first reply", 0, 0},
+		{"between two replies", 0, 3},
+		{"for a handle that starts in the middle", 500, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs := newPagingWFS(t, dir, names, 0)
+			startFakeFiler(t, wfs, &droppingFilerServer{listingFilerServer: listingFilerServer{names: names}, drop: func() {
+				wfs.purgeDirectoryCache(dir)
+				waitUntil(t, "the cached listing to go", func() bool { return !wfs.metaCache.IsDirectoryCached(dir) })
+			}})
+			// One section over the directory, as a build of it leaves.
+			if err := wfs.metaCache.BeginDirectoryBuild(ctx, dir); err != nil {
+				t.Fatalf("begin build: %v", err)
+			}
+			if err := wfs.metaCache.CompleteDirectoryBuild(ctx, dir, 1000, nil); err != nil {
+				t.Fatalf("complete build: %v", err)
+			}
+			makeStale := func() {
+				for i := range 64 {
+					resp := &filer_pb.SubscribeMetadataResponse{
+						Directory: string(dir),
+						EventNotification: &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{
+							Name:       names[len(names)-1-i],
+							Attributes: &filer_pb.FuseAttributes{Crtime: 1, Mtime: 1, FileMode: 0o100644, FileSize: 1},
+						}},
+						TsNs: 2000 + int64(i),
+					}
+					if err := wfs.metaCache.ApplyMetadataResponse(ctx, resp, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
+						t.Fatalf("apply: %v", err)
+					}
+				}
+			}
+			if tc.replies == 0 {
+				makeStale()
+			}
+			from := uint64(0)
+			if tc.first > 0 {
+				from = directoryStreamBaseOffset + uint64(tc.first)
+			}
+			requireListing(t, listDirectoryFrom(t, wfs, dir, from, 64, func(reply int) {
+				if reply+1 == tc.replies {
+					makeStale()
+				}
+			}), names[tc.first:])
+		})
+	}
 }
 
 // countingListingFilerServer counts the listings it serves.
