@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -343,21 +342,49 @@ func TestRefusedPeriodicFlushPastAHoleKeepsTheAppendPath(t *testing.T) {
 // An fsync stores the size a truncate gave the file before it, also when a
 // write that lands while it flushes the pages is in no chunk yet.
 func TestFsyncStoresAGrowthBeforeARacingWrite(t *testing.T) {
-	for _, at := range []int64{2048, 3900, 3950} {
-		t.Run(fmt.Sprint(at), func(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		at       int64
+		periodic bool
+	}{
+		{"2048", 2048, false},
+		{"3900", 3900, false},
+		{"3950", 3950, false},
+		{"after a periodic flush without it", 2048, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
 			r := openPartlyStored(t, "", []int64{1024}, nil, true)
 			sealed := sealedAt(r.fh, 1024)
 			r.truncate(4000)
 			r.write(1024, 'a', 100)
+			if c.periodic {
+				require.Equal(t, strings.Repeat("O", 1024), r.flushPeriodically())
+			}
 			synced := make(chan fuse.Status)
 			go func() { synced <- r.wfs.doFlush(context.Background(), r.fh, 1000, 20, false, 0) }()
 			<-sealed
-			r.write(at, 'b', 100)
+			r.write(c.at, 'b', 100)
 			r.release()
 			require.Equal(t, fuse.OK, <-synced)
 			require.Equal(t, strings.Repeat("O", 1024)+strings.Repeat("a", 100)+strings.Repeat("\x00", 4000-1124), r.stored())
 		})
 	}
+}
+
+// So does its retry, after a write that landed while it waited.
+func TestFsyncRetryStoresAGrowthBeforeARacingWrite(t *testing.T) {
+	r := openPartlyStored(t, "", nil, nil, true)
+	r.truncate(4000)
+	r.write(1024, 'a', 100)
+	r.peer.mu.Lock()
+	r.peer.failing = 1
+	r.peer.mu.Unlock()
+	oldSleep, waited := metadataFlushSleep, false
+	metadataFlushSleep = func(context.Context, time.Duration) { waited = true; r.write(2048, 'b', 100) }
+	t.Cleanup(func() { metadataFlushSleep = oldSleep })
+	require.Equal(t, fuse.OK, r.wfs.doFlush(context.Background(), r.fh, 1000, 20, false, 0))
+	require.True(t, waited)
+	require.Equal(t, strings.Repeat("O", 1024)+strings.Repeat("a", 100)+strings.Repeat("\x00", 4000-1124), r.stored())
 }
 
 // So does the fsync of a create that no flush has published yet.

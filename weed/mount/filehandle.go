@@ -108,6 +108,8 @@ type FileHandle struct {
 	// leftOutTsNs is the time of the latest chunk that the last periodic flush
 	// left out, see flushFileMetadata. Under the handle lock.
 	leftOutTsNs int64
+	// growth is the size the file was grown to, see fileGrowth.
+	growth fileGrowth
 
 	// pageWrites counts the pages added to dirtyPages, under the handle lock.
 	pageWrites atomic.Uint64
@@ -256,6 +258,7 @@ func (fh *FileHandle) SetEntry(entry *filer_pb.Entry) {
 		fh.writeAfterTsNs.Store(max(fh.writeAfterTsNs.Load(), filer.LatestModifiedTsNs(entry.Chunks)))
 		fileSize := filer.FileSize(entry)
 		entry.Attributes.FileSize = fileSize
+		fh.growth.cut(int64(fileSize))
 		if fh.entryChunkGroup != nil {
 			_ = fh.entryChunkGroup.Close()
 		}
@@ -344,6 +347,7 @@ func (fh *FileHandle) rebaseEntry(merged, sent *filer_pb.Entry) {
 			}
 		}
 		e.Attributes, e.Extended, e.Content, e.Chunks = final.Attributes, final.Extended, final.Content, final.Chunks
+		fh.growth.cut(int64(e.GetAttributes().GetFileSize()))
 		// The merge published the stored link id and count, which a peer's
 		// link or unlink moved; kept as they were, the next flush would store
 		// the old ones.
@@ -495,14 +499,14 @@ func mergeKeepsBuffered(merged, local *filer_pb.Entry) bool {
 }
 
 // baseMark records what the handle did over base that its entry does not
-// show: the lowest size a truncate set (-1 for none), the size a truncate grew
-// the file to (cut by any later truncate), a whole-file rewrite of its chunks, and what the flushes that failed
+// show: the lowest size a truncate set (-1 for none), a truncate that grew the
+// file, a whole-file rewrite of its chunks, and what the flushes that failed
 // over base sent where the filer may have stored one (committed with its
 // answer lost).
 type baseMark struct {
 	base        *filer_pb.Entry
 	truncatedTo int64
-	grewTo      int64
+	grew        bool
 	rewrote     bool
 	folds       []*chunkFold
 	sent        *sentChunks
@@ -659,13 +663,14 @@ func (fh *FileHandle) noteTruncate(size uint64) {
 		if m.truncatedTo < 0 || int64(size) < m.truncatedTo {
 			m.truncatedTo = int64(size)
 		}
-		m.grewTo = min(m.grewTo, int64(size))
 	})
+	fh.growth.cut(int64(size))
 }
 
 // noteGrow records a truncate that grew the file to size over the current base.
 func (fh *FileHandle) noteGrow(size uint64) {
-	fh.markBase(func(m *baseMark) { m.grewTo = int64(size) })
+	fh.markBase(func(m *baseMark) { m.grew = true })
+	fh.growth.grow(int64(size))
 }
 
 // noteRewrite records that the handle's chunks were rewritten from its view

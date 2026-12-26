@@ -35,7 +35,7 @@ import (
 //	contentType                 crosses: the mime the next flush stamps.
 //	sinceBase                   crosses its scalars (truncatedTo, rewrote) when it still marks the
 //	                            current base; empty of failed-flush folds, sent chunks and sent
-//	                            entries. grewTo does not cross: a truncate makes the handle dirty,
+//	                            entries. grew does not cross: a truncate makes the handle dirty,
 //	                            and a dirty handle does not cross (an unlinked file's never flushes).
 //	sseStage, sseWriteErr       empty: local encrypted pages and failed sequences cannot cross.
 //	sseCreate                   empty: only the creator knows the exact revision it can roll back.
@@ -64,6 +64,7 @@ import (
 //	                            be saved, so a flush after it has nothing to wait for.
 //	takenOver                   rebuilt: set on import.
 //	leftOutTsNs                 dropped: a handle with data left to upload does not cross.
+//	growth                      dropped: a handle that grew its file is dirty, and does not cross.
 
 // handoverBlocker returns why fh cannot cross, or "". The caller holds fh's
 // lock.

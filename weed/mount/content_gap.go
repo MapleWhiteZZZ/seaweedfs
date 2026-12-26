@@ -6,6 +6,7 @@ import (
 	"math"
 	"slices"
 	"sort"
+	"sync"
 	"sync/atomic"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -20,14 +21,52 @@ type contentPublication struct {
 	// writes is the handle's pageWrites before its pages were flushed. A
 	// later write is not in the published chunks, so it keeps the handle dirty.
 	writes uint64
-	// mark is the handle's when its pages were flushed. While it stays, no
-	// truncate has changed its size.
-	mark *baseMark
+	// grown is the size the file was grown to when its pages were flushed,
+	// cut each time the file got shorter since: see fileGrowth.owe.
+	grown atomic.Int64
 	// deferred is a close's flush after it returned, which skips the name
 	// of a handle a rename left marked.
 	deferred bool
 	// mayStore: a send whose answer was lost may have stored the entry.
 	mayStore bool
+}
+
+// fileGrowth is the size a truncate grew a handle's file to, cut each time the
+// file got shorter since. The file is no shorter: past what its chunks hold, it
+// reads zeros up to there.
+type fileGrowth struct {
+	sync.Mutex
+	to    int64
+	owing []*contentPublication
+}
+
+func (g *fileGrowth) grow(size int64) {
+	g.Lock()
+	defer g.Unlock()
+	g.to = size
+}
+
+func (g *fileGrowth) cut(size int64) {
+	g.Lock()
+	defer g.Unlock()
+	g.to = min(g.to, size)
+	for _, p := range g.owing {
+		p.grown.Store(min(p.grown.Load(), size))
+	}
+}
+
+// owe has p owe the growth until done: it publishes the file no shorter,
+// through retries and base changes, unless the file gets shorter since.
+func (g *fileGrowth) owe(p *contentPublication) (done func()) {
+	g.Lock()
+	defer g.Unlock()
+	p.grown.Store(g.to)
+	g.owing = append(g.owing, p)
+	return func() {
+		g.Lock()
+		defer g.Unlock()
+		g.owing = slices.DeleteFunc(g.owing, func(o *contentPublication) bool { return o == p })
+	}
 }
 
 func (p *contentPublication) retire(err error) {

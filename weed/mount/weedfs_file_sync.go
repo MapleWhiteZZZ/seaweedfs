@@ -268,7 +268,7 @@ func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, al
 	cut := overQuotaCutFrom(ctx)
 	isOverQuota := cut == nil && wfs.IsOverQuotaWithUncommitted()
 	if cut == nil && !isOverQuota {
-		publication.mark = fh.sinceBase.Load()
+		defer fh.growth.owe(publication)()
 		if err := fh.dirtyPages.FlushData(); err != nil {
 			glog.Errorf("%v doFlush: %v", fileFullPath, err)
 			return writeErrorToFuseStatus(err)
@@ -666,12 +666,9 @@ func (wfs *WFS) flushMetadataThrough(ctx context.Context, fh *FileHandle, dir, n
 	unstored := fh.unstoredRanges()
 	var requestEntry *filer_pb.Entry
 	fh.UpdateEntry(func(e *filer_pb.Entry) { requestEntry = proto.Clone(e).(*filer_pb.Entry) })
-	// A write since then went over bytes that read as they were, also where a
-	// truncate before it grew the file.
-	from := int64(filer.TotalSize(snapshot))
-	if m := publication.mark; m != nil && m == fh.sinceBase.Load() && m.base == fh.baseEntry.Load() {
-		from = max(from, m.grewTo)
-	}
+	// A write since then went over bytes that read as they were, also where
+	// the file grew before it.
+	from := max(int64(filer.TotalSize(snapshot)), publication.grown.Load())
 	endEntryAt(requestEntry, fh.storedEnd(unstored, requestEntry.Chunks, from))
 	request := &filer_pb.CreateEntryRequest{
 		Directory:                string(dir),
