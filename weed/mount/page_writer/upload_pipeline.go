@@ -399,6 +399,26 @@ func (up *UploadPipeline) HasPendingUploads() bool {
 	return len(up.writableChunks) > 0 || atomic.LoadInt32(&up.uploaderCount) > 0
 }
 
+// EachUnstored calls fn for every range of the file that was written to the
+// pipeline and whose upload has not ended. fn must not use the pipeline.
+func (up *UploadPipeline) EachUnstored(fn func(start, stop int64)) {
+	up.chunksLock.Lock()
+	defer up.chunksLock.Unlock()
+	each := func(chunk PageChunk) {
+		for _, r := range chunk.writtenRanges() {
+			fn(r.start, r.stop)
+		}
+	}
+	for _, chunk := range up.writableChunks {
+		each(chunk)
+	}
+	for _, sealed := range up.sealedChunks {
+		for _, sealedChunk := range sealed {
+			each(sealedChunk.chunk)
+		}
+	}
+}
+
 func (up *UploadPipeline) flushChunks() {
 	up.chunksLock.Lock()
 	defer up.chunksLock.Unlock()

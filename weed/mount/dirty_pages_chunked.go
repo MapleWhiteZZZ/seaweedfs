@@ -146,6 +146,20 @@ func (pages *ChunkedDirtyPages) HasLostUploads() bool {
 	return len(pages.lostRanges) > 0
 }
 
+// EachUnstored asks the pipeline first: a failed upload records its range before
+// its chunk leaves there.
+func (pages *ChunkedDirtyPages) EachUnstored(fn func(start, stop int64)) {
+	if !pages.hasWrites {
+		return
+	}
+	pages.uploadPipeline.EachUnstored(fn)
+	pages.lastErrLock.Lock()
+	defer pages.lastErrLock.Unlock()
+	for _, lost := range pages.lostRanges {
+		fn(lost.start, lost.stop)
+	}
+}
+
 // lostDataError returns the error for a read of [start, stop) when the range
 // holds bytes a failed upload dropped, or nil.
 func (pages *ChunkedDirtyPages) lostDataError(start, stop int64) error {

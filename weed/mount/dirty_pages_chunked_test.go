@@ -235,6 +235,12 @@ func TestChunkedDirtyPagesLostRangesAreMergedAndBounded(t *testing.T) {
 		t.Fatalf("lost ranges = %v, want %v", pages.lostRanges, want)
 	}
 
+	var unstored []lostRange
+	pages.EachUnstored(func(start, stop int64) { unstored = append(unstored, lostRange{start, stop}) })
+	if !slices.Equal(unstored, pages.lostRanges) {
+		t.Fatalf("unstored = %v, want the lost ranges %v", unstored, pages.lostRanges)
+	}
+
 	const intervals = 3 * maxLostRanges
 	for i := int64(0); i < intervals; i++ {
 		pages.addLostRange(1000+i*10, 1005+i*10)

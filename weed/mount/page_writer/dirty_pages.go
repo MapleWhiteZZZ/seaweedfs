@@ -8,6 +8,9 @@ type DirtyPages interface {
 	// HasLostUploads reports whether a failed upload dropped written data, which
 	// is then neither pending nor in the file's chunks.
 	HasLostUploads() bool
+	// EachUnstored calls fn for every written range that may be in none of the
+	// file's chunks: still pending, or dropped by a failed upload.
+	EachUnstored(fn func(start, stop int64))
 	// ReadDirtyDataAt fails, with an error that matches ErrDirtyDataUnreadable,
 	// when the range holds written bytes that cannot be read back or that a
 	// failed upload dropped.

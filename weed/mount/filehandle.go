@@ -105,6 +105,10 @@ type FileHandle struct {
 	// its directory, when its flushes wait for that: see awaitDirSaved.
 	dirSaved atomic.Value // <-chan struct{}
 
+	// leftOutTsNs is the time of the latest chunk that the last periodic flush
+	// left out, see flushFileMetadata. Under the handle lock.
+	leftOutTsNs int64
+
 	// pageWrites counts the pages added to dirtyPages, under the handle lock.
 	pageWrites atomic.Uint64
 	// givenUp counts the appends that gave their bytes up unstored, before they do.

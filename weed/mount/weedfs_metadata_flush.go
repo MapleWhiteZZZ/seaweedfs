@@ -119,6 +119,11 @@ func (wfs *WFS) forEachOpenHandle(dirtyOnly bool, fn func(fh *FileHandle)) {
 // flushing dirty pages from memory. This updates chunk references in the filer
 // so volume.fsck can see them, while keeping data in the write buffer.
 //
+// A reader elsewhere gets no zeros for that data: the entry ends before the
+// first of it, and chunks that come after are left out. Not twice though, as
+// with a file that is written in several places at once: volume.fsck takes a
+// chunk for an orphan if nothing names it for long.
+//
 // When -dlm is enabled, the distributed lock is already held by the FileHandle
 // from open-for-write through close, so no additional distributed lock is
 // needed here. The local locks below serialize within this mount: like a
@@ -156,6 +161,15 @@ func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 		}
 	}
 
+	if err := fh.storeInlineContent(); err != nil {
+		return fmt.Errorf("store the inline content of %s: %w", fileFullPath, err)
+	}
+
+	unstored := fh.unstoredRanges()
+	if fh.dirtyPages.HasLostUploads() {
+		return nil // the bytes are gone, and every flush of the handle fails
+	}
+
 	// Snapshot the current chunk list. Async uploader goroutines call
 	// entry.AppendChunks while we run CompactFileChunks / MaybeManifestize
 	// below — those steps can take seconds (manifest upload is a round trip).
@@ -163,20 +177,33 @@ func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 	// land after the snapshot back in once we reassign entry.Chunks; without
 	// that, the naked overwrite below clobbers them and the file ends up
 	// missing chunk references for data the volumes already store.
-	var snapshotChunks []*filer_pb.FileChunk
+	var snapshotChunks, leftOut []*filer_pb.FileChunk
 	var snapshotLen int
+	var eof int64
 	fh.UpdateEntry(func(e *filer_pb.Entry) {
 		// Do not stamp mtime/ctime here. Write/SetAttr already maintain
 		// them on the entry; overwriting at periodic-flush time clobbered
 		// user-set mtime (utimes/touch -m -d) once the timer fired.
 		e.Name = name
 		snapshotLen = len(e.Chunks)
-		if snapshotLen > 0 {
-			snapshotChunks = append([]*filer_pb.FileChunk(nil), e.Chunks...)
+		var from int64
+		for _, c := range e.Chunks {
+			if c.ModifiedTsNs <= fh.leftOutTsNs {
+				from = max(from, c.Offset+int64(c.Size))
+			}
+		}
+		eof = fh.storedEnd(unstored, e.Chunks, from)
+		for _, c := range e.Chunks {
+			if c.Offset < eof {
+				snapshotChunks = append(snapshotChunks, c)
+			} else {
+				leftOut = append(leftOut, c)
+			}
 		}
 	})
+	fh.leftOutTsNs = filer.LatestModifiedTsNs(leftOut)
 
-	if snapshotLen == 0 {
+	if len(snapshotChunks) == 0 {
 		return nil
 	}
 
@@ -198,7 +225,7 @@ func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 	}
 	fold := newChunkFold(unfolded, compactedChunks)
 
-	processedPrefix := append(compactedChunks, manifestChunks...)
+	processedPrefix := append(append(compactedChunks, manifestChunks...), leftOut...)
 
 	// Splice the processed snapshot back in, preserving any chunks that
 	// async uploaders appended after our snapshot, and clone the resulting
@@ -216,6 +243,7 @@ func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 		e.Chunks = append(processedPrefix, tail...)
 		requestEntry = proto.Clone(e).(*filer_pb.Entry)
 	})
+	endEntryAt(requestEntry, eof)
 	request := &filer_pb.CreateEntryRequest{
 		Directory:                string(dir),
 		Entry:                    requestEntry,

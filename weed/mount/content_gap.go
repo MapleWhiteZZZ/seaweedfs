@@ -1,7 +1,10 @@
 package mount
 
 import (
+	"cmp"
 	"fmt"
+	"math"
+	"slices"
 	"sort"
 	"sync/atomic"
 
@@ -55,6 +58,55 @@ func (wfs *WFS) checkContentPublication(fh *FileHandle, base *filer_pb.Entry) er
 		return fmt.Errorf("append offset %d exceeds committed EOF %d: %w", fh.pendingAppendOffset, eof, filer_pb.ErrPreconditionFailed)
 	}
 	return nil
+}
+
+// unstoredRanges returns the ranges written through the handle that are in no
+// chunk of its entry. An upload adds its chunk at any time: read the ranges
+// before the chunks. The caller holds the handle's lock.
+func (fh *FileHandle) unstoredRanges() (ranges [][2]int64) {
+	fh.dirtyPages.EachUnstored(func(start, stop int64) { ranges = append(ranges, [2]int64{start, stop}) })
+	return ranges
+}
+
+// storedEnd returns where an entry with chunks has to end when fh publishes it
+// while unstored is on its way to storage: at the first byte of it that is in
+// none of chunks. In an entry that goes further, everybody else reads zeros
+// there, until a later flush. A byte that a chunk holds has been written again
+// since, and is read as it was.
+//
+// The entry keeps what comes before from, and what the filer has of the file,
+// also where a truncate has grown it: zeros are what that one asked for.
+func (fh *FileHandle) storedEnd(unstored [][2]int64, chunks []*filer_pb.FileChunk, from int64) int64 {
+	base := fh.baseEntry.Load()
+	published := int64(filer.FileSize(base))
+	if mark := fh.markSince(base); mark.truncatedTo >= 0 {
+		published = min(published, mark.truncatedTo)
+	}
+	from = max(from, published)
+
+	end := int64(math.MaxInt64)
+	stored := slices.SortedFunc(slices.Values(chunks), func(a, b *filer_pb.FileChunk) int { return cmp.Compare(a.Offset, b.Offset) })
+	for _, r := range unstored {
+		if r[1] <= from || r[0] >= end {
+			continue
+		}
+		at := max(r[0], from)
+		for i := 0; i < len(stored) && stored[i].Offset <= at; i++ {
+			at = max(at, stored[i].Offset+int64(stored[i].Size))
+		}
+		if at < r[1] {
+			end = min(end, at)
+		}
+	}
+	return end
+}
+
+// endEntryAt cuts entry, which is to be published, at end (see storedEnd).
+func endEntryAt(entry *filer_pb.Entry, end int64) {
+	entry.Chunks = slices.DeleteFunc(entry.Chunks, func(c *filer_pb.FileChunk) bool { return c.Offset+int64(c.Size) > end })
+	if entry.Attributes != nil {
+		entry.Attributes.FileSize = uint64(min(int64(entry.Attributes.FileSize), end))
+	}
 }
 
 // Only used when a peer shrank the file: a merge must not acknowledge a gap

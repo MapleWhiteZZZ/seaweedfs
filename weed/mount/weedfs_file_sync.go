@@ -567,6 +567,10 @@ func (wfs *WFS) flushMetadataThrough(ctx context.Context, fh *FileHandle, dir, n
 		return err
 	}
 
+	if err := fh.storeInlineContent(); err != nil {
+		return &pageUploadError{err: err}
+	}
+
 	entry := fh.GetEntry()
 	entry.Name = name // this flush may be just after a rename operation
 
@@ -655,8 +659,13 @@ func (wfs *WFS) flushMetadataThrough(ctx context.Context, fh *FileHandle, dir, n
 	// Lookup can observe filer-side uid/gid on the file handle entry and return it
 	// to the kernel, which caches it and then rejects opens by the local user.
 	// Uploads attach chunks without the handle lock, so clone under the entry lock.
+	//
+	// A write that landed after the pages were flushed goes out with the next
+	// flush. The chunks that were there before it are what this one is for.
+	unstored := fh.unstoredRanges()
 	var requestEntry *filer_pb.Entry
 	fh.UpdateEntry(func(e *filer_pb.Entry) { requestEntry = proto.Clone(e).(*filer_pb.Entry) })
+	endEntryAt(requestEntry, fh.storedEnd(unstored, requestEntry.Chunks, int64(filer.TotalSize(snapshot))))
 	request := &filer_pb.CreateEntryRequest{
 		Directory:                string(dir),
 		Entry:                    requestEntry,
