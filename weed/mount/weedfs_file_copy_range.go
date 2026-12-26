@@ -144,14 +144,20 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 	totalCopied := int64(0)
 	buff := wfs.copyBufferPool.Get().([]byte)
 	defer wfs.copyBufferPool.Put(buff)
+copying:
 	for {
 		// Comply with cancellation as best as we can, given that the underlying
-		// IO functions aren't cancellation-aware.
+		// IO functions aren't cancellation-aware. What is copied by then counts,
+		// as with a write: a program that gets a signal every now and then goes
+		// on from there, and not from the start each time.
 		select {
 		case <-cancel:
 			glog.Warningf("canceled CopyFileRange for %s (copied %d)",
 				fhIn.FullPath(), totalCopied)
-			return uint32(totalCopied), fuse.EINTR
+			if totalCopied > 0 {
+				break copying
+			}
+			return 0, fuse.EINTR
 		default: // keep going
 		}
 
@@ -300,7 +306,15 @@ func (wfs *WFS) tryServerSideWholeFileCopy(cancel <-chan struct{}, in *fuse.Copy
 		return uint32(copyRequest.sourceSize), true, fuse.OK
 	case serverSideWholeFileCopyAmbiguous:
 		glog.Warningf("CopyFileRange server-side copy %s => %s outcome ambiguous: %v", copyRequest.srcPath, copyRequest.dstPath, err)
-		return 0, true, fuse.EIO
+		select {
+		case <-cancel:
+			// A signal ended it, and the program calls again. The filer would
+			// start over, up to the next signal; the mount gets on between them.
+			fhOut.interruptedCopy = &copyRequest
+			return 0, true, fuse.EINTR
+		default:
+			return 0, true, fuse.EIO
+		}
 	default:
 		glog.V(0).Infof("CopyFileRange server-side copy %s => %s fallback to chunk copy: %v", copyRequest.srcPath, copyRequest.dstPath, err)
 		return 0, false, fuse.OK
@@ -395,6 +409,10 @@ func wholeFileServerCopyCandidate(fhIn, fhOut *FileHandle, in *fuse.CopyFileRang
 	}
 	if in.OffIn != 0 || in.OffOut != 0 {
 		glog.V(4).Infof("server-side copy: skipped (non-zero offsets: in=%d out=%d)", in.OffIn, in.OffOut)
+		return wholeFileServerCopyRequest{}, false
+	}
+	if fhOut.interruptedCopy != nil {
+		glog.V(4).Infof("server-side copy: skipped (interrupted before)")
 		return wholeFileServerCopyRequest{}, false
 	}
 
@@ -578,6 +596,13 @@ func entryMatchesServerSideWholeFileCopy(copyRequest wholeFileServerCopyRequest,
 		return false
 	}
 	return true
+}
+
+// storedInterruptedCopy reports whether stored, which refused a flush of the
+// handle over base, is the copy into its file that a signal had ended: the filer
+// was storing it already. It copies only into an empty file.
+func (fh *FileHandle) storedInterruptedCopy(base, stored *filer_pb.Entry) bool {
+	return fh.interruptedCopy != nil && filer.FileSize(base) == 0 && entryMatchesServerSideWholeFileCopy(*fh.interruptedCopy, stored)
 }
 
 // canSignFilerCopy reports whether a server-side copy may be tried. A mount

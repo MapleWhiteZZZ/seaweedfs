@@ -854,6 +854,14 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 		if stored == nil {
 			return resp, nil, err
 		}
+		if fh.storedInterruptedCopy(base, stored) {
+			// The program was told that nothing is copied, and what it did then
+			// is in the handle: no peer's change, publish over it.
+			glog.V(0).Infof("content flush %s/%s: the filer stored a copy that a signal had ended; publishing over it", request.Directory, request.Entry.Name)
+			publication.refused = false
+			guard = &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: stored}
+			continue
+		}
 		mark := fh.markSince(base)
 		// The flush's own fold is no change of content: merge the chunks. A
 		// retried request may have stored it already.
