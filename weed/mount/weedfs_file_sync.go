@@ -268,7 +268,7 @@ func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, al
 	cut := overQuotaCutFrom(ctx)
 	isOverQuota := cut == nil && wfs.IsOverQuotaWithUncommitted()
 	if cut == nil && !isOverQuota {
-		publication.base, publication.mark = fh.baseEntry.Load(), fh.sinceBase.Load()
+		publication.mark = fh.sinceBase.Load()
 		if err := fh.dirtyPages.FlushData(); err != nil {
 			glog.Errorf("%v doFlush: %v", fileFullPath, err)
 			return writeErrorToFuseStatus(err)
@@ -666,13 +666,11 @@ func (wfs *WFS) flushMetadataThrough(ctx context.Context, fh *FileHandle, dir, n
 	unstored := fh.unstoredRanges()
 	var requestEntry *filer_pb.Entry
 	fh.UpdateEntry(func(e *filer_pb.Entry) { requestEntry = proto.Clone(e).(*filer_pb.Entry) })
-	// A write since then that did not set the size went over bytes that read
-	// as they were, also where a truncate has grown the file.
+	// A write since then went over bytes that read as they were, also where a
+	// truncate before it grew the file.
 	from := int64(filer.TotalSize(snapshot))
-	if size := int64(requestEntry.GetAttributes().GetFileSize()); publication.base != nil &&
-		publication.base == fh.baseEntry.Load() && publication.mark == fh.sinceBase.Load() &&
-		!slices.ContainsFunc(unstored, func(r [2]int64) bool { return r[1] >= size }) {
-		from = max(from, size)
+	if m := publication.mark; m != nil && m == fh.sinceBase.Load() && m.base == fh.baseEntry.Load() {
+		from = max(from, m.grewTo)
 	}
 	endEntryAt(requestEntry, fh.storedEnd(unstored, requestEntry.Chunks, from))
 	request := &filer_pb.CreateEntryRequest{

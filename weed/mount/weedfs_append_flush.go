@@ -180,7 +180,7 @@ func (wfs *WFS) appendFlushBase(fh *FileHandle) (*filer_pb.Entry, bool) {
 	// through the ordinary flush, as before. Once that flush is acknowledged
 	// the handle has a new base with nothing marked, and appends again (a
 	// logger whose file was truncated in place keeps the append path).
-	if m := fh.markSince(base); m.truncatedTo >= 0 || m.grew || m.rewrote {
+	if m := fh.markSince(base); m.truncatedTo >= 0 || m.grewTo > 0 || m.rewrote {
 		return nil, false
 	}
 	return base, true

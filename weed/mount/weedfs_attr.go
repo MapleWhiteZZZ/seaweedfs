@@ -458,7 +458,7 @@ func (wfs *WFS) resizeEntry(ctx context.Context, inode uint64, path util.FullPat
 		}
 	}
 	if size > oldFileSize && fh != nil {
-		fh.noteGrow()
+		fh.noteGrow(size)
 	}
 	truncNow := time.Now()
 	entry.Attributes.Mtime = truncNow.Unix()

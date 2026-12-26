@@ -6,7 +6,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"os"
 	"strings"
 	"sync"
 	"syscall"
@@ -341,24 +343,79 @@ func TestRefusedPeriodicFlushPastAHoleKeepsTheAppendPath(t *testing.T) {
 // An fsync stores the size a truncate gave the file before it, also when a
 // write that lands while it flushes the pages is in no chunk yet.
 func TestFsyncStoresAGrowthBeforeARacingWrite(t *testing.T) {
-	r := openPartlyStored(t, "", []int64{1024}, nil, true)
-	pages := r.fh.dirtyPages.randomWriter.(*ChunkedDirtyPages)
+	for _, at := range []int64{2048, 3900, 3950} {
+		t.Run(fmt.Sprint(at), func(t *testing.T) {
+			r := openPartlyStored(t, "", []int64{1024}, nil, true)
+			sealed := sealedAt(r.fh, 1024)
+			r.truncate(4000)
+			r.write(1024, 'a', 100)
+			synced := make(chan fuse.Status)
+			go func() { synced <- r.wfs.doFlush(context.Background(), r.fh, 1000, 20, false, 0) }()
+			<-sealed
+			r.write(at, 'b', 100)
+			r.release()
+			require.Equal(t, fuse.OK, <-synced)
+			require.Equal(t, strings.Repeat("O", 1024)+strings.Repeat("a", 100)+strings.Repeat("\x00", 4000-1124), r.stored())
+		})
+	}
+}
+
+// So does the fsync of a create that no flush has published yet.
+func TestFsyncOfACreateStoresAGrowthBeforeARacingWrite(t *testing.T) {
+	peer := &g6ConditionalPeer{blobs: make(map[string][]byte)}
+	w := newInvalidateTestWFS(t)
+	w.option.WritebackCache = true
+	w.option.CacheDirForWrite = t.TempDir()
+	w.option.ConcurrentWriters = 8
+	w.concurrentWriters = util.NewLimitedConcurrentExecutor(8)
+	w.posixLocks = NewPosixLockTable()
+	startFakeFiler(t, w, peer)
+	dir := w.inodeToPath.Lookup("/dir", 1, true, false, 0, false)
+	w.inodeToPath.MarkChildrenCached("/")
+	w.inodeToPath.MarkChildrenCached("/dir")
+	dirEntry := &filer_pb.Entry{Name: "dir", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0777), Inode: dir}}
+	require.NoError(t, w.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", dirEntry), 1))
+	out := &fuse.CreateOut{}
+	require.Equal(t, fuse.OK, w.Create(nil, &fuse.CreateIn{InHeader: fuse.InHeader{NodeId: dir}, Flags: syscall.O_RDWR, Mode: 0644}, "file", out))
+	fh := w.GetHandle(FileHandleId(out.Fh))
+	require.Nil(t, fh.baseEntry.Load())
+	g6AppendUploader(t, fh, 100, peer)
+	held := make(chan struct{})
+	sealed := sealedAt(fh, 1024, held)
+	in := &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{InHeader: fuse.InHeader{NodeId: out.NodeId}, Valid: fuse.FATTR_SIZE | fuse.FATTR_FH, Fh: out.Fh, Size: 4000}}
+	require.Equal(t, fuse.OK, w.SetAttr(nil, in, &fuse.AttrOut{}))
+	write := func(offset int64, value byte) {
+		n, code := w.Write(nil, &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: out.NodeId}, Fh: out.Fh, Offset: uint64(offset), Size: 100}, bytes.Repeat([]byte{value}, 100))
+		require.Equal(t, fuse.OK, code)
+		require.EqualValues(t, 100, n)
+	}
+	write(1024, 'a')
+	synced := make(chan fuse.Status)
+	go func() { synced <- w.doFlush(context.Background(), fh, 1000, 20, false, 0) }()
+	<-sealed
+	write(2048, 'b')
+	close(held)
+	require.Equal(t, fuse.OK, <-synced)
+	peer.mu.Lock()
+	defer peer.mu.Unlock()
+	require.Equal(t, strings.Repeat("\x00", 1024)+strings.Repeat("a", 100)+strings.Repeat("\x00", 4000-1124), string(g6StoredBytes(t, peer)))
+}
+
+// sealedAt is closed when fh starts to upload the bytes at offset, which wait
+// for held then.
+func sealedAt(fh *FileHandle, offset int64, held ...chan struct{}) chan struct{} {
+	pages := fh.dirtyPages.randomWriter.(*ChunkedDirtyPages)
 	upload, sealed := pages.saveDataAsChunk, make(chan struct{})
 	pages.saveDataAsChunk = func(p util.FullPath) filer.SaveDataAsChunkFunctionType {
-		return func(reader io.Reader, name string, offset, ts int64, size uint64) (*filer_pb.FileChunk, error) {
-			if offset == 1024 {
+		return func(reader io.Reader, name string, at, ts int64, size uint64) (*filer_pb.FileChunk, error) {
+			if at == offset {
 				close(sealed)
+				for _, wait := range held {
+					<-wait
+				}
 			}
-			return upload(p)(reader, name, offset, ts, size)
+			return upload(p)(reader, name, at, ts, size)
 		}
 	}
-	r.truncate(4000)
-	r.write(1024, 'a', 100)
-	synced := make(chan fuse.Status)
-	go func() { synced <- r.wfs.doFlush(context.Background(), r.fh, 1000, 20, false, 0) }()
-	<-sealed
-	r.write(2048, 'b', 100)
-	r.release()
-	require.Equal(t, fuse.OK, <-synced)
-	require.Equal(t, strings.Repeat("O", 1024)+strings.Repeat("a", 100)+strings.Repeat("\x00", 4000-1124), r.stored())
+	return sealed
 }
