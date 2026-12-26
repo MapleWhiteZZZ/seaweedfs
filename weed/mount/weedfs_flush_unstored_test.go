@@ -298,3 +298,24 @@ func TestFlushKeepsInlineContentThatIsBeingUploaded(t *testing.T) {
 		require.Equal(t, content, r.stored())
 	})
 }
+
+// A periodic flush that names a chunk past bytes still on their way publishes a
+// hole that those fill where they were written: the flush that stores them
+// cannot append them at the filer's end of the file.
+func TestPeriodicFlushPastAHoleEndsTheAppendPath(t *testing.T) {
+	r := openPartlyStored(t, "", []int64{1024}, nil)
+	out := &fuse.OpenOut{}
+	require.Equal(t, fuse.OK, r.wfs.Open(nil, &fuse.OpenIn{InHeader: fuse.InHeader{NodeId: 42}, Flags: syscall.O_WRONLY | syscall.O_APPEND}, out))
+	require.Same(t, r.fh, r.wfs.GetHandle(FileHandleId(out.Fh)))
+	r.write(1024, 'a', 1024)
+	r.write(2048, 'b', 1024)
+	r.uploaded(5)
+	r.fh.nonAppendWrite = false
+	require.Equal(t, strings.Repeat("O", 1024), r.flushPeriodically())
+	_, appends := r.wfs.appendFlushBase(r.fh)
+	require.True(t, appends)
+	require.Equal(t, strings.Repeat("O", 1024)+strings.Repeat("\x00", 1024)+strings.Repeat("b", 1024), r.flushPeriodically())
+	_, appends = r.wfs.appendFlushBase(r.fh)
+	require.False(t, appends)
+	r.release()
+}

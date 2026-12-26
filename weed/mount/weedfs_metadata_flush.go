@@ -244,6 +244,13 @@ func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 		requestEntry = proto.Clone(e).(*filer_pb.Entry)
 	})
 	fh.leftOutTsNs = filer.LatestModifiedTsNs(endEntryAt(requestEntry, eof))
+	for _, r := range unstored {
+		if r[0] < int64(filer.FileSize(requestEntry)) {
+			// The entry has a hole that those bytes fill where they were
+			// written, not where the filer would append them.
+			fh.nonAppendWrite = true
+		}
+	}
 	request := &filer_pb.CreateEntryRequest{
 		Directory:                string(dir),
 		Entry:                    requestEntry,
