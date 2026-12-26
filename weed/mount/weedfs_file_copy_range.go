@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"syscall"
 	"time"
 
@@ -43,6 +44,13 @@ type wholeFileServerCopyRequest struct {
 	sourceMime    string
 	sourceMd5     []byte
 	copyRequestID string
+}
+
+// interruptedCopy is a copy that a signal ended while the filer made it: the
+// request, and the source as it was then.
+type interruptedCopy struct {
+	request wholeFileServerCopyRequest
+	source  *filer_pb.Entry
 }
 
 // performServerSideWholeFileCopy is a package-level seam so tests can override
@@ -310,7 +318,7 @@ func (wfs *WFS) tryServerSideWholeFileCopy(cancel <-chan struct{}, in *fuse.Copy
 		case <-cancel:
 			// A signal ended it, and the program calls again. The filer would
 			// start over, up to the next signal; the mount gets on between them.
-			fhOut.interruptedCopy = &copyRequest
+			fhOut.interruptedCopy = &interruptedCopy{copyRequest, proto.Clone(fhIn.GetEntry().GetEntry()).(*filer_pb.Entry)}
 			return 0, true, fuse.EINTR
 		default:
 			return 0, true, fuse.EIO
@@ -600,9 +608,16 @@ func entryMatchesServerSideWholeFileCopy(copyRequest wholeFileServerCopyRequest,
 
 // storedInterruptedCopy reports whether stored, which refused a flush of the
 // handle over base, is the copy into its file that a signal had ended: the filer
-// was storing it already. It copies only into an empty file.
+// was storing it already. It copies only into an empty file, and gives each
+// chunk the time of the source's. A peer that wrote as much did so at another
+// time. A source with manifests is not told apart, as their copies have no time.
 func (fh *FileHandle) storedInterruptedCopy(base, stored *filer_pb.Entry) bool {
-	return fh.interruptedCopy != nil && filer.FileSize(base) == 0 && entryMatchesServerSideWholeFileCopy(*fh.interruptedCopy, stored)
+	ended := fh.interruptedCopy
+	return ended != nil && filer.FileSize(base) == 0 && entryMatchesServerSideWholeFileCopy(ended.request, stored) &&
+		bytes.Equal(ended.source.GetContent(), stored.GetContent()) &&
+		slices.EqualFunc(ended.source.GetChunks(), stored.GetChunks(), func(a, b *filer_pb.FileChunk) bool {
+			return !a.IsChunkManifest && a.Offset == b.Offset && a.Size == b.Size && a.ETag == b.ETag && a.ModifiedTsNs == b.ModifiedTsNs
+		})
 }
 
 // canSignFilerCopy reports whether a server-side copy may be tried. A mount

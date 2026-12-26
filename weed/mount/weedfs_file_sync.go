@@ -829,6 +829,9 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 		// attempt's deadline dropped it: the walk then sends again, or ends
 		// without the verdict.
 		mayStore = mayStore || sends > 1 || sends == 1 && err != nil && !filer_pb.IsFilerVerdict(err)
+		if err == nil && filer.FileSize(request.Entry) > 0 {
+			fh.interruptedCopy = nil // the filer copies into an empty file only
+		}
 		if err == nil && request.Entry != sent {
 			merged = proto.Clone(request.Entry).(*filer_pb.Entry)
 			wfs.mapPbIdFromFilerToLocal(merged)

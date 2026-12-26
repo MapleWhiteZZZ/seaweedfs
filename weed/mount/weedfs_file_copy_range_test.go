@@ -563,31 +563,38 @@ func TestCopyFileRangeInterruptedAtTheFiler(t *testing.T) {
 // The filer may be storing the copy when a signal ends it. The program copies
 // again, and its flush goes over that copy, but over no other change.
 func TestFlushAfterAnInterruptedCopy(t *testing.T) {
-	copied := flushConditionEntry(9)
-	peers := flushConditionEntry(9, 10)
-	peers.Attributes.FileSize = 2
+	source, copied, written := flushConditionEntry(5, 6, 7), flushConditionEntry(8, 9, 10), flushConditionEntry(8, 9, 10)
+	for i, c := range source.Chunks {
+		copied.Chunks[i].ModifiedTsNs = c.ModifiedTsNs
+	}
+	inline := func(content string) *filer_pb.Entry {
+		e := flushConditionEntry()
+		e.Content = []byte(content)
+		return e
+	}
 	for _, tc := range []struct {
 		name      string
+		source    *filer_pb.Entry
 		interrupt bool
 		base      *filer_pb.Entry // what the handle's file was at the filer
 		stored    *filer_pb.Entry // what it is at the flush
 		want      fuse.Status
 	}{
-		{"the copy was stored", true, nil, copied, fuse.OK},
-		{"a peer wrote the file", true, nil, peers, fuse.EIO},
-		{"a peer wrote the file after a flush", true, flushConditionEntry(1), copied, fuse.EIO},
-		{"nothing was interrupted", false, nil, copied, fuse.EIO},
+		{"the copy was stored", source, true, nil, copied, fuse.OK},
+		{"the copy was stored inside the entry", inline("abc"), true, nil, inline("abc"), fuse.OK},
+		{"a peer wrote as much", source, true, nil, written, fuse.EIO},
+		{"a peer wrote as much inside the entry", inline("abc"), true, nil, inline("xyz"), fuse.EIO},
+		{"the file had content since", source, true, flushConditionEntry(1), copied, fuse.EIO},
+		{"nothing was interrupted", source, false, nil, copied, fuse.EIO},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			wfs := newInvalidateTestWFS(t)
 			fake := &contentFlushConditionFiler{entry: proto.Clone(tc.stored).(*filer_pb.Entry)}
 			startFakeFiler(t, wfs, fake)
 			srcInode := wfs.inodeToPath.Lookup(util.FullPath("/src"), 1, false, false, 0, true)
-			srcHandle, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, srcInode, &filer_pb.Entry{
-				Name:       "src",
-				Attributes: &filer_pb.FuseAttributes{FileMode: 0100644, FileSize: 3, Inode: srcInode},
-				Content:    []byte("abc"),
-			}, 0, 0)
+			src := proto.Clone(tc.source).(*filer_pb.Entry)
+			src.Name, src.Attributes.Inode = "src", srcInode
+			srcHandle, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, srcInode, src, 0, 0)
 			empty := flushConditionEntry()
 			empty.Attributes.FileSize = 0
 			wfs.mapPbIdFromFilerToLocal(empty)
@@ -626,8 +633,11 @@ func TestFlushAfterAnInterruptedCopy(t *testing.T) {
 			}
 			fake.mu.Lock()
 			defer fake.mu.Unlock()
-			if got := chunkFileKeys(fake.entry); !slices.Equal(got, want) {
-				t.Fatalf("the filer holds chunks %v, want %v", got, want)
+			if got := chunkFileKeys(fake.entry); !slices.Equal(got, want) || tc.want != fuse.OK && !bytes.Equal(fake.entry.Content, tc.stored.Content) {
+				t.Fatalf("the filer holds chunks %v and %q, want %v", got, fake.entry.Content, want)
+			}
+			if tc.want == fuse.OK && fh.interruptedCopy != nil {
+				t.Fatal("the handle still expects the copy, though its file has content now")
 			}
 		})
 	}
