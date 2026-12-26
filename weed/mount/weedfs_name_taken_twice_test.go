@@ -398,10 +398,10 @@ func TestRemovedAnother(t *testing.T) {
 	}
 	file, another, none := removed(smallFile("tmp", 42, 1)), removed(smallFile("tmp", 44, 1)), &filer_pb.DeleteEntryResponse{}
 	for _, c := range []struct {
-		name                                  string
-		resp                                  *filer_pb.DeleteEntryResponse
-		older, answerLost, deleted, notStored bool
-		want                                  bool
+		name                                           string
+		resp                                           *filer_pb.DeleteEntryResponse
+		older, answerLost, deleted, notStored, noInode bool
+		want                                           bool
 	}{
 		{name: "the file", resp: file},
 		{name: "another file", resp: another, want: true},
@@ -411,12 +411,18 @@ func TestRemovedAnother(t *testing.T) {
 		{name: "another file, after a lost answer", resp: another, answerLost: true},
 		{name: "none, for a deleted file", resp: none, deleted: true},
 		{name: "none, for a file not stored yet", resp: none, notStored: true},
+		{name: "none, for a file stored without an inode", resp: none, noInode: true},
 	} {
 		wfs, _, fh, _ := openPeerUnlinkTestFile(t)
 		wfs.answersTell.Store(!c.older)
 		fh.isDeleted = c.deleted
 		if c.notStored {
 			fh.baseEntry.Store(nil)
+		}
+		if c.noInode {
+			base := proto.Clone(fh.baseEntry.Load()).(*filer_pb.Entry)
+			base.Attributes.Inode = 0
+			fh.baseEntry.Store(base)
 		}
 		if got := wfs.removedAnother(fh, c.resp, c.answerLost); got != c.want {
 			t.Errorf("%s: %v, want %v", c.name, got, c.want)
