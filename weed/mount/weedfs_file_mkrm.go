@@ -182,7 +182,9 @@ func (wfs *WFS) openCreated(ctx context.Context, path util.FullPath, stored uint
 	created := path
 	var followed uint64
 	for {
-		wfs.releaseDeletedName(path)
+		if path == created {
+			wfs.releaseDeletedName(path)
+		}
 		inode := wfs.inodeToPath.Lookup(path, entry.Attributes.Crtime, false, false, stored, true)
 		if followed != 0 {
 			// The file's inode, held so far, has the new name still unless the
