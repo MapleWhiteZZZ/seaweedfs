@@ -282,6 +282,7 @@ type lostLinkAnswer struct {
 	err       error
 	then      error
 	lookupErr error
+	renders   bool // stream replies carry a failure as text, as a filer's do
 	answered  bool
 	pending   *filer_pb.CreateEntryRequest
 	lookups   int
@@ -347,7 +348,10 @@ func (s *lostLinkAnswer) StreamMutateEntry(stream filer_pb.SeaweedFiler_StreamMu
 			resp.Response = &filer_pb.StreamMutateEntryResponse_UpdateResponse{UpdateResponse: updated}
 		} else {
 			created, err := s.CreateEntry(stream.Context(), req.GetCreateRequest())
-			if err != nil {
+			if err != nil && s.renders {
+				created = &filer_pb.CreateEntryResponse{Error: err.Error()}
+				resp.Error, resp.Errno = created.Error, int32(syscall.EIO)
+			} else if err != nil {
 				return err
 			}
 			resp.Response = &filer_pb.StreamMutateEntryResponse_CreateResponse{CreateResponse: created}
@@ -474,6 +478,26 @@ func TestLinkLostOnTheStreamKeepsItsCount(t *testing.T) {
 	}
 	if !linkedTo(fake.exclusiveCreateFiler, "/src", "/lnk") {
 		t.Fatalf("stored src %v, lnk %v: want two names of one file", fake.stored("/src"), fake.stored("/lnk"))
+	}
+}
+
+// A filer that is not the name's write owner refuses the link before storing
+// it. The stream reply carries that refusal as text: it takes the count back
+// all the same.
+func TestLinkNotWriteOwnerOnTheStreamTakesTheCountBack(t *testing.T) {
+	notOwner, _ := status.New(codes.Unavailable, "not the write owner of /lnk: 127.0.0.1:18889 is").WithDetails(&errdetails.ErrorInfo{Reason: filer_pb.NotWriteOwnerReason, Domain: "seaweedfs"})
+	fake := &lostLinkAnswer{exclusiveCreateFiler: newExclusiveCreateFiler(), name: "lnk", renders: true, err: notOwner.Err(), then: notOwner.Err()}
+	wfs := peerMount(t, fake.exclusiveCreateFiler)
+	startFakeFiler(t, wfs, fake)
+	wfs.streamMutate = newStreamMutateMux(wfs)
+	t.Cleanup(wfs.streamMutate.Close)
+	src := linkSource(t, wfs, fake.exclusiveCreateFiler, "src")
+
+	if st := linkAs(wfs, src, "lnk"); st == fuse.OK {
+		t.Fatalf("Link = %v, want the refusal", st)
+	}
+	if s := fake.stored("/src"); len(s.GetHardLinkId()) != 0 || s.GetHardLinkCounter() != 0 {
+		t.Fatalf("source stored as link %x counted %d, want the plain file back", s.GetHardLinkId(), s.GetHardLinkCounter())
 	}
 }
 

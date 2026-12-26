@@ -15,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	grpcMetadata "google.golang.org/grpc/metadata"
@@ -53,14 +54,21 @@ func statusFromRendering(text string) *status.Status {
 	if !ok {
 		return nil
 	}
-	name, _, ok := strings.Cut(rest, " desc = ")
+	name, desc, ok := strings.Cut(rest, " desc = ")
 	if !ok {
 		return nil
 	}
 	for code := codes.Canceled; code <= codes.Unauthenticated; code++ {
-		if code.String() == name {
-			return status.New(code, text)
+		if code.String() != name {
+			continue
 		}
+		st := status.New(code, text)
+		if code == codes.Unavailable && strings.HasPrefix(desc, filer_pb.NotWriteOwnerMessage) {
+			if withReason, err := st.WithDetails(&errdetails.ErrorInfo{Reason: filer_pb.NotWriteOwnerReason, Domain: "seaweedfs"}); err == nil {
+				return withReason
+			}
+		}
+		return st
 	}
 	return nil
 }

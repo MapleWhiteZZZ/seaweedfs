@@ -296,6 +296,8 @@ func TestCreateUnanswered(t *testing.T) {
 		{"refused", fmt.Errorf("CreateEntry: %w", status.Error(codes.PermissionDenied, "no hard link here")), false, true},
 		{"token expired", fmt.Errorf("CreateEntry: %w", status.Error(codes.Unauthenticated, "token expired")), false, true},
 		{"not the write owner", fmt.Errorf("CreateEntry: %w", notOwner.Err()), false, true},
+		{"not the write owner over the stream", newFilerStreamError("rpc error: code = Unavailable desc = not the write owner of /d/f: 127.0.0.1:18889 is", syscall.EIO), false, true},
+		{"owner unreachable over the stream", newFilerStreamError("rpc error: code = Unavailable desc = connection refused", syscall.EIO), false, false},
 		{"connection lost", fmt.Errorf("CreateEntry: %w", status.Error(codes.Unavailable, "error reading from server: EOF")), true, false},
 		{"timed out", status.Error(codes.Unavailable, "filer 127.0.0.1:18888: call timed out"), true, false},
 		{"deadline passed", fmt.Errorf("CreateEntry: %w", status.Error(codes.DeadlineExceeded, "context deadline exceeded")), true, false},

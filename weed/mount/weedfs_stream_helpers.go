@@ -28,7 +28,7 @@ func (wfs *WFS) streamCreateEntry(ctx context.Context, req *filer_pb.CreateEntry
 		if err == nil || !errors.Is(err, ErrStreamTransport) && !writeOwnerDown(err) {
 			return resp, err // success or application error — don't retry
 		}
-		if answerLost != nil && !errors.Is(err, errStreamNotSent) {
+		if answerLost != nil && !errors.Is(err, errStreamNotSent) && !createRefused(err) {
 			answerLost.Store(true)
 		}
 		glog.V(1).Infof("streamCreateEntry %s/%s: stream failed, falling back to unary: %v", req.Directory, req.Entry.Name, err)
