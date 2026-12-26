@@ -419,3 +419,29 @@ func sealedAt(fh *FileHandle, offset int64, held ...chan struct{}) chan struct{}
 	}
 	return sealed
 }
+
+// A byte on its way to storage fills a hole only where no chunk of the entry
+// holds it: its upload may have attached one since.
+func TestUnstoredHole(t *testing.T) {
+	chunk := func(offset, size int64) *filer_pb.FileChunk {
+		return &filer_pb.FileChunk{Offset: offset, Size: uint64(size)}
+	}
+	entry := func(size uint64, chunks ...*filer_pb.FileChunk) *filer_pb.Entry {
+		return &filer_pb.Entry{Chunks: chunks, Attributes: &filer_pb.FuseAttributes{FileSize: size}}
+	}
+	manifest := chunk(0, 4000)
+	manifest.IsChunkManifest = true
+	for _, c := range []struct {
+		name  string
+		entry *filer_pb.Entry
+		hole  bool
+	}{
+		{"attached since", entry(2048, chunk(0, 1024), chunk(1024, 1024)), false},
+		{"in no chunk", entry(4000, chunk(0, 1024), chunk(2048, 1952)), true},
+		{"past the end", entry(1024, chunk(0, 1024)), false},
+		{"partly held", entry(2048, chunk(0, 1024), chunk(1024, 512)), true},
+		{"in a manifest", entry(4000, manifest), true},
+	} {
+		require.Equal(t, c.hole, unstoredHole(c.entry, [][2]int64{{1024, 2048}}), c.name)
+	}
+}

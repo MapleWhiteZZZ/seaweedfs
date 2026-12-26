@@ -93,15 +93,32 @@ func (fh *FileHandle) storedEnd(unstored [][2]int64, chunks []*filer_pb.FileChun
 		if r[1] <= from || r[0] >= end {
 			continue
 		}
-		at := max(r[0], from)
-		for i := 0; i < len(stored) && stored[i].Offset <= at; i++ {
-			at = max(at, stored[i].Offset+int64(stored[i].Size))
-		}
-		if at < r[1] {
+		if at := storedFrom(stored, max(r[0], from)); at < r[1] {
 			end = min(end, at)
 		}
 	}
 	return end
+}
+
+// storedFrom returns the first byte from at on that none of stored, sorted by
+// offset, holds.
+func storedFrom(stored []*filer_pb.FileChunk, at int64) int64 {
+	for i := 0; i < len(stored) && stored[i].Offset <= at; i++ {
+		at = max(at, stored[i].Offset+int64(stored[i].Size))
+	}
+	return at
+}
+
+// unstoredHole reports whether a byte of unstored is below the end of entry
+// and in none of its chunks: the entry has a hole there that the byte fills
+// where it was written. A manifest's bounding range is not proof of coverage.
+func unstoredHole(entry *filer_pb.Entry, unstored [][2]int64) bool {
+	size := int64(filer.FileSize(entry))
+	stored := slices.DeleteFunc(slices.Clone(entry.Chunks), func(c *filer_pb.FileChunk) bool { return c.IsChunkManifest })
+	slices.SortFunc(stored, func(a, b *filer_pb.FileChunk) int { return cmp.Compare(a.Offset, b.Offset) })
+	return slices.ContainsFunc(unstored, func(r [2]int64) bool {
+		return r[0] < size && storedFrom(stored, r[0]) < min(r[1], size)
+	})
 }
 
 // endEntryAt cuts entry, which is to be published, at end (see storedEnd), and

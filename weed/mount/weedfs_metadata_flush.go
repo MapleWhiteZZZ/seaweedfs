@@ -244,12 +244,9 @@ func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 		requestEntry = proto.Clone(e).(*filer_pb.Entry)
 	})
 	fh.leftOutTsNs = filer.LatestModifiedTsNs(endEntryAt(requestEntry, eof))
-	// The entry has a hole that those bytes fill where they were written, not
-	// where the filer would append them.
-	var hole bool
-	for _, r := range unstored {
-		hole = hole || r[0] < int64(filer.FileSize(requestEntry))
-	}
+	// Those bytes fill a hole where they were written, not where the filer
+	// would append them. An upload may have attached its chunk since.
+	hole := unstoredHole(requestEntry, unstored)
 	request := &filer_pb.CreateEntryRequest{
 		Directory:                string(dir),
 		Entry:                    requestEntry,
