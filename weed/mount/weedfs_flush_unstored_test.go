@@ -319,3 +319,21 @@ func TestPeriodicFlushPastAHoleEndsTheAppendPath(t *testing.T) {
 	require.False(t, appends)
 	r.release()
 }
+
+func TestRefusedPeriodicFlushPastAHoleKeepsTheAppendPath(t *testing.T) {
+	r := openPartlyStored(t, "", []int64{1024}, nil)
+	out := &fuse.OpenOut{}
+	require.Equal(t, fuse.OK, r.wfs.Open(nil, &fuse.OpenIn{InHeader: fuse.InHeader{NodeId: 42}, Flags: syscall.O_WRONLY | syscall.O_APPEND}, out))
+	r.write(1024, 'a', 1024)
+	r.write(2048, 'b', 1024)
+	r.uploaded(5)
+	r.fh.nonAppendWrite = false
+	require.Equal(t, strings.Repeat("O", 1024), r.flushPeriodically())
+	r.peer.mu.Lock()
+	r.peer.refuse = true
+	r.peer.mu.Unlock()
+	require.ErrorIs(t, r.wfs.flushFileMetadata(r.fh), filer_pb.ErrPreconditionFailed)
+	_, appends := r.wfs.appendFlushBase(r.fh)
+	require.True(t, appends)
+	r.release()
+}

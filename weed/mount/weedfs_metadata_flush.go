@@ -244,12 +244,11 @@ func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 		requestEntry = proto.Clone(e).(*filer_pb.Entry)
 	})
 	fh.leftOutTsNs = filer.LatestModifiedTsNs(endEntryAt(requestEntry, eof))
+	// The entry has a hole that those bytes fill where they were written, not
+	// where the filer would append them.
+	var hole bool
 	for _, r := range unstored {
-		if r[0] < int64(filer.FileSize(requestEntry)) {
-			// The entry has a hole that those bytes fill where they were
-			// written, not where the filer would append them.
-			fh.nonAppendWrite = true
-		}
+		hole = hole || r[0] < int64(filer.FileSize(requestEntry))
 	}
 	request := &filer_pb.CreateEntryRequest{
 		Directory:                string(dir),
@@ -269,8 +268,12 @@ func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 	// the request sent again and again: it all shares the time a close has.
 	commit := &commitBudget{left: metadataFlushTimeout}
 	ctx, end := commit.begin(context.Background())
-	resp, merged, err := wfs.createContentEntry(ctx, fh, request, baseSnapshot, true, &contentPublication{}, fold)
+	publication := &contentPublication{}
+	resp, merged, err := wfs.createContentEntry(ctx, fh, request, baseSnapshot, true, publication, fold)
 	end()
+	if hole && (err == nil || publication.mayStore) {
+		fh.nonAppendWrite = true
+	}
 	if err != nil {
 		fold.revert(fh)
 		return err
