@@ -259,3 +259,23 @@ func TestRenameOfAHardLinkWhoseNameWasTakenFails(t *testing.T) {
 	}
 	wantStoredInode(t, store, "/tmp", otherRenameInode)
 }
+
+// A RENAME_NOREPLACE is answered without the check, and the rest of its answer is
+// lost; another client takes the old name. A lookup finds the file at the new name,
+// but not that the name was free before: EIO, as when the whole answer comes.
+func TestNoReplaceRenameAnsweredWithoutTheCheckFailsAfterALostAnswer(t *testing.T) {
+	store := newLostRenameStore()
+	store.capabilities = []string{filer_pb.CapabilityRenameNoReplace}
+	fake := &lostRenameFiler{renameRaceFiler: store, moveLost: true, firstEventOnly: true}
+	fake.lose.Store(1)
+	fake.onLost = func() { putRenameEntry(store, otherRenameEntry("tmp", false)) }
+	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{fake}, lostRenameFile("tmp", lostRenameInode))
+	wfs.streamMutate = newStreamMutateMux(wfs)
+	t.Cleanup(wfs.streamMutate.Close)
+
+	if code := renameWithFlags(wfs, 1, "tmp", "final", RenameNoReplace); code != fuse.EIO {
+		t.Errorf("rename = %v, want EIO: the filer did not say it checked the new name", code)
+	}
+	wantStoredInode(t, store, "/final", lostRenameInode)
+	wantStoredInode(t, store, "/tmp", otherRenameInode)
+}

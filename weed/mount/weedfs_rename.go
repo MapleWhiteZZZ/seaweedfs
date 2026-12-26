@@ -64,7 +64,8 @@ func renameConflicted(err error, request *filer_pb.StreamRenameEntryRequest) boo
 // began, 0 if none.
 // A RENAME_NOREPLACE answered without fail_if_target_exists_checked still has
 // its responses applied (the rename ran, and this mount's own changes do not
-// come back through the subscription), then fails with errRenameNotChecked.
+// come back through the subscription), then fails with errRenameNotChecked,
+// also when the answer was lost after that and a lookup found the move.
 //
 // Those of a directory are applied once the rename has ended. Older filers send
 // them before they commit the move: with the directory under its new name here
@@ -125,7 +126,7 @@ func (wfs *WFS) doRename(ctx context.Context, request *filer_pb.StreamRenameEntr
 		err = applyErr
 	}
 	if err != nil && answerLost.Load() && wfs.renameLandedEarlier(ctx, request, oldPath, newPath, source, sourceInode, newPathLock) {
-		return 0, nil
+		movedTsNs, err = 0, nil
 	}
 	if err == nil && unchecked {
 		return movedTsNs, errRenameNotChecked
