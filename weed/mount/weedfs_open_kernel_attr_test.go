@@ -1436,9 +1436,10 @@ func (s *plusSink) AddEntryPlus(entry fuse.DirEntry) *fuse.EntryOut {
 
 func (s *plusSink) TakesLookupRef() bool { return false }
 
-// A READDIRPLUS that fails after filling entries sends the kernel none of
-// them: their attributes must not count as what it holds.
-func TestFailedReadDirPlusLeavesAttrRecordsUnknown(t *testing.T) {
+// A READDIRPLUS whose next page fails sends the entries it has. With an error the
+// kernel drops them, and never gives back the lookups they came with. The next
+// request has none to send, and fails.
+func TestReadDirPlusSendsWhatItHasWhenTheNextPageFails(t *testing.T) {
 	dir := util.FullPath("/d")
 	var names []string
 	for i := 0; i < batchSize; i++ {
@@ -1454,39 +1455,48 @@ func TestFailedReadDirPlusLeavesAttrRecordsUnknown(t *testing.T) {
 	}
 	dhid, _ := wfs.AcquireDirectoryHandle()
 	defer wfs.ReleaseDirectoryHandle(dhid)
-	readDirPlus := func(sink *plusSink, offset uint64) fuse.Status {
-		return wfs.doReadDirectory(context.Background(), &fuse.ReadIn{
+
+	known := inodeTableSize(wfs.inodeToPath)
+	var listed []uint64
+	var offset uint64
+	for i, want := range []struct {
+		code    fuse.Status
+		entries int
+	}{
+		{fuse.OK, 12}, // with "." and ".."
+		{fuse.OK, batchSize - 10},
+		{fuse.EIO, 0},
+	} {
+		sink := &benchSink{plus: true, takesRef: true, sinkLimit: 1 << 20}
+		if i == 0 {
+			sink.sinkLimit = want.entries
+		}
+		code := wfs.doReadDirectory(context.Background(), &fuse.ReadIn{
 			InHeader: fuse.InHeader{NodeId: dirInode},
 			Fh:       uint64(dhid),
 			Offset:   offset,
 			Size:     1 << 20,
 		}, sink, true)
-	}
-
-	// The first reply takes part of the page; the second takes the rest and
-	// then fails listing the next page.
-	sent := &plusSink{limit: 10}
-	if code := readDirPlus(sent, 0); code != fuse.OK {
-		t.Fatalf("first readdirplus: %v", code)
-	}
-	failed := &plusSink{}
-	if code := readDirPlus(failed, sent.lastOff); code == fuse.OK {
-		t.Fatal("second readdirplus succeeded, want the next page to fail it")
-	}
-	if len(failed.inodes) == 0 {
-		t.Fatal("the failed readdirplus filled no entries")
-	}
-
-	wfs.openMtimeMu.Lock()
-	defer wfs.openMtimeMu.Unlock()
-	for _, inode := range sent.inodes {
-		if record := wfs.kernelAttrRecordOf(inode); record != nil && record.unknown {
-			t.Fatalf("the record of inode %d from a reply that was sent is unknown", inode)
+		if code != want.code || sink.count != want.entries {
+			t.Fatalf("readdirplus %d: %v with %d entries, want %v with %d", i, code, sink.count, want.code, want.entries)
+		}
+		if code == fuse.OK {
+			listed, offset = append(listed, sink.inodes...), sink.lastOff
 		}
 	}
-	for _, inode := range failed.inodes {
-		if record := wfs.kernelAttrRecordOf(inode); record != nil && !record.unknown {
-			t.Fatalf("the record of inode %d counts the failed reply as sent", inode)
+
+	for _, inode := range listed {
+		wfs.openMtimeMu.Lock()
+		record := wfs.kernelAttrRecordOf(inode)
+		if record != nil && record.unknown {
+			t.Errorf("the record of inode %d from a reply that was sent is unknown", inode)
 		}
+		wfs.openMtimeMu.Unlock()
+		if inode != 0 {
+			wfs.Forget(inode, 1)
+		}
+	}
+	if left := inodeTableSize(wfs.inodeToPath); left != known {
+		t.Errorf("%d inodes are left once the kernel has forgotten all it got", left-known)
 	}
 }

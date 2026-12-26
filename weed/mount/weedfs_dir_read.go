@@ -244,22 +244,21 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 			wfs.Forget(unsent, 1)
 		}
 	}()
-	// A failed reply never reaches the kernel: the attributes recorded for its
-	// entries stay unknown.
-	var replied []uint64
 	// The names this reply carries, and the offset of the first: what a later
 	// request resumes after when its handle no longer holds, or never held,
 	// the entries before its offset.
 	var sentNames []string
 	var sentOffset uint64
 	defer func() {
-		if code != fuse.OK {
-			for _, inode := range replied {
-				wfs.distrustKernelAttr(inode)
-			}
-			return
+		if len(sentNames) > 0 {
+			// A walk that fails now still sends the entries it has. The kernel
+			// would drop them with an error, and never forget their lookups.
+			// The next request goes on after them, and fails if it has to.
+			code = fuse.OK
 		}
-		wfs.listedNames.record(input.NodeId, sentOffset, sentNames)
+		if code == fuse.OK {
+			wfs.listedNames.record(input.NodeId, sentOffset, sentNames)
+		}
 	}()
 
 	// index is the position in entryStream, used to calculate the offset for next readdir
@@ -300,7 +299,6 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 				entry = filer.FromPbEntry(string(dirPath), fh.GetEntry().GetEntry())
 			}
 			wfs.outputFilerEntry(entryOut, inode, entry)
-			replied = append(replied, inode)
 			if entry.IsDirectory() {
 				wfs.applyInMemoryDirMtime(&entryOut.Attr, inode)
 			}
