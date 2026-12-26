@@ -318,7 +318,7 @@ func TestStreamMutateRetiresStreamBeforeTokenExpiry(t *testing.T) {
 	_, err := wfs.streamMutate.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{
 		Directory: "/dir", Entry: &filer_pb.Entry{Name: "refused"},
 	})
-	if !errors.Is(err, ErrStreamTransport) {
+	if !errors.Is(err, ErrStreamTransport) || !errors.Is(err, errStreamNotSent) {
 		t.Fatalf("stream create near expiry = %v, want a transport error before sending", err)
 	}
 	if err := createThroughMount(wfs, "late"); err != nil {
@@ -433,8 +433,8 @@ func TestStreamMutateSendLoopHoldsBackRequestOnceMarginIsGone(t *testing.T) {
 	if err := <-slow; err != nil {
 		t.Fatalf("slow send: %v", err)
 	}
-	if err := <-late; !errors.Is(err, ErrStreamTransport) {
-		t.Fatalf("send after the margin was gone = %v, want a transport error", err)
+	if err := <-late; !errors.Is(err, ErrStreamTransport) || !errors.Is(err, errStreamNotSent) {
+		t.Fatalf("send after the margin was gone = %v, want a transport error before sending", err)
 	}
 	if sent := stream.sentNames(); len(sent) != 1 || sent[0] != "slow" {
 		t.Fatalf("stream sent %v, want only slow", sent)

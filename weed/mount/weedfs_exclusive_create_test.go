@@ -330,6 +330,34 @@ func (s *lostLinkAnswer) LookupDirectoryEntry(ctx context.Context, r *filer_pb.L
 	return resp, err
 }
 
+// StreamMutateEntry serves the two changes of a link. One without an answer ends
+// the stream.
+func (s *lostLinkAnswer) StreamMutateEntry(stream filer_pb.SeaweedFiler_StreamMutateEntryServer) error {
+	for {
+		req, err := stream.Recv()
+		if err != nil {
+			return err
+		}
+		resp := &filer_pb.StreamMutateEntryResponse{RequestId: req.RequestId, IsLast: true}
+		if update := req.GetUpdateRequest(); update != nil {
+			updated, err := s.UpdateEntry(stream.Context(), update)
+			if err != nil {
+				return err
+			}
+			resp.Response = &filer_pb.StreamMutateEntryResponse_UpdateResponse{UpdateResponse: updated}
+		} else {
+			created, err := s.CreateEntry(stream.Context(), req.GetCreateRequest())
+			if err != nil {
+				return err
+			}
+			resp.Response = &filer_pb.StreamMutateEntryResponse_CreateResponse{CreateResponse: created}
+		}
+		if err := stream.Send(resp); err != nil {
+			return err
+		}
+	}
+}
+
 // The link's create stores the name, its answer is lost, and the retry is
 // refused over that name: the link stands, and the source keeps its count.
 func TestLinkWhoseAnswerWasLostKeepsItsCount(t *testing.T) {
@@ -349,6 +377,23 @@ func TestLinkWhoseAnswerWasLostKeepsItsCount(t *testing.T) {
 	}
 	if paths := wfs.inodeToPath.GetAllPaths(src); len(paths) != 2 {
 		t.Fatalf("source node has paths %v, want src and lnk", paths)
+	}
+}
+
+// So it does when a filer cannot tell whether its store has the name, and the
+// next filer refuses the link over it.
+func TestLinkStoredByAFilerThatCannotTell(t *testing.T) {
+	fake := &lostLinkAnswer{exclusiveCreateFiler: newExclusiveCreateFiler(), name: "lnk", store: true, err: status.Error(codes.Unknown, "commit result undetermined")}
+	wfs := peerMount(t, fake.exclusiveCreateFiler)
+	startFakeFiler(t, wfs, fake)
+	wfs.option.FilerAddresses = append(wfs.option.FilerAddresses, listenFiler(t, fake))
+	src := linkSource(t, wfs, fake.exclusiveCreateFiler, "src")
+
+	if st := linkAs(wfs, src, "lnk"); st != fuse.OK {
+		t.Fatalf("Link = %v, want OK: the name holds the link", st)
+	}
+	if !linkedTo(fake.exclusiveCreateFiler, "/src", "/lnk") {
+		t.Fatalf("stored src %v, lnk %v: want both names of one file counted twice", fake.stored("/src"), fake.stored("/lnk"))
 	}
 }
 
@@ -408,6 +453,56 @@ func TestLinkReadsTheNameBackBeforeTakingTheCountBack(t *testing.T) {
 			}
 			if tc.want == fuse.EIO && tc.wantLinked && wfs.inodeToPath.IsChildrenCached("/") {
 				t.Fatal("the parent's cached listing should be dropped: the name may hold the link")
+			}
+		})
+	}
+}
+
+// A create whose answer the stream lost can be stored later too, when the filer
+// has refused the one sent in its place.
+func TestLinkLostOnTheStreamKeepsItsCount(t *testing.T) {
+	fake := &lostLinkAnswer{exclusiveCreateFiler: newExclusiveCreateFiler(), name: "lnk", late: true,
+		err: status.Error(codes.Unavailable, "filer restarting"), then: status.Error(codes.PermissionDenied, "no hard link here")}
+	wfs := peerMount(t, fake.exclusiveCreateFiler)
+	startFakeFiler(t, wfs, fake)
+	wfs.streamMutate = newStreamMutateMux(wfs)
+	t.Cleanup(wfs.streamMutate.Close)
+	src := linkSource(t, wfs, fake.exclusiveCreateFiler, "src")
+
+	if st := linkAs(wfs, src, "lnk"); st != fuse.EIO {
+		t.Fatalf("Link = %v, want EIO: the name may hold the link", st)
+	}
+	if !linkedTo(fake.exclusiveCreateFiler, "/src", "/lnk") {
+		t.Fatalf("stored src %v, lnk %v: want two names of one file", fake.stored("/src"), fake.stored("/lnk"))
+	}
+}
+
+// A refusal takes the count back and is EPERM, which programs fall back on,
+// however often the link is sent: the mount asks its next filer too, and a
+// stream that takes no request leaves the send to a call of its own.
+func TestLinkRefusedByEverySend(t *testing.T) {
+	refused := status.Error(codes.PermissionDenied, "no hard link here")
+	for name, prepare := range map[string]func(t *testing.T, wfs *WFS, fake *lostLinkAnswer){
+		"by two filers": func(t *testing.T, wfs *WFS, fake *lostLinkAnswer) {
+			wfs.option.FilerAddresses = append(wfs.option.FilerAddresses, listenFiler(t, fake))
+		},
+		"after a closed stream": func(_ *testing.T, wfs *WFS, _ *lostLinkAnswer) {
+			wfs.streamMutate = newStreamMutateMux(wfs)
+			wfs.streamMutate.Close()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fake := &lostLinkAnswer{exclusiveCreateFiler: newExclusiveCreateFiler(), name: "lnk", err: refused, then: refused}
+			wfs := peerMount(t, fake.exclusiveCreateFiler)
+			startFakeFiler(t, wfs, fake)
+			prepare(t, wfs, fake)
+			src := linkSource(t, wfs, fake.exclusiveCreateFiler, "src")
+
+			if st := linkAs(wfs, src, "lnk"); st != fuse.EPERM {
+				t.Fatalf("Link = %v, want EPERM", st)
+			}
+			if s := fake.stored("/src"); len(s.GetHardLinkId()) != 0 || s.GetHardLinkCounter() != 0 {
+				t.Fatalf("source stored as link %x counted %d, want the plain file back", s.GetHardLinkId(), s.GetHardLinkCounter())
 			}
 		})
 	}

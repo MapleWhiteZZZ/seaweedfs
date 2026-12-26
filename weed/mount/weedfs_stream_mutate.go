@@ -78,6 +78,10 @@ func hasCreateResponse(resp *filer_pb.StreamMutateEntryResponse) bool {
 // whether to fall back to unary RPCs.
 var ErrStreamTransport = errors.New("stream transport error")
 
+// errStreamNotSent is the ErrStreamTransport of a request that never went out:
+// no filer has it.
+var errStreamNotSent = fmt.Errorf("%w: not sent", ErrStreamTransport)
+
 // streamMutateMux multiplexes filer mutation RPCs (create, update, delete,
 // rename) over a single bidirectional gRPC stream. Multiple goroutines can
 // call the mutation methods concurrently; requests are serialized through
@@ -322,7 +326,7 @@ func (m *streamMutateMux) doUnary(ctx context.Context, req *filer_pb.StreamMutat
 		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 			return nil, err
 		}
-		return nil, fmt.Errorf("%w: %v", ErrStreamTransport, err)
+		return nil, fmt.Errorf("%w: %v", errStreamNotSent, err)
 	}
 	defer m.release(gen)
 
@@ -351,7 +355,7 @@ func (m *streamMutateMux) doUnary(ctx context.Context, req *filer_pb.StreamMutat
 	case err := <-sendReq.errCh:
 		sendTimer.Stop()
 		if err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrStreamTransport, err)
+			return nil, err
 		}
 	case <-sendTimer.C:
 		m.teardownStream(gen)
@@ -703,7 +707,7 @@ func (m *streamMutateMux) sendLoop(stream filer_pb.SeaweedFiler_StreamMutateEntr
 				return // defensive: sendCh should not be closed
 			}
 			if req.gen != gen {
-				req.errCh <- fmt.Errorf("%w: stream generation mismatch", ErrStreamTransport)
+				req.errCh <- fmt.Errorf("%w: stream generation mismatch", errStreamNotSent)
 				continue
 			}
 			// A request admitted with the token's margin may have waited here
@@ -711,15 +715,15 @@ func (m *streamMutateMux) sendLoop(stream filer_pb.SeaweedFiler_StreamMutateEntr
 			// sending it lets it go out over unary, which is safe because the
 			// filer never saw it.
 			if m.tokenExpiring(expiresAt) {
-				req.errCh <- fmt.Errorf("%w: filer token expires within %v, not sent", ErrStreamTransport, m.wfs.filerRPCWait())
+				req.errCh <- fmt.Errorf("%w: filer token expires within %v", errStreamNotSent, m.wfs.filerRPCWait())
 				continue
 			}
-			err := stream.Send(req.req)
-			req.errCh <- err
-			if err != nil {
+			if err := stream.Send(req.req); err != nil {
+				req.errCh <- fmt.Errorf("%w: %v", ErrStreamTransport, err)
 				m.teardownStream(gen)
 				return
 			}
+			req.errCh <- nil
 		case <-stop:
 			return
 		}
@@ -819,7 +823,7 @@ func (m *streamMutateMux) drainSendCh() {
 			if !ok {
 				return // defensive: sendCh should not be closed
 			}
-			req.errCh <- fmt.Errorf("%w: stream shutting down", ErrStreamTransport)
+			req.errCh <- fmt.Errorf("%w: stream shutting down", errStreamNotSent)
 		default:
 			return
 		}
