@@ -20,6 +20,10 @@ type contentPublication struct {
 	// writes is the handle's pageWrites before its pages were flushed. A
 	// later write is not in the published chunks, so it keeps the handle dirty.
 	writes uint64
+	// base and mark are the handle's when its pages were flushed. While both
+	// stay, only writes have changed its size.
+	base *filer_pb.Entry
+	mark *baseMark
 	// deferred is a close's flush after it returned, which skips the name
 	// of a handle a rename left marked.
 	deferred bool

@@ -337,3 +337,28 @@ func TestRefusedPeriodicFlushPastAHoleKeepsTheAppendPath(t *testing.T) {
 	require.True(t, appends)
 	r.release()
 }
+
+// An fsync stores the size a truncate gave the file before it, also when a
+// write that lands while it flushes the pages is in no chunk yet.
+func TestFsyncStoresAGrowthBeforeARacingWrite(t *testing.T) {
+	r := openPartlyStored(t, "", []int64{1024}, nil, true)
+	pages := r.fh.dirtyPages.randomWriter.(*ChunkedDirtyPages)
+	upload, sealed := pages.saveDataAsChunk, make(chan struct{})
+	pages.saveDataAsChunk = func(p util.FullPath) filer.SaveDataAsChunkFunctionType {
+		return func(reader io.Reader, name string, offset, ts int64, size uint64) (*filer_pb.FileChunk, error) {
+			if offset == 1024 {
+				close(sealed)
+			}
+			return upload(p)(reader, name, offset, ts, size)
+		}
+	}
+	r.truncate(4000)
+	r.write(1024, 'a', 100)
+	synced := make(chan fuse.Status)
+	go func() { synced <- r.wfs.doFlush(context.Background(), r.fh, 1000, 20, false, 0) }()
+	<-sealed
+	r.write(2048, 'b', 100)
+	r.release()
+	require.Equal(t, fuse.OK, <-synced)
+	require.Equal(t, strings.Repeat("O", 1024)+strings.Repeat("a", 100)+strings.Repeat("\x00", 4000-1124), r.stored())
+}
