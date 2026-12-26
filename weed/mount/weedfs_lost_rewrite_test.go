@@ -129,14 +129,36 @@ func TestFlushOfRewrittenChunksOverAnotherClientsChange(t *testing.T) {
 	peerWrote := func(e *filer_pb.Entry) {
 		e.Chunks = append(e.Chunks, &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 9, FileKey: 90, Cookie: 1}, Offset: 50, Size: 100, ModifiedTsNs: 90})
 	}
+	// A peer's setattr changes the ctime, and a resize the mtime too.
+	peerSetattr := func(e *filer_pb.Entry, resized bool) {
+		if resized {
+			e.Attributes.Mtime++
+		}
+		e.Attributes.Ctime = e.Attributes.Mtime + 1
+	}
 	for _, c := range []struct {
 		name   string
 		stored bool // the rewritten chunks were, with the answers lost
-		change func(e *filer_pb.Entry)
+		// appended: a flush of the rewrite failed unstored, and a chunk was
+		// appended before the flush that was stored
+		appended bool
+		change   func(e *filer_pb.Entry)
 	}{
-		{"written before", false, peerWrote},
-		{"written after the rewrite was stored", true, peerWrote},
-		{"cut after the rewrite was stored", true, func(e *filer_pb.Entry) { e.Chunks[0].Size, e.Attributes.FileSize = 120, 120 }},
+		{"written before", false, false, peerWrote},
+		{"written after the rewrite was stored", true, false, peerWrote},
+		{"cut after the rewrite was stored", true, false, func(e *filer_pb.Entry) { e.Chunks[0].Size, e.Attributes.FileSize = 120, 120 }},
+		{"chmod after the rewrite was stored", true, false, func(e *filer_pb.Entry) {
+			e.Attributes.FileMode ^= 0o004
+			peerSetattr(e, false)
+		}},
+		{"extended after the rewrite was stored", true, false, func(e *filer_pb.Entry) {
+			e.Attributes.FileSize += 4096
+			peerSetattr(e, true)
+		}},
+		{"what was appended to the rewrite cut after it was stored", true, true, func(e *filer_pb.Entry) {
+			e.Chunks, e.Attributes.FileSize = e.Chunks[:len(e.Chunks)-1], 200
+			peerSetattr(e, true)
+		}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			fake := newLostCreateFiler(nil)
@@ -145,6 +167,16 @@ func TestFlushOfRewrittenChunksOverAnotherClientsChange(t *testing.T) {
 				t.Fatalf("first flush: %v", code)
 			}
 			rewriteChunks(fh, 50, 200)
+			if c.appended {
+				fake.lose.Store(1 << 20)
+				fake.stalled.Store(true)
+				if code := wfs.doFlush(context.Background(), fh, 0, 0, false, metadataFlushTimeout/20); code == fuse.OK {
+					t.Fatal("the stalled flush succeeded")
+				}
+				fake.stalled.Store(false)
+				fake.lose.Store(0)
+				appendChunk(fh, 60, 100)
+			}
 			if c.stored {
 				fake.lose.Store(1 << 20)
 				if code := wfs.doFlush(context.Background(), fh, 0, 0, false, metadataFlushTimeout/20); code == fuse.OK {

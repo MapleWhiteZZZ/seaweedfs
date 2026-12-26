@@ -512,10 +512,10 @@ type baseMark struct {
 	// flush's own fold is at hand: past maxFailedFolds the mark keeps none.
 	visible   [][sha256.Size]byte
 	bareSends []bareSend
-	// rewrites digests, as visible does, what such flushes sent with the
-	// handle's chunks rewritten. An entry with those chunks has the rewrite,
-	// and no peer's chunk that it could have been made without.
-	rewrites [][sha256.Size]byte
+	// rewrites keeps, as bareSends does, what such flushes sent with the
+	// handle's chunks rewritten. An entry with those chunks and attributes has
+	// the rewrite, and no peer's change that it could have been made without.
+	rewrites []bareSend
 }
 
 // bareSend is a send without its chunks, and the digest of those a read of
@@ -564,9 +564,10 @@ func (fh *FileHandle) noteFailedFlush(f *chunkFold, sent []*filer_pb.FileChunk, 
 				m.visible = append(m.visible[:1:1], m.visible[2:]...)
 			}
 		}
-		if m.base != nil && m.rewrote {
-			if digest := visibleChunks(sent); !slices.Contains(m.rewrites, digest) {
-				m.rewrites = append(m.rewrites[:len(m.rewrites):len(m.rewrites)], digest)
+		if m.base != nil && m.rewrote && entry != nil {
+			rewrite := bareSend{entry: withoutChunks(entry), visible: visibleChunks(sent)}
+			if !slices.ContainsFunc(m.rewrites, func(r bareSend) bool { return r.visible == rewrite.visible && proto.Equal(r.entry, rewrite.entry) }) {
+				m.rewrites = append(m.rewrites[:len(m.rewrites):len(m.rewrites)], rewrite)
 			}
 		}
 		if m.sent == nil {
@@ -643,12 +644,18 @@ func (m baseMark) unfoldOwn(stored, local *filer_pb.Entry) *filer_pb.Entry {
 	return stored
 }
 
-// storedRewrite reports whether the filer has the handle's rewritten chunks, and
-// no others: those this flush has sent, which only it can have stored, or those
-// of an earlier one that failed over the same base.
+// storedRewrite reports whether the filer has what a send of the handle's
+// rewritten chunks left, and no change since: this flush's, which only it can
+// have stored, or one of an earlier flush that failed over the same base.
 func (m baseMark) storedRewrite(stored, sent *filer_pb.Entry) bool {
-	digest := visibleChunks(m.unfold(stored).GetChunks())
-	return digest == visibleChunks(sent.GetChunks()) || slices.Contains(m.rewrites, digest)
+	stored = m.unfold(stored)
+	digest := visibleChunks(stored.GetChunks())
+	if digest == visibleChunks(sent.GetChunks()) && storedAttributesBySend(stored, sent, sent) {
+		return true
+	}
+	return slices.ContainsFunc(m.rewrites, func(r bareSend) bool {
+		return r.visible == digest && storedAttributesBySend(stored, r.entry, r.entry)
+	})
 }
 
 // unfold returns e with the manifests of the handle's failed flushes replaced
