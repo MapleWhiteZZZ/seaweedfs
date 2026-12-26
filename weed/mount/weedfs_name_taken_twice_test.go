@@ -391,6 +391,22 @@ func TestReleaseDeletedNameOfAFileNotStoredYet(t *testing.T) {
 	}
 }
 
+// A file stored without an inode is marked deleted, since no event finds it by a
+// note.
+func TestReleaseDeletedNameOfAFileStoredWithoutAnInode(t *testing.T) {
+	wfs, _, fh, inode := openPeerUnlinkTestFile(t)
+	base := proto.Clone(fh.baseEntry.Load()).(*filer_pb.Entry)
+	base.Attributes.Inode = 0
+	fh.baseEntry.Store(base)
+	wfs.releaseDeletedName("/tmp")
+	if at, found := wfs.inodeToPath.GetInode("/tmp"); found && at == inode {
+		t.Errorf("/tmp still has inode %d", inode)
+	}
+	if !fh.isDeleted || wfs.fhMap.NotedAt("/tmp") != nil {
+		t.Errorf("deleted: %v, noted: %v", fh.isDeleted, wfs.fhMap.NotedAt("/tmp"))
+	}
+}
+
 // What the answer to a delete tells about the file that is open here.
 func TestRemovedAnother(t *testing.T) {
 	removed := func(entry *filer_pb.Entry) *filer_pb.DeleteEntryResponse {
