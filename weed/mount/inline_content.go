@@ -54,7 +54,7 @@ func (fh *FileHandle) bufferInlineContent(entry *filer_pb.Entry, tsNs int64) err
 // of the entry is in a chunk: published without either, the file would have
 // zeros for it. The caller holds the handle's lock for writing.
 func (fh *FileHandle) storeInlineContent() error {
-	if len(fh.baseEntry.Load().GetContent()) == 0 || !fh.dirtyPages.HasPendingUploads() {
+	if len(fh.baseEntry.Load().GetContent()) == 0 {
 		return nil
 	}
 	return fh.dirtyPages.FlushData()

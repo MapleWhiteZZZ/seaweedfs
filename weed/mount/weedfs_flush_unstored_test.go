@@ -288,4 +288,13 @@ func TestFlushKeepsInlineContentThatIsBeingUploaded(t *testing.T) {
 		require.NoError(t, r.wfs.flushMetadataToFiler(context.Background(), r.fh, "/dir", "file", 1000, 20, nil, publication))
 		require.Equal(t, want, r.stored())
 	})
+	t.Run("whose upload failed", func(t *testing.T) {
+		r := openPartlyStored(t, content, nil, []int64{0})
+		r.fh.dirtyMetadata.Store(true)
+		publication := &contentPublication{writes: r.fh.pageWrites.Load()}
+		r.write(int64(len(content)), 'b', 1024-len(content))
+		require.Eventually(t, r.fh.dirtyPages.HasLostUploads, 5*time.Second, time.Millisecond)
+		require.Error(t, r.wfs.flushMetadataToFiler(context.Background(), r.fh, "/dir", "file", 1000, 20, nil, publication))
+		require.Equal(t, content, r.stored())
+	})
 }
