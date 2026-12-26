@@ -330,7 +330,9 @@ retains the earlier isolation guidance.
 
 1. **Get the repository at the release tag, then the binaries.** The repository holds the units in `deploy/`. The
    binaries are `blockmaster`, `blockvolume` and `sw-block`, all three from the same release. `TAG` is the release,
-   for example `v1.1.4`. Download the release tarball and check it:
+   for example `v1.1.4`. For 1.2, set `TAG` to a 1.2 release (its version starts with `v1.2` on the
+   [Releases page](https://github.com/seaweedfs/seaweedfs/releases)); the store must then run SeaweedFS 4.57 or later on
+   every node. Download the release tarball and check it:
 
    ```sh
    TAG=v1.1.4
@@ -833,8 +835,10 @@ with the same request id, again.
 One snapshot delete per volume at a time: a second delete answers `layout_busy` (`layout: another transaction is
 open`, retryable, exit 1) until the first one's cleaning pass (up to `--chunk-maintenance-interval`, 1 h). Keep retrying it with the same request id.
 
-**Delete a named volume's snapshot.** The holder lists a named volume's snapshots. Each entry's `headGen` is the value
-that `--gen` takes:
+**Delete a named volume's snapshot.** Both the list and the delete below go to the holder's `/chunk/` routes. They are
+off by default: start the holder with `--status-addr` and `--chunk-control-endpoint`, on loopback (the routes carry no
+authentication). Without the second flag the list answers 404. The holder lists a named volume's snapshots. Each
+entry's `headGen` is the value that `--gen` takes:
 
 ```sh
 curl -s "http://STATUS_ADDR/chunk/snapshots?volume=NAME"
@@ -1453,8 +1457,12 @@ Use this only when the holder's host or its disk is lost, or its local copy has 
 local copy are intact, start the volume by name there instead:** it restarts on its own copy and nothing is given up.
 
 1. **Fence the old holder first.** Either its machine is powered off or its process is stopped (`off`), or its links
-   to the guests and to the store are cut and held until it exits (`links`). The product cannot check this. If the
-   statement is false there are two writers and the loss has no bound.
+   to the guests and to the store are both cut and stay cut until its process has ended (`links`). **With `links`
+   the process does not end by itself, with or without the checkpoint timer:** it cannot read the record, so it does
+   not learn that it lost the volume, and it keeps serving its own copy. You may restore while both links are cut.
+   But before you bring back either link, stop the volume's unit on the old host or power the machine off, and check
+   that the process is gone. The product cannot check any of this. If the statement is false, or a link comes back
+   too early, there are two writers and the loss has no bound.
 2. Show the record: `sw-block ops chunk named-restore-show --name NAME --chunk-filer FILER`. It writes nothing. It
    prints the record, what a restore gives up, and the exact restore arguments. A restore serves the image protected
    at the record's position: **all acknowledged writes of the old holder after that position may be lost; no bound
@@ -1844,6 +1852,35 @@ In every v1.1.x:
   replicated. A placement that fails for lack of free volume slots still fails. After `-apply`, run the command again
   without `-apply`: a volume it still lists is still under replicated (with no free slot, `-apply` prints `no progress
   made on N under replicated volumes` and stops); add capacity, then run `-apply` again.
+- **Uploads can keep going to a volume server that is down** (seen once, in a test with SeaweedFS 4.58). A rack's
+  volume server was stopped just after SeaweedFS had grown new volumes on it. For the test's whole limit of 6 minutes
+  the master kept naming that server for new chunks, and every upload failed. What in SeaweedFS causes it is not
+  proven, and nothing seen puts a limit on how long it can last.
+  - **What you see:** the holder logs a WARN `cuts failing: code=cut_stalled` (no upload of the cut succeeded
+    within its progress window, 5 minutes) or `code=remote_unavailable`. Its cause names `connection refused` (or a
+    timeout) at one volume server's address, although the filer answers and other volume servers are up. It logs one WARN per unbroken run of failures with the same code, and `Repeats` counts that run. On
+    `/status/durable`, `Chunk.Stats.LastCutFailure` holds `Repeats` and names the same address, and `UnprotectedBytes`
+    beside it grows with every guest write. An upload that happens to go to another volume can still succeed, so
+    checkpoints may fail only some of the time.
+  - **What is safe:** guest I/O goes on, and what the volume acknowledged stays in its local data on this host, while
+    there is local space for it. The last committed checkpoint stays valid. A read of data that is not local yet (a
+    volume started from an image, or restored) still needs the store, so it can wait or fail.
+  - **What is at risk:** everything acknowledged after the last committed checkpoint exists on this host only. While
+    checkpoints fail, that loss window grows without a bound: a lost host or disk loses all of it.
+  - **What to do:** keep the volume's host and its disk running. Do not stop, detach, move or restore the volume: a
+    stop's final checkpoint fails in the same way. Bring the named volume server back at the same address. If it
+    cannot come back, look in `weed shell` with `volume.list` for volumes that still show it; restarting the SeaweedFS
+    master makes it build that list again from the servers that report to it. Neither step was tested for this fault.
+  - **How to tell that it is over for a volume:** once the server is back, note the volume's `HeadLSN` while
+    `Chunk.RemoteLSN` is still behind it. If no cut comes on its own (`--chunk-capture-interval` is 0, the default for a
+    volume that is not named; no snapshot schedule runs; and less than `--chunk-cut-distance-bytes` was written since
+    the last checkpoint, or that is 0), run one, since the writes stay local until a checkpoint commits:
+    `sw-block ops chunk cut --volume NAME --status-addr STATUS_ADDR`, plus `--at ID,EPOCH` from the holder's start line
+    for a named volume. That needs a holder started with `--status-addr` and `--chunk-control-endpoint`; without them
+    this manual cut is not available. When `Chunk.RemoteLSN` has reached the noted number, a committed checkpoint covers
+    everything written up to then. Do not go by `LastCutNs` or by `LastCutFailure` being gone: a checkpoint with nothing
+    new to upload changes both. One successful upload does not show that SeaweedFS places every new chunk well, so watch
+    several checkpoints, and every volume.
 - **No guest freeze.** Snapshots are crash-consistent only.
 - **Shared I/O caps** can starve a volume or blockmaster (section 8).
 - **The finalize is one-way** (section 7).
@@ -1947,16 +1984,24 @@ two hosts, follow the host-by-host order there. Where SeaweedFS was already runn
 
 ## Appendix A. Build from source
 
-Build in the clone from section 1, step 1. Use the Go version that `go.mod`'s `toolchain` line names (`go1.27.5`);
-its `go` line (`go 1.26.0`) is the oldest Go that builds it. Take that Linux archive from https://go.dev/dl/ and
-check its sha256 against the one that page lists.
+Build in the clone from section 1, step 1. The Go version depends on the release you cloned, so read it from that
+clone's `go.mod`. The `go` line is the oldest Go that builds it. Use the version that the `toolchain` line names; if
+there is no such line, use a release that is not older than the `go` line.
+
+| Release | `go` line | `toolchain` line |
+|---|---|---|
+| 1.2 | `go 1.26.0` | `go1.27.5` |
+| v1.1.2 to v1.1.4 | `go 1.25.0` | none |
+
+Take that Linux archive from https://go.dev/dl/ and check its sha256 against the one that page lists.
 
 ```sh
-grep -E '^(go|toolchain) ' go.mod                    # go 1.26.0 and toolchain go1.27.5
-GOVER=1.27.5                                         # the version of the toolchain line
-curl -fsSLO https://go.dev/dl/go$GOVER.linux-amd64.tar.gz
-sha256sum go$GOVER.linux-amd64.tar.gz                # must equal the sha256 shown on https://go.dev/dl/
-mkdir -p "$HOME/go$GOVER" && tar -C "$HOME/go$GOVER" -xzf go$GOVER.linux-amd64.tar.gz   # leaves any other Go alone
+grep -E '^(go|toolchain) ' go.mod                    # the table's line for your release
+GOVER=1.27.5                                         # 1.2's; for another release, the version chosen above
+ARCH=amd64                                           # arm64 on an arm64 host
+curl -fsSLO https://go.dev/dl/go$GOVER.linux-$ARCH.tar.gz
+sha256sum go$GOVER.linux-$ARCH.tar.gz                # must equal the sha256 shown on https://go.dev/dl/
+mkdir -p "$HOME/go$GOVER" && tar -C "$HOME/go$GOVER" -xzf go$GOVER.linux-$ARCH.tar.gz   # leaves any other Go alone
 export PATH="$HOME/go$GOVER/go/bin:$PATH"            # this Go first
 go version                                           # must print go$GOVER
 for b in blockmaster blockvolume sw-block; do go build -o $b ./cmd/$b; done
