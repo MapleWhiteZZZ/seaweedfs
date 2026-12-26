@@ -279,3 +279,51 @@ func TestNoReplaceRenameAnsweredWithoutTheCheckFailsAfterALostAnswer(t *testing.
 	wantStoredInode(t, store, "/final", lostRenameInode)
 	wantStoredInode(t, store, "/tmp", otherRenameInode)
 }
+
+// The first attempt did not reach the store, and the filer asked next is behind:
+// it still has the file at the new name, where it was before it was renamed to the
+// old one. That older version is no sign of the move, which is sent again.
+func TestRenameIsSentAgainToAFilerThatStillHasTheFileAtTheNewName(t *testing.T) {
+	source := lostRenameFile("tmp", lostRenameInode)
+	source.CommitTsNs = 5000
+	before := proto.Clone(source).(*filer_pb.Entry)
+	before.Name, before.CommitTsNs = "final", 4000
+	store := newLostRenameStore()
+	first := &lostRenameFiler{renameRaceFiler: store}
+	next := &lostRenameFiler{renameRaceFiler: store, behind: map[util.FullPath]*filer_pb.Entry{"/final": before}}
+	first.lose.Store(1)
+	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{first, next}, source)
+
+	if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.OK {
+		t.Errorf("rename = %v, want OK", code)
+	}
+	if first.renames.Load() != 1 || next.renames.Load() != 1 {
+		t.Errorf("renames sent to the first = %d, to the next = %d, want 1 and 1", first.renames.Load(), next.renames.Load())
+	}
+	wantStoredInode(t, store, "/final", lostRenameInode)
+	if left := store.stored("/tmp"); left != nil {
+		t.Errorf("the filer still has %v at the old name", left)
+	}
+}
+
+// The rename sent again fails, and the filers asked for the outcome are behind as
+// well: the file they show at the new name is the older version, which tells
+// nothing of a move, and the rename fails.
+func TestRenameOutcomeReadFromFilersThatAreBehindFails(t *testing.T) {
+	source := lostRenameFile("tmp", lostRenameInode)
+	source.CommitTsNs = 5000
+	before := proto.Clone(source).(*filer_pb.Entry)
+	before.Name, before.CommitTsNs = "final", 4000
+	behind := map[util.FullPath]*filer_pb.Entry{"/final": before}
+	store := newLostRenameStore()
+	store.failRenames = true
+	first := &lostRenameFiler{renameRaceFiler: store, behind: behind}
+	next := &lostRenameFiler{renameRaceFiler: store, behind: behind}
+	first.lose.Store(1)
+	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{first, next}, source)
+
+	if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.EIO {
+		t.Errorf("rename = %v, want EIO: the file was never moved", code)
+	}
+	wantStoredInode(t, store, "/tmp", lostRenameInode)
+}

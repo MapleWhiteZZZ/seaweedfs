@@ -248,7 +248,7 @@ func checkRenameSource(ctx context.Context, client filer_pb.SeaweedFilerClient, 
 		return err
 	}
 	moved, movedErr := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: request.NewDirectory, Name: request.NewName})
-	if movedErr == nil && canBeSameEntry(source, moved.Entry) {
+	if movedErr == nil && canBeSameEntry(source, moved.Entry) && !storedBefore(moved.Entry, source) {
 		return err
 	}
 	if errors.Is(movedErr, filer_pb.ErrNotFound) {
@@ -293,7 +293,7 @@ func (wfs *WFS) renameLandedEarlier(ctx context.Context, request *filer_pb.Strea
 		return false
 	}
 	moved := wfs.renameOutcome(ctx, request, source)
-	if !sameRenamedFile(source, moved) {
+	if !sameRenamedFile(source, moved) || storedBefore(moved, source) {
 		return false
 	}
 	// The destination half of the filer's rename events, at the commit stamp
@@ -429,6 +429,13 @@ func canBeSameEntry(source, found *filer_pb.Entry) bool {
 	a, b := source.GetAttributes(), found.GetAttributes()
 	return source.GetIsDirectory() == found.GetIsDirectory() && a.GetCrtime() == b.GetCrtime() &&
 		(a.GetInode() == b.GetInode() || a.GetInode() == 0 || b.GetInode() == 0)
+}
+
+// storedBefore reports whether found, read at a rename's new name, is a version
+// older than source: a rename stamps what it moves anew. A filer that shows it
+// there is behind the move that put source at the old name.
+func storedBefore(found, source *filer_pb.Entry) bool {
+	return found.GetCommitTsNs() != 0 && found.GetCommitTsNs() < source.GetCommitTsNs()
 }
 
 // sameRenamedFile reports whether moved, found at a rename's destination, is

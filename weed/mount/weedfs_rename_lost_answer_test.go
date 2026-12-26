@@ -53,6 +53,9 @@ type lostRenameFiler struct {
 	// missLookups answers every lookup with not found, as a filer does whose own
 	// store is behind. The rename it passes on to one that is not.
 	missLookups bool
+	// behind answers lookups from these entries instead, as a filer does whose
+	// own store has not caught up with the moves of the others.
+	behind map[util.FullPath]*filer_pb.Entry
 	// firstEventOnly makes a rename lost on the mux deliver its first event,
 	// the entry under the new name, before it goes silent.
 	firstEventOnly bool
@@ -146,6 +149,12 @@ func (s *lostRenameFiler) LookupDirectoryEntry(ctx context.Context, r *filer_pb.
 		return nil, status.Error(codes.PermissionDenied, "lookups refused")
 	}
 	if s.missLookups {
+		return nil, filer_pb.ErrNotFound
+	}
+	if s.behind != nil {
+		if entry := s.behind[util.NewFullPath(r.Directory, r.Name)]; entry != nil {
+			return &filer_pb.LookupDirectoryEntryResponse{Entry: proto.Clone(entry).(*filer_pb.Entry)}, nil
+		}
 		return nil, filer_pb.ErrNotFound
 	}
 	if s.stallLookups || n <= s.stallFirstLookups {
