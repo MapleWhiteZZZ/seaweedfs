@@ -31,6 +31,9 @@ type hardLinkFiler struct {
 	records map[string]*filer_pb.Entry
 	blobs   map[string]*filer_pb.Entry
 	stamp   int64
+	// noStamps leaves the commit stamp out of what is stored, as a filer does
+	// that has none. The answers still have the position.
+	noStamps bool
 	// failLookups fails that many lookups of failName once a delete ran.
 	failName    string
 	failLookups int
@@ -74,6 +77,9 @@ type hardLinkFiler struct {
 	// lookupEntered, when set, runs as a lookup of the name arrives, before
 	// it takes the store's lock.
 	lookupEntered func(ctx context.Context, name string)
+	// lookupAnswered, when set, runs once a lookup of the name has its answer,
+	// before the mount gets it, without the store's lock.
+	lookupAnswered func(name string)
 }
 
 func (s *hardLinkFiler) onLookup(entered func(ctx context.Context, name string)) {
@@ -100,6 +106,9 @@ func (s *hardLinkFiler) store(entry *filer_pb.Entry) *filer_pb.Entry {
 	s.stamp++
 	stored := filer.FromPbEntry("/", entry).ToProtoEntry()
 	stored.CommitTsNs = s.stamp
+	if s.noStamps {
+		stored.CommitTsNs = 0
+	}
 	if old := s.records[entry.Name]; old != nil && len(old.HardLinkId) > 0 && string(old.HardLinkId) != string(entry.HardLinkId) {
 		s.unlinkBlob(old.HardLinkId)
 	}
@@ -124,8 +133,11 @@ func (s *hardLinkFiler) unlinkBlob(id []byte) {
 
 func (s *hardLinkFiler) LookupDirectoryEntry(ctx context.Context, r *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	s.mu.Lock()
-	entered := s.lookupEntered
+	entered, answered := s.lookupEntered, s.lookupAnswered
 	s.mu.Unlock()
+	if answered != nil {
+		defer answered(r.Name)
+	}
 	if entered != nil {
 		entered(ctx, r.Name)
 		if err := ctx.Err(); err != nil {
@@ -172,9 +184,9 @@ func (s *hardLinkFiler) CreateEntry(ctx context.Context, r *filer_pb.CreateEntry
 			return nil, err
 		}
 	}
-	return &filer_pb.CreateEntryResponse{LogTsNs: stored.CommitTsNs, MetadataEvent: &filer_pb.SubscribeMetadataResponse{
+	return &filer_pb.CreateEntryResponse{LogTsNs: s.stamp, MetadataEvent: &filer_pb.SubscribeMetadataResponse{
 		Directory:         r.Directory,
-		TsNs:              stored.CommitTsNs,
+		TsNs:              s.stamp,
 		EventNotification: &filer_pb.EventNotification{OldEntry: current, NewEntry: stored, NewParentPath: r.Directory},
 	}}, nil
 }
@@ -320,6 +332,15 @@ func failSurvivorReads(fake *hardLinkFiler, fail bool) {
 
 func linkHandleChunk(key uint64, offset int64) *filer_pb.FileChunk {
 	return &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 1, FileKey: key, Cookie: 1}, Offset: offset, Size: 100, ModifiedTsNs: int64(key)}
+}
+
+// writeUnstored leaves the handle with one more chunk and not flushed.
+func writeUnstored(fh *FileHandle) {
+	fh.UpdateEntry(func(e *filer_pb.Entry) {
+		e.Chunks = append(e.Chunks, linkHandleChunk(2, 100))
+		e.Attributes.FileSize = 200
+	})
+	fh.dirtyMetadata.Store(true)
 }
 
 // openLinkTestFile stores "/tmp" as the filer holds a flushed file and opens
