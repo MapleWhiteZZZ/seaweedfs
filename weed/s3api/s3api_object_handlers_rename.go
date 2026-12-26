@@ -480,11 +480,17 @@ func (s3a *S3ApiServer) renameKeyHoldingNestedKeys(bucket, srcObject, dstObject 
 	dstPath := util.FullPath(s3a.toFilerPath(bucket, dstObject))
 	dstDir, dstName := dstPath.DirAndName()
 
+	// A manifest chunk is not object data, what it holds is.
+	if _, err := s3a.flattenManifestChunks(context.Background(), srcEntry); err != nil {
+		glog.Errorf("RenameObject %s: resolve manifest chunks of %s: %v", bucket, srcObject, err)
+		return manifestResolveErrorCode(err)
+	}
 	chunks, err := s3a.copyChunks(context.Background(), srcEntry, string(dstPath))
 	if err != nil {
 		glog.Errorf("RenameObject %s: copy chunks of %s: %v", bucket, srcObject, err)
 		return s3err.ErrInternalError
 	}
+	keepChunkPrecedence(chunks, srcEntry.GetChunks())
 
 	if err := s3a.mkFile(dstDir, dstName, chunks, func(entry *filer_pb.Entry) {
 		copyEntryToTarget(entry, srcEntry)
