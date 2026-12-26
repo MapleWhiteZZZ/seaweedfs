@@ -2,6 +2,7 @@ package mount
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -681,21 +682,7 @@ func TestReadDirOfAListingDroppedMeanwhile(t *testing.T) {
 			if err := wfs.metaCache.CompleteDirectoryBuild(ctx, dir, 1000, nil); err != nil {
 				t.Fatalf("complete build: %v", err)
 			}
-			makeStale := func() {
-				for i := range 64 {
-					resp := &filer_pb.SubscribeMetadataResponse{
-						Directory: string(dir),
-						EventNotification: &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{
-							Name:       names[len(names)-1-i],
-							Attributes: &filer_pb.FuseAttributes{Crtime: 1, Mtime: 1, FileMode: 0o100644, FileSize: 1},
-						}},
-						TsNs: 2000 + int64(i),
-					}
-					if err := wfs.metaCache.ApplyMetadataResponse(ctx, resp, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
-						t.Fatalf("apply: %v", err)
-					}
-				}
-			}
+			makeStale := func() { makeListingStale(t, wfs, dir, names) }
 			if tc.replies == 0 {
 				makeStale()
 			}
@@ -709,6 +696,90 @@ func TestReadDirOfAListingDroppedMeanwhile(t *testing.T) {
 				}
 			}), names[tc.first:])
 		})
+	}
+}
+
+// makeListingStale changes the last 64 names after a build at 1000, so that a
+// listing refreshes that part from the filer first.
+func makeListingStale(t *testing.T, wfs *WFS, dir util.FullPath, names []string) {
+	t.Helper()
+	for i := range 64 {
+		resp := &filer_pb.SubscribeMetadataResponse{
+			Directory: string(dir),
+			EventNotification: &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{
+				Name:       names[len(names)-1-i],
+				Attributes: &filer_pb.FuseAttributes{Crtime: 1, Mtime: 1, FileMode: 0o100644, FileSize: 1},
+			}},
+			TsNs: 2000 + int64(i),
+		}
+		if err := wfs.metaCache.ApplyMetadataResponse(context.Background(), resp, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
+			t.Fatalf("apply: %v", err)
+		}
+	}
+}
+
+// failingFilerServer drops the cached listing and serves one listing, and
+// fails every one after it.
+type failingFilerServer struct {
+	listingFilerServer
+	served atomic.Bool
+	drop   func()
+}
+
+func (s *failingFilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
+	if s.served.Swap(true) {
+		return errors.New("filer went away")
+	}
+	s.drop()
+	return s.listingFilerServer.ListEntries(req, stream)
+}
+
+// A READDIRPLUS reply that starts from the cache and that the filer then
+// cannot finish never reaches the kernel, which so never forgets the entries
+// it carried: their references go back with the failed reply.
+func TestFailedReadDirPlusGivesItsLookupsBack(t *testing.T) {
+	ctx := context.Background()
+	dir := util.FullPath("/d")
+	var names []string
+	for i := 0; i < 2000; i++ {
+		names = append(names, fmt.Sprintf("f%05d", i))
+	}
+	wfs := newPagingWFS(t, dir, names, 0)
+	startFakeFiler(t, wfs, &failingFilerServer{listingFilerServer: listingFilerServer{names: names}, drop: func() {
+		wfs.purgeDirectoryCache(dir)
+		waitUntil(t, "the cached listing to go", func() bool { return !wfs.metaCache.IsDirectoryCached(dir) })
+	}})
+	if err := wfs.metaCache.BeginDirectoryBuild(ctx, dir); err != nil {
+		t.Fatalf("begin build: %v", err)
+	}
+	if err := wfs.metaCache.CompleteDirectoryBuild(ctx, dir, 1000, nil); err != nil {
+		t.Fatalf("complete build: %v", err)
+	}
+	dirInode, found := wfs.inodeToPath.GetInode(dir)
+	if !found {
+		t.Fatalf("no inode for %s", dir)
+	}
+	dhid, _ := wfs.AcquireDirectoryHandle()
+	defer wfs.ReleaseDirectoryHandle(dhid)
+
+	sink := &benchSink{plus: true, takesRef: true, sinkLimit: 64}
+	in := &fuse.ReadIn{InHeader: fuse.InHeader{NodeId: dirInode}, Fh: uint64(dhid), Size: 1 << 20}
+	if code := wfs.doReadDirectory(ctx, in, sink, true); code != fuse.OK {
+		t.Fatalf("first reply: %v", code)
+	}
+	makeListingStale(t, wfs, dir, names)
+	held := inodeTableSize(wfs.inodeToPath)
+
+	in.Offset = sink.lastOff
+	sink.reset()
+	if code := wfs.doReadDirectory(ctx, in, sink, true); code == fuse.OK {
+		t.Fatalf("the reply succeeded with the filer gone")
+	}
+	if sink.count == 0 {
+		t.Fatalf("the failed reply carried no cached entry")
+	}
+	if got := inodeTableSize(wfs.inodeToPath); got != held {
+		t.Errorf("the inode table holds %d inodes after the failed reply, want %d", got, held)
 	}
 }
 
