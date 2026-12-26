@@ -391,19 +391,35 @@ func TestReleaseDeletedNameOfAFileNotStoredYet(t *testing.T) {
 	}
 }
 
-// A file stored without an inode is marked deleted, since no event finds it by a
-// note.
-func TestReleaseDeletedNameOfAFileStoredWithoutAnInode(t *testing.T) {
-	wfs, _, fh, inode := openPeerUnlinkTestFile(t)
-	base := proto.Clone(fh.baseEntry.Load()).(*filer_pb.Entry)
-	base.Attributes.Inode = 0
-	fh.baseEntry.Store(base)
-	wfs.releaseDeletedName("/tmp")
-	if at, found := wfs.inodeToPath.GetInode("/tmp"); found && at == inode {
-		t.Errorf("/tmp still has inode %d", inode)
+// storeWithout has the handle's base stored without an inode or without a
+// creation time, by which no event finds it.
+func storeWithout(fh *FileHandle, inode, crtime bool) {
+	if !inode && !crtime {
+		return
 	}
-	if !fh.isDeleted || wfs.fhMap.NotedAt("/tmp") != nil {
-		t.Errorf("deleted: %v, noted: %v", fh.isDeleted, wfs.fhMap.NotedAt("/tmp"))
+	base := proto.Clone(fh.baseEntry.Load()).(*filer_pb.Entry)
+	if inode {
+		base.Attributes.Inode = 0
+	}
+	if crtime {
+		base.Attributes.Crtime = 0
+	}
+	fh.baseEntry.Store(base)
+}
+
+// A file stored without an inode or a creation time is marked deleted, since no
+// event finds it by a note.
+func TestReleaseDeletedNameOfAFileStoredWithoutAnInode(t *testing.T) {
+	for _, crtime := range []bool{false, true} {
+		wfs, _, fh, inode := openPeerUnlinkTestFile(t)
+		storeWithout(fh, !crtime, crtime)
+		wfs.releaseDeletedName("/tmp")
+		if at, found := wfs.inodeToPath.GetInode("/tmp"); found && at == inode {
+			t.Errorf("without crtime %v: /tmp still has inode %d", crtime, inode)
+		}
+		if !fh.isDeleted || wfs.fhMap.NotedAt("/tmp") != nil {
+			t.Errorf("without crtime %v: deleted: %v, noted: %v", crtime, fh.isDeleted, wfs.fhMap.NotedAt("/tmp"))
+		}
 	}
 }
 
@@ -414,10 +430,10 @@ func TestRemovedAnother(t *testing.T) {
 	}
 	file, another, none := removed(smallFile("tmp", 42, 1)), removed(smallFile("tmp", 44, 1)), &filer_pb.DeleteEntryResponse{}
 	for _, c := range []struct {
-		name                                           string
-		resp                                           *filer_pb.DeleteEntryResponse
-		older, answerLost, deleted, notStored, noInode bool
-		want                                           bool
+		name                                                     string
+		resp                                                     *filer_pb.DeleteEntryResponse
+		older, answerLost, deleted, notStored, noInode, noCrtime bool
+		want                                                     bool
 	}{
 		{name: "the file", resp: file},
 		{name: "another file", resp: another, want: true},
@@ -428,6 +444,7 @@ func TestRemovedAnother(t *testing.T) {
 		{name: "none, for a deleted file", resp: none, deleted: true},
 		{name: "none, for a file not stored yet", resp: none, notStored: true},
 		{name: "none, for a file stored without an inode", resp: none, noInode: true},
+		{name: "none, for a file stored without a creation time", resp: none, noCrtime: true},
 	} {
 		wfs, _, fh, _ := openPeerUnlinkTestFile(t)
 		wfs.answersTell.Store(!c.older)
@@ -435,11 +452,7 @@ func TestRemovedAnother(t *testing.T) {
 		if c.notStored {
 			fh.baseEntry.Store(nil)
 		}
-		if c.noInode {
-			base := proto.Clone(fh.baseEntry.Load()).(*filer_pb.Entry)
-			base.Attributes.Inode = 0
-			fh.baseEntry.Store(base)
-		}
+		storeWithout(fh, c.noInode, c.noCrtime)
 		if got := wfs.removedAnother(fh, c.resp, c.answerLost); got != c.want {
 			t.Errorf("%s: %v, want %v", c.name, got, c.want)
 		}
@@ -482,17 +495,21 @@ func TestAnswerToADeleteTells(t *testing.T) {
 // say, the rename goes by what is known here.
 func TestLeftBeforeRename(t *testing.T) {
 	for _, c := range []struct {
-		name string
-		at   *filer_pb.Entry
-		fail bool
-		want bool
+		name              string
+		at                *filer_pb.Entry
+		fail              bool
+		noInode, noCrtime bool
+		want              bool
 	}{
 		{name: "the file", at: smallFile("tmp", 42, 1)},
 		{name: "another file", at: smallFile("tmp", 44, 1), want: true},
 		{name: "none", want: true},
 		{name: "the filer cannot say", fail: true},
+		{name: "none, for a file stored without an inode", noInode: true},
+		{name: "none, for a file stored without a creation time", noCrtime: true},
 	} {
 		wfs, fake, fh, inode := openPeerUnlinkTestFile(t)
+		storeWithout(fh, c.noInode, c.noCrtime)
 		fake.mu.Lock()
 		delete(fake.records, "tmp")
 		if c.at != nil {

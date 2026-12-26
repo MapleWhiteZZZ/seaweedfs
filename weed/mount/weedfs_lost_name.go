@@ -153,6 +153,13 @@ func (wfs *WFS) noteTakenName(fh *FileHandle, path util.FullPath) {
 	wfs.dropNameLease(fh)
 }
 
+// noteFindable reports whether an event can find the handle of the stored file
+// base by a note: holdsFileOf needs its inode number and its creation time.
+func noteFindable(base *filer_pb.Entry) bool {
+	a := base.GetAttributes()
+	return a.GetInode() != 0 && a.GetCrtime() != 0
+}
+
 // noteAnswer learns from the filer's answer to a create or a delete whether its
 // answers carry the event of the change, see answersTell.
 func (wfs *WFS) noteAnswer(resp interface {
@@ -165,11 +172,10 @@ func (wfs *WFS) noteAnswer(resp interface {
 
 // removedAnother reports whether the delete that the filer answered with resp did
 // not remove the handle's file: the filer had another at the name, or none. After
-// an answer that was lost, none may be the work of the first send. No event
-// finds a file stored without an inode by its note. The caller holds the
-// handle's lock.
+// an answer that was lost, none may be the work of the first send. The caller
+// holds the handle's lock.
 func (wfs *WFS) removedAnother(fh *FileHandle, resp *filer_pb.DeleteEntryResponse, answerLost bool) bool {
-	if fh == nil || fh.isDeleted || fh.baseEntry.Load().GetAttributes().GetInode() == 0 || answerLost {
+	if fh == nil || fh.isDeleted || !noteFindable(fh.baseEntry.Load()) || answerLost {
 		return false
 	}
 	event := resp.GetMetadataEvent()
@@ -192,7 +198,7 @@ func (wfs *WFS) leftBeforeRename(ctx context.Context, inode uint64, path util.Fu
 	lock := wfs.fhLockTable.AcquireLock("leftBeforeRename", fh.fh, util.ExclusiveLock)
 	defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
 	base := fh.baseEntry.Load()
-	if fh.isDeleted || base.GetAttributes().GetInode() == 0 || len(base.HardLinkId) > 0 {
+	if fh.isDeleted || !noteFindable(base) || len(base.HardLinkId) > 0 {
 		return false
 	}
 	ctx, cancel := context.WithTimeout(ctx, wfs.filerRPCWait())

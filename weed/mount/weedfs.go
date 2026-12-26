@@ -2290,8 +2290,7 @@ func isLinkOf(linked, base *filer_pb.Entry) bool {
 // by a peer, one a peer renamed away, or one with another name, which lives on
 // there. The event of a peer may not have arrived. The create then gets an inode
 // and a handle of its own. A file made here and not on the filer yet keeps the
-// name. One stored without an inode is marked deleted: no event finds it by a
-// note.
+// name. One that no event finds by a note (see noteFindable) is marked deleted.
 func (wfs *WFS) releaseDeletedName(path util.FullPath) {
 	inode, found := wfs.inodeToPath.GetInode(path)
 	if !found {
@@ -2313,7 +2312,7 @@ func (wfs *WFS) releaseDeletedName(path util.FullPath) {
 		}
 		switch {
 		case wfs.leaveLastName(fh, base.HardLinkId):
-		case base.GetAttributes().GetInode() == 0:
+		case !noteFindable(base):
 			fh.isDeleted = true
 			fh.deleteEpoch++
 			wfs.dropNameLease(fh)
