@@ -50,6 +50,9 @@ type lostRenameFiler struct {
 	expireFirstLookups int32
 	// refuseLookups answers every lookup with a failure of the filer's own.
 	refuseLookups bool
+	// missLookups answers every lookup with not found, as a filer does whose own
+	// store is behind. The rename it passes on to one that is not.
+	missLookups bool
 	// firstEventOnly makes a rename lost on the mux deliver its first event,
 	// the entry under the new name, before it goes silent.
 	firstEventOnly bool
@@ -141,6 +144,9 @@ func (s *lostRenameFiler) LookupDirectoryEntry(ctx context.Context, r *filer_pb.
 	n := s.lookups.Add(1)
 	if s.refuseLookups {
 		return nil, status.Error(codes.PermissionDenied, "lookups refused")
+	}
+	if s.missLookups {
+		return nil, filer_pb.ErrNotFound
 	}
 	if s.stallLookups || n <= s.stallFirstLookups {
 		<-ctx.Done()

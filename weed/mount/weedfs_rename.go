@@ -141,8 +141,8 @@ func (wfs *WFS) doRename(ctx context.Context, request *filer_pb.StreamRenameEntr
 // the entry the retry finds gone.
 //
 // So it may have when another client has put something at the old name since,
-// and a retry would move that over what this rename moved. After a lost answer
-// the rename is sent again only if source is still at the old name.
+// and a retry would move that over what this rename moved: see
+// checkRenameSource.
 func (wfs *WFS) sendRename(ctx context.Context, request *filer_pb.StreamRenameEntryRequest, oldPath, newPath util.FullPath, source *filer_pb.Entry, answerLost *atomic.Bool, handle func(*filer_pb.StreamRenameEntryResponse) error) error {
 	defer wfs.lookupAnswers.change(oldPath)()
 	defer wfs.lookupAnswers.change(newPath)()
@@ -180,12 +180,8 @@ func (wfs *WFS) sendRename(ctx context.Context, request *filer_pb.StreamRenameEn
 		defer silence.Stop()
 
 		if answerLost.Load() && source != nil {
-			found, err := filer_pb.LookupEntry(streamCtx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: request.OldDirectory, Name: request.OldName})
-			if err != nil {
-				return fmt.Errorf("look up %s before its rename is sent again: %w", oldPath, err)
-			}
-			if !canBeSameEntry(source, found.Entry) {
-				return fmt.Errorf("%s holds another entry since its rename was sent", oldPath)
+			if err := checkRenameSource(streamCtx, client, request, source); err != nil {
+				return fmt.Errorf("rename %s again after a lost answer: %w", oldPath, err)
 			}
 			silence.Reset(wfs.filerRPCWait())
 		}
@@ -235,6 +231,29 @@ func (wfs *WFS) sendRename(ctx context.Context, request *filer_pb.StreamRenameEn
 		return fmt.Errorf("%w; retried: %v", streamErr, err)
 	}
 	return err
+}
+
+// checkRenameSource returns why a rename whose answer was lost must not be sent
+// to the filer again: the old name holds something else than source, or the new
+// name has source already. A filer that has it at neither gets the rename all the
+// same. If it keeps a store of its own, that may be behind, and it passes the
+// rename, though not a lookup, on to the filer that has the source.
+func checkRenameSource(ctx context.Context, client filer_pb.SeaweedFilerClient, request *filer_pb.StreamRenameEntryRequest, source *filer_pb.Entry) error {
+	found, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: request.OldDirectory, Name: request.OldName})
+	if err == nil && !canBeSameEntry(source, found.Entry) {
+		return errors.New("another entry has the name")
+	}
+	if !errors.Is(err, filer_pb.ErrNotFound) {
+		return err
+	}
+	moved, movedErr := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: request.NewDirectory, Name: request.NewName})
+	if movedErr == nil && canBeSameEntry(source, moved.Entry) {
+		return err
+	}
+	if errors.Is(movedErr, filer_pb.ErrNotFound) {
+		return nil
+	}
+	return movedErr
 }
 
 // renameAnswerLost reports whether a rename attempt failed without the filer's

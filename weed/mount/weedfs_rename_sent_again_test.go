@@ -174,6 +174,23 @@ func TestRenameIsSentAgainWhileItsSourceIsThere(t *testing.T) {
 	}
 }
 
+// The filer that is asked next does not have the source, but can pass the rename on
+// to the one that does: that it finds nothing does not end the rename.
+func TestRenameIsSentAgainToAFilerWithoutItsSource(t *testing.T) {
+	store := newLostRenameStore()
+	first, next := &lostRenameFiler{renameRaceFiler: store}, &lostRenameFiler{renameRaceFiler: store, missLookups: true}
+	first.lose.Store(1)
+	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{first, next}, lostRenameFile("tmp", lostRenameInode))
+
+	if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.OK {
+		t.Errorf("rename = %v, want OK", code)
+	}
+	if first.renames.Load() != 1 || next.renames.Load() != 1 {
+		t.Errorf("renames sent to the first = %d, to the next = %d, want 1 and 1", first.renames.Load(), next.renames.Load())
+	}
+	wantStoredInode(t, store, "/final", lostRenameInode)
+}
+
 // The answer of a directory's rename is lost after the move, and another client
 // makes a directory at the old name. That one is not moved after the first.
 func TestRenameOfADirectoryWhoseAnswerWasLostLeavesTheOneMadeSince(t *testing.T) {
