@@ -243,7 +243,7 @@ func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 		e.Chunks = append(processedPrefix, tail...)
 		requestEntry = proto.Clone(e).(*filer_pb.Entry)
 	})
-	endEntryAt(requestEntry, eof)
+	fh.leftOutTsNs = filer.LatestModifiedTsNs(endEntryAt(requestEntry, eof))
 	request := &filer_pb.CreateEntryRequest{
 		Directory:                string(dir),
 		Entry:                    requestEntry,

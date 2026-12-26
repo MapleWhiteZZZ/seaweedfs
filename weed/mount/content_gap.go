@@ -101,12 +101,20 @@ func (fh *FileHandle) storedEnd(unstored [][2]int64, chunks []*filer_pb.FileChun
 	return end
 }
 
-// endEntryAt cuts entry, which is to be published, at end (see storedEnd).
-func endEntryAt(entry *filer_pb.Entry, end int64) {
-	entry.Chunks = slices.DeleteFunc(entry.Chunks, func(c *filer_pb.FileChunk) bool { return c.Offset+int64(c.Size) > end })
+// endEntryAt cuts entry, which is to be published, at end (see storedEnd), and
+// returns the chunks it left out.
+func endEntryAt(entry *filer_pb.Entry, end int64) (cut []*filer_pb.FileChunk) {
+	entry.Chunks = slices.DeleteFunc(entry.Chunks, func(c *filer_pb.FileChunk) bool {
+		if c.Offset+int64(c.Size) > end {
+			cut = append(cut, c)
+			return true
+		}
+		return false
+	})
 	if entry.Attributes != nil {
 		entry.Attributes.FileSize = uint64(min(int64(entry.Attributes.FileSize), end))
 	}
+	return cut
 }
 
 // Only used when a peer shrank the file: a merge must not acknowledge a gap
