@@ -381,13 +381,15 @@ func (wfs *WFS) catchUpMovedHandle(path util.FullPath, inode, fileInode uint64, 
 // renameOutcome reads both names of a rename from one filer, as askAfresh
 // asks, and returns the entry at the destination when the filer answered that
 // the source is gone, or another entry at its name; nil when the source is
-// still there, nothing is at the destination, or no filer answered.
+// still there, nothing is at the destination, or no filer answered. A hard
+// link's other names share its identity, so one at the destination tells of
+// the move only with the old name free.
 func (wfs *WFS) renameOutcome(ctx context.Context, request *filer_pb.StreamRenameEntryRequest, source *filer_pb.Entry) *filer_pb.Entry {
 	var moved *filer_pb.Entry
 	wfs.askAfresh(ctx, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
 		moved = nil
 		resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: request.OldDirectory, Name: request.OldName})
-		if err == nil && canBeSameEntry(source, resp.Entry) || err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+		if err == nil && (canBeSameEntry(source, resp.Entry) || len(source.GetHardLinkId()) > 0) || err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
 			return err // nil: the source is still there
 		}
 		resp, err = filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: request.NewDirectory, Name: request.NewName})

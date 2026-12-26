@@ -219,3 +219,26 @@ func TestRenameRefusedAfterALostAnswerLooksForItsSourceAgain(t *testing.T) {
 	}
 	wantStoredInode(t, store, "/tmp", otherRenameInode)
 }
+
+// The first attempt did not reach the store, another client has put a file at
+// the old name since, and the new name is a hard link of the source from before
+// the rename. That link says nothing of the rename, which fails.
+func TestRenameOfAHardLinkWhoseNameWasTakenFails(t *testing.T) {
+	source := lostRenameFile("tmp", lostRenameInode)
+	source.HardLinkId = filer.HardLinkId([]byte("link-of-tmp"))
+	link := proto.Clone(source).(*filer_pb.Entry)
+	link.Name = "final"
+	store := newLostRenameStore()
+	fake := &lostRenameFiler{renameRaceFiler: store}
+	fake.lose.Store(1)
+	fake.onLost = func() { putRenameEntry(store, otherRenameEntry("tmp", false)) }
+	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{fake}, source)
+	putRenameEntry(store, link)
+	wfs.streamMutate = newStreamMutateMux(wfs)
+	t.Cleanup(wfs.streamMutate.Close)
+
+	if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.EIO {
+		t.Errorf("rename = %v, want EIO: the link at the new name was there before", code)
+	}
+	wantStoredInode(t, store, "/tmp", otherRenameInode)
+}
