@@ -391,6 +391,11 @@ func (up *UploadPipeline) FlushAll() {
 	up.waitForCurrentWritersToComplete()
 }
 
+// SealAll starts the uploads FlushAll waits for, and returns.
+func (up *UploadPipeline) SealAll() {
+	up.flushChunks()
+}
+
 // HasPendingUploads reports whether written data is still waiting to be
 // uploaded and attached.
 func (up *UploadPipeline) HasPendingUploads() bool {

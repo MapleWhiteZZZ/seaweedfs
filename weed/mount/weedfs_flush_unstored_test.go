@@ -282,8 +282,19 @@ func TestFlushKeepsInlineContentThatIsBeingUploaded(t *testing.T) {
 	const content = "kept inside the entry"
 	want := content + strings.Repeat("\x00", 2048-len(content)) + strings.Repeat("b", 1024)
 	t.Run("periodic", func(t *testing.T) {
-		r := openPartlyStored(t, content, nil, nil)
+		r := openPartlyStored(t, content, []int64{0}, nil)
 		r.write(2048, 'b', 1024)
+		flushed := make(chan error, 1)
+		go func() { flushed <- r.wfs.flushFileMetadata(r.fh) }()
+		select {
+		case err := <-flushed:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("the periodic flush waits for an upload")
+		}
+		require.Equal(t, content, r.stored())
+		r.release()
+		r.uploaded(2)
 		require.Equal(t, want, r.flushPeriodically())
 	})
 	t.Run("of a close", func(t *testing.T) {

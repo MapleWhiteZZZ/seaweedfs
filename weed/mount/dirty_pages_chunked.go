@@ -92,6 +92,12 @@ func (pages *ChunkedDirtyPages) FlushData() error {
 	return nil
 }
 
+func (pages *ChunkedDirtyPages) SealData() {
+	if pages.hasWrites {
+		pages.uploadPipeline.SealAll()
+	}
+}
+
 // LastError returns the first chunk upload failure on this handle. It is
 // sticky: the failed chunk's data is gone, so the handle stays poisoned.
 func (pages *ChunkedDirtyPages) LastError() error {

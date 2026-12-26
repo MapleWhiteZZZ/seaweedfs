@@ -53,6 +53,10 @@ func (pw *PageWriter) FlushData() error {
 	return pw.randomWriter.FlushData()
 }
 
+func (pw *PageWriter) SealData() {
+	pw.randomWriter.SealData()
+}
+
 func (pw *PageWriter) HasWrites() bool {
 	return pw.randomWriter.HasWrites()
 }

@@ -161,8 +161,9 @@ func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 		}
 	}
 
-	if err := fh.storeInlineContent(); err != nil {
-		return fmt.Errorf("store the inline content of %s: %w", fileFullPath, err)
+	if !fh.inlineContentStored() {
+		fh.dirtyPages.SealData()
+		return nil // a pass after its upload publishes it
 	}
 
 	unstored := fh.unstoredRanges()
