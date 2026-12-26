@@ -270,15 +270,20 @@ func TestLinkFailsOnNameAnotherMountCreated(t *testing.T) {
 	}
 }
 
-// lostLinkAnswer stores a create of name, then answers it with err. A
-// failing lookup of name answers lookupErr instead of the entry.
+// lostLinkAnswer stores a create of name, then answers it with err. A late
+// create is stored only once name has been looked up. The create sent again is
+// answered with then, if set. A failing lookup of name answers lookupErr instead
+// of the entry.
 type lostLinkAnswer struct {
 	*exclusiveCreateFiler
 	name      string
 	store     bool
+	late      bool
 	err       error
+	then      error
 	lookupErr error
 	answered  bool
+	pending   *filer_pb.CreateEntryRequest
 	lookups   int
 }
 
@@ -287,9 +292,15 @@ func (s *lostLinkAnswer) CreateEntry(ctx context.Context, r *filer_pb.CreateEntr
 	first := r.Entry.Name == s.name && !s.answered
 	if first {
 		s.answered = true
+		if s.late {
+			s.pending = proto.Clone(r).(*filer_pb.CreateEntryRequest)
+		}
 	}
 	s.mu.Unlock()
 	if !first {
+		if r.Entry.Name == s.name && s.then != nil {
+			return nil, s.then
+		}
 		return s.exclusiveCreateFiler.CreateEntry(ctx, r)
 	}
 	if s.store {
@@ -301,15 +312,22 @@ func (s *lostLinkAnswer) CreateEntry(ctx context.Context, r *filer_pb.CreateEntr
 }
 
 func (s *lostLinkAnswer) LookupDirectoryEntry(ctx context.Context, r *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
-	if r.Name == s.name {
-		s.mu.Lock()
-		s.lookups++
-		s.mu.Unlock()
-		if s.lookupErr != nil {
-			return nil, s.lookupErr
-		}
+	if r.Name != s.name {
+		return s.exclusiveCreateFiler.LookupDirectoryEntry(ctx, r)
 	}
-	return s.exclusiveCreateFiler.LookupDirectoryEntry(ctx, r)
+	s.mu.Lock()
+	s.lookups++
+	pending := s.pending
+	s.pending = nil
+	s.mu.Unlock()
+	if s.lookupErr != nil {
+		return nil, s.lookupErr
+	}
+	resp, err := s.exclusiveCreateFiler.LookupDirectoryEntry(ctx, r)
+	if pending != nil {
+		s.exclusiveCreateFiler.CreateEntry(ctx, pending)
+	}
+	return resp, err
 }
 
 // The link's create stores the name, its answer is lost, and the retry is
@@ -335,31 +353,39 @@ func TestLinkWhoseAnswerWasLostKeepsItsCount(t *testing.T) {
 }
 
 // A create that fails with an open outcome is read back before the source's
-// count goes back: a name holding the link stands, an empty name takes the
-// count back, and a name that cannot be read keeps it. A definite refusal
-// takes the count back without the read.
+// count goes back: a name holding the link stands, and an empty name takes the
+// count back, unless the filer never answered and can still store it. That keeps
+// the count, as does a name that cannot be read. A definite refusal takes the
+// count back without the read.
 func TestLinkReadsTheNameBackBeforeTakingTheCountBack(t *testing.T) {
 	undetermined := status.Error(codes.Unknown, "commit result undetermined")
+	unanswered := status.Error(codes.Canceled, "context canceled")
 	lost, _ := status.New(codes.Unavailable, "answer lost after commit").WithDetails(&errdetails.ErrorInfo{Reason: "ANSWER_LOST"})
 	unreadable := status.Error(codes.Internal, "store read failed")
+	refused := status.Error(codes.PermissionDenied, "no hard link here")
 	cases := []struct {
 		name       string
 		err        error
 		store      bool
+		late       bool
+		then       error
 		lookupErr  error
 		want       fuse.Status
 		wantLinked bool
 		wantRead   bool
 	}{
-		{"stored", undetermined, true, nil, fuse.OK, true, true},
-		{"not stored", undetermined, false, nil, fuse.EIO, false, true},
-		{"unreadable", undetermined, true, unreadable, fuse.EIO, true, true},
-		{"refused over its own name, unreadable", lost.Err(), true, unreadable, fuse.EIO, true, true},
-		{"refused for good", status.Error(codes.PermissionDenied, "no hard link here"), false, nil, fuse.EPERM, false, false},
+		{"stored", undetermined, true, false, nil, nil, fuse.OK, true, true},
+		{"not stored", undetermined, false, false, nil, nil, fuse.EIO, false, true},
+		{"unreadable", undetermined, true, false, nil, unreadable, fuse.EIO, true, true},
+		{"refused over its own name, unreadable", lost.Err(), true, false, nil, unreadable, fuse.EIO, true, true},
+		{"refused for good", refused, false, false, nil, nil, fuse.EPERM, false, false},
+		{"unanswered, not stored", unanswered, false, false, nil, nil, fuse.EIO, true, true},
+		{"unanswered, stored later", unanswered, false, true, nil, nil, fuse.EIO, true, true},
+		{"unanswered, then refused for good, stored later", lost.Err(), false, true, refused, nil, fuse.EIO, true, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			fake := &lostLinkAnswer{exclusiveCreateFiler: newExclusiveCreateFiler(), name: "lnk", store: tc.store, err: tc.err, lookupErr: tc.lookupErr}
+			fake := &lostLinkAnswer{exclusiveCreateFiler: newExclusiveCreateFiler(), name: "lnk", store: tc.store, late: tc.late, err: tc.err, then: tc.then, lookupErr: tc.lookupErr}
 			wfs := peerMount(t, fake.exclusiveCreateFiler)
 			startFakeFiler(t, wfs, fake)
 			src := linkSource(t, wfs, fake.exclusiveCreateFiler, "src")
@@ -377,7 +403,10 @@ func TestLinkReadsTheNameBackBeforeTakingTheCountBack(t *testing.T) {
 				s := fake.stored("/src")
 				t.Fatalf("source stored as link %x counted %d, want linked=%v", s.GetHardLinkId(), s.GetHardLinkCounter(), tc.wantLinked)
 			}
-			if tc.lookupErr != nil && wfs.inodeToPath.IsChildrenCached("/") {
+			if tc.late && !linkedTo(fake.exclusiveCreateFiler, "/src", "/lnk") {
+				t.Fatalf("stored src %v, lnk %v: want two names of one file", fake.stored("/src"), fake.stored("/lnk"))
+			}
+			if tc.want == fuse.EIO && tc.wantLinked && wfs.inodeToPath.IsChildrenCached("/") {
 				t.Fatal("the parent's cached listing should be dropped: the name may hold the link")
 			}
 		})

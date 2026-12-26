@@ -46,6 +46,21 @@ func (wfs *WFS) streamCreateEntry(ctx context.Context, req *filer_pb.CreateEntry
 	return resp, err
 }
 
+// createUnanswered reports whether the last send of a create, which failed with
+// err, got no answer: the filer may still store the entry. A failure the filer
+// answers comes without a status, or with one that no broken connection has.
+func createUnanswered(err error) bool {
+	var streamErr *streamMutateError
+	if errors.As(err, &streamErr) {
+		return streamErr.unanswered
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	_, hasStatus := util.ServerStatus(err)
+	return hasStatus && renameAnswerLost(err)
+}
+
 // writeOwnerDown reports an answer over the stream that passes on a failure to
 // reach the entry's write owner. The filer answers so until the lock ring has
 // given the entry another owner, some seconds later, which the retries of the

@@ -399,6 +399,9 @@ func TestStreamMutateReplyLostNearExpiryIsNotReplayed(t *testing.T) {
 	if err == nil || errors.Is(err, ErrStreamTransport) {
 		t.Fatalf("create whose reply was lost near expiry = %v, want a failure that is not resent", err)
 	}
+	if !createUnanswered(err) {
+		t.Errorf("create whose reply was lost near expiry = %v, taken for one the filer answered", err)
+	}
 	wantRecords(t, records,
 		mutateRecord{stream: 1, token: "Bearer " + string(token), name: "early"},
 		mutateRecord{stream: 1, token: "Bearer " + string(token), name: "held"})

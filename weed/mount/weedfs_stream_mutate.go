@@ -25,9 +25,10 @@ import (
 // It is also used by helpers to distinguish application errors (don't retry
 // on unary fallback) from transport errors (do retry).
 type streamMutateError struct {
-	msg    string
-	errno  syscall.Errno
-	status *status.Status // recovered from msg, nil when msg renders none
+	msg        string
+	errno      syscall.Errno
+	status     *status.Status // recovered from msg, nil when msg renders none
+	unanswered bool           // no reply came, see lostReply
 }
 
 func (e *streamMutateError) Error() string        { return e.msg }
@@ -533,8 +534,9 @@ func (m *streamMutateMux) lostReply(expiresAt time.Time, err error) error {
 		return err
 	}
 	return &streamMutateError{
-		msg:   fmt.Sprintf("%v near filer token expiry; the filer may have applied it", err),
-		errno: syscall.EIO,
+		msg:        fmt.Sprintf("%v near filer token expiry; the filer may have applied it", err),
+		errno:      syscall.EIO,
+		unanswered: true,
 	}
 }
 

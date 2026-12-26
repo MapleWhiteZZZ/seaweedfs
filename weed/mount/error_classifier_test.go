@@ -275,3 +275,28 @@ func TestIsRetryableFilerCall(t *testing.T) {
 		})
 	}
 }
+
+// The last send of a create got its answer when the filer put a failure into it,
+// and none when the connection or a deadline ended it.
+func TestCreateUnanswered(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"stored", nil, false},
+		{"name taken", fmt.Errorf("CreateEntry /d/f: %w", filer_pb.ErrEntryAlreadyExists), false},
+		{"store failure", errors.New("CreateEntry: insert /d/f: store unavailable"), false},
+		{"store failure over the stream", newFilerStreamError("insert /d/f: store unavailable", syscall.EIO), false},
+		{"filer failure", fmt.Errorf("CreateEntry: %w", status.Error(codes.Unknown, "commit result undetermined")), false},
+		{"refused", fmt.Errorf("CreateEntry: %w", status.Error(codes.PermissionDenied, "no hard link here")), false},
+		{"connection lost", fmt.Errorf("CreateEntry: %w", status.Error(codes.Unavailable, "error reading from server: EOF")), true},
+		{"timed out", status.Error(codes.Unavailable, "filer 127.0.0.1:18888: call timed out"), true},
+		{"deadline passed", fmt.Errorf("CreateEntry: %w", status.Error(codes.DeadlineExceeded, "context deadline exceeded")), true},
+		{"caller gone", context.Canceled, true},
+	} {
+		if got := createUnanswered(tc.err); got != tc.want {
+			t.Errorf("%s: createUnanswered(%v) = %v, want %v", tc.name, tc.err, got, tc.want)
+		}
+	}
+}
