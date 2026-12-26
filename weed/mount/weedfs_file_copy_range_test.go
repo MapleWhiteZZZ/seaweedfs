@@ -560,6 +560,39 @@ func TestCopyFileRangeInterruptedAtTheFiler(t *testing.T) {
 	}
 }
 
+// A copy of manifests that a signal ended cannot be told apart from a peer's
+// at the flush, so it fails as before, and the mount does not copy it again.
+func TestCopyFileRangeOfManifestsInterruptedAtTheFiler(t *testing.T) {
+	wfs := newCopyRangeTestWFS()
+	srcInode := wfs.inodeToPath.Lookup(util.FullPath("/src.txt"), 1, false, false, 0, true)
+	dstInode := wfs.inodeToPath.Lookup(util.FullPath("/dst.txt"), 1, false, false, 0, true)
+	srcHandle, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, srcInode, &filer_pb.Entry{
+		Name:       "src.txt",
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0100644, FileSize: 5, Inode: srcInode},
+		Chunks:     []*filer_pb.FileChunk{{Fid: &filer_pb.FileId{VolumeId: 1, FileKey: 1, Cookie: 1}, Size: 5, IsChunkManifest: true}},
+	}, 0, 0)
+	dstHandle, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, dstInode, &filer_pb.Entry{
+		Name:       "dst.txt",
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0100644, Inode: dstInode},
+	}, 0, 0)
+	t.Cleanup(dstHandle.dirtyPages.Destroy)
+
+	originalCopy := performServerSideWholeFileCopy
+	t.Cleanup(func() { performServerSideWholeFileCopy = originalCopy })
+	interrupted := make(chan struct{})
+	performServerSideWholeFileCopy = func(<-chan struct{}, *WFS, wholeFileServerCopyRequest) (*filer_pb.Entry, entryVersion, serverSideWholeFileCopyOutcome, error) {
+		close(interrupted)
+		return nil, entryVersion{}, serverSideWholeFileCopyAmbiguous, context.Canceled
+	}
+	in := &fuse.CopyFileRangeIn{FhIn: uint64(srcHandle.fh), FhOut: uint64(dstHandle.fh), Len: 8}
+	if written, status := wfs.CopyFileRange(interrupted, in); status != fuse.EIO || written != 0 {
+		t.Fatalf("interrupted CopyFileRange = %d, %v; want EIO", written, status)
+	}
+	if dstHandle.interruptedCopy != nil {
+		t.Fatal("a copy of manifests was kept to go over at the flush")
+	}
+}
+
 // The filer may be storing the copy when a signal ends it. The program copies
 // again, and its flush goes over that copy, but over no other change.
 func TestFlushAfterAnInterruptedCopy(t *testing.T) {

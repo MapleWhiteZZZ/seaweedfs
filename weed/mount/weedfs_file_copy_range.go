@@ -315,15 +315,19 @@ func (wfs *WFS) tryServerSideWholeFileCopy(cancel <-chan struct{}, in *fuse.Copy
 		return uint32(copyRequest.sourceSize), true, fuse.OK
 	case serverSideWholeFileCopyAmbiguous:
 		glog.Warningf("CopyFileRange server-side copy %s => %s outcome ambiguous: %v", copyRequest.srcPath, copyRequest.dstPath, err)
+		// A signal ended it, and the program calls again. The filer would start
+		// over, up to the next signal; the mount gets on between them. A copy
+		// of manifests cannot be told apart at the flush: it fails as before.
+		source := proto.Clone(fhIn.GetEntry().GetEntry()).(*filer_pb.Entry)
 		select {
 		case <-cancel:
-			// A signal ended it, and the program calls again. The filer would
-			// start over, up to the next signal; the mount gets on between them.
-			fhOut.interruptedCopy = &interruptedCopy{copyRequest, proto.Clone(fhIn.GetEntry().GetEntry()).(*filer_pb.Entry)}
-			return 0, true, fuse.EINTR
+			if !filer.HasChunkManifest(source.GetChunks()) {
+				fhOut.interruptedCopy = &interruptedCopy{copyRequest, source}
+				return 0, true, fuse.EINTR
+			}
 		default:
-			return 0, true, fuse.EIO
 		}
+		return 0, true, fuse.EIO
 	default:
 		glog.V(0).Infof("CopyFileRange server-side copy %s => %s fallback to chunk copy: %v", copyRequest.srcPath, copyRequest.dstPath, err)
 		return 0, false, fuse.OK
