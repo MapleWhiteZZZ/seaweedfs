@@ -240,7 +240,7 @@ This section is the replication engine as a core component. Kubernetes volumes u
 
 **Shipping.** The primary writes locally first, then ships each write to every replica in LSN order (`core/replication/volume.go` `OnLocalWrite`), through a per-peer FIFO. A write is sent from memory. The log is read only for what the FIFO did not bring: a gap below a write, an unsent write that a sync finds missing on a healthy replica (one that was sent and is missing degrades the replica), or a debt that nothing reduces for 8 ticks of 5 ms. A sync sends up to its own LSN, the other two up to the end of the log (`core/transport/wal_shipper.go` `driveLocked`, `tick`; `core/replication/peer.go` `syncBarrier`).
 
-**Durable acknowledgement.** `ReplicationVolume.Sync` enqueues a barrier for the target LSN on every peer queue, runs the local `fsync` in parallel, and judges the result by mode (`core/replication/durability.go`):
+**Durable acknowledgement.** `ReplicationVolume.Sync` enqueues a barrier for the target LSN on every peer queue, runs the local `fsync` in parallel, and judges the result by mode (`core/replication/durability.go`). Barriers that wait in a peer queue at the same time share one round trip and one `fsync` of the replica (`core/replication/peer_work_queue.go` `shareBarrier`):
 - `best_effort`: the local `fsync` is enough; a failed peer barrier degrades that peer;
 - `sync_quorum`: a majority of nodes (primary plus replicas) are durable;
 - `sync_all`: every replica is durable.

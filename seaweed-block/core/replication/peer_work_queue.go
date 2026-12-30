@@ -73,7 +73,8 @@ type peerWorkQueueOps struct {
 }
 
 // peerWorkQueue is one lineage-scoped, bounded FIFO. Writes and barriers share
-// the same worker so a barrier can never overtake an earlier write.
+// the same worker so a barrier can never overtake an earlier write. Barriers that
+// wait in the queue share one (see shareBarrier).
 type peerWorkQueue struct {
 	peerID string
 	ops    peerWorkQueueOps
@@ -92,6 +93,7 @@ type peerWorkQueue struct {
 	// sent - len(jobs) is, under mu, exactly the jobs the worker has taken
 	// off jobs (published or not): the queue's progress.
 	sent        uint64
+	barriers    int   // the barriers in jobs, under mu
 	saturating  bool  // saturate decided and is invalidating the peer, under mu
 	saturateErr error // the saturation error, set with saturating
 	noProgress  time.Duration
@@ -227,6 +229,9 @@ func (q *peerWorkQueue) tryEnqueue(work peerWork) (depth int, full bool, err err
 	select {
 	case q.jobs <- work:
 		q.sent++
+		if work.kind == peerWorkBarrier {
+			q.barriers++
+		}
 		return len(q.jobs), false, nil
 	default:
 		return 0, true, nil
@@ -429,45 +434,102 @@ func (q *peerWorkQueue) run() {
 		case <-q.stop:
 			return
 		case work := <-q.jobs:
-			if q.testAfterDequeue != nil {
-				q.testAfterDequeue()
+			q.took(work)
+			for next := &work; next != nil; {
+				next = q.do(*next)
 			}
-			q.mu.Lock() // a slot freed: wake every enqueue waiting on it
-			close(q.slotFreed)
-			q.slotFreed = make(chan struct{})
-			q.mu.Unlock()
-			select {
-			case <-q.stop:
-				q.complete(work, peerWorkResult{peerID: q.peerID, err: q.closedError()})
-				return
-			default:
-			}
-			if err := q.ctx.Err(); err != nil && work.kind != peerWorkExchange {
-				q.complete(work, peerWorkResult{peerID: q.peerID, err: q.closedError()})
-				continue
-			}
-			result := peerWorkResult{peerID: q.peerID}
-			switch work.kind {
-			case peerWorkExchange:
-				if err := work.ctx.Err(); err != nil {
-					result.err = err
-				} else {
-					result.ack, result.err = work.exchange(work.ctx)
-				}
-			case peerWorkWrite:
-				result.eligible, result.err = q.ops.ship(q.ctx, work.write)
-			case peerWorkBarrier:
-				result.ackLSN, result.err = q.ops.barrier(q.ctx, work.targetLSN)
-			case peerWorkLearnStore:
-				if q.ops.learnStore != nil {
-					result.eligible = q.ops.learnStore() // eligible: the store is now known
-				}
-			default:
-				result.err = fmt.Errorf("replication: peer %s unknown queue work kind %d", q.peerID, work.kind)
-			}
-			q.complete(work, result)
 		}
 	}
+}
+
+// took publishes that the worker took work off jobs.
+func (q *peerWorkQueue) took(work peerWork) {
+	if q.testAfterDequeue != nil {
+		q.testAfterDequeue()
+	}
+	q.mu.Lock() // a slot freed: wake every enqueue waiting on it
+	close(q.slotFreed)
+	q.slotFreed = make(chan struct{})
+	if work.kind == peerWorkBarrier {
+		q.barriers--
+	}
+	q.mu.Unlock()
+}
+
+// do runs a job and completes it. It returns a job that it took off jobs and
+// has not done: that one is next.
+func (q *peerWorkQueue) do(work peerWork) *peerWork {
+	select {
+	case <-q.stop:
+		q.complete(work, peerWorkResult{peerID: q.peerID, err: q.closedError()})
+		return nil
+	default:
+	}
+	if err := q.ctx.Err(); err != nil && work.kind != peerWorkExchange {
+		q.complete(work, peerWorkResult{peerID: q.peerID, err: q.closedError()})
+		return nil
+	}
+	result := peerWorkResult{peerID: q.peerID}
+	switch work.kind {
+	case peerWorkExchange:
+		if err := work.ctx.Err(); err != nil {
+			result.err = err
+		} else {
+			result.ack, result.err = work.exchange(work.ctx)
+		}
+	case peerWorkWrite:
+		result.eligible, result.err = q.ops.ship(q.ctx, work.write)
+	case peerWorkBarrier:
+		return q.shareBarrier(work)
+	case peerWorkLearnStore:
+		if q.ops.learnStore != nil {
+			result.eligible = q.ops.learnStore() // eligible: the store is now known
+		}
+	default:
+		result.err = fmt.Errorf("replication: peer %s unknown queue work kind %d", q.peerID, work.kind)
+	}
+	q.complete(work, result)
+	return nil
+}
+
+// shareBarrier runs a barrier together with the barriers that are in the queue
+// behind it. Each one alone is a round trip and a sync of the peer's log, and
+// callers that sync at the same time would wait for them one after the other.
+// The writes between the barriers go out first, as they are in the queue
+// already, and one barrier at the highest target answers for all. A write behind
+// the last barrier is not waited for. Any other job ends the run and keeps its
+// place: it is returned, to be done next.
+func (q *peerWorkQueue) shareBarrier(first peerWork) (next *peerWork) {
+	shared, target := []peerWork{first}, first.targetLSN
+	for n := len(q.jobs); n > 0 && next == nil && q.barrierWaits(); n-- { // the worker alone takes jobs: this one does not wait
+		work := <-q.jobs
+		q.took(work)
+		switch work.kind {
+		case peerWorkWrite:
+			q.do(work)
+		case peerWorkBarrier:
+			shared, target = append(shared, work), max(target, work.targetLSN)
+		default:
+			next = &work
+		}
+	}
+	result := peerWorkResult{peerID: q.peerID}
+	if q.ctx.Err() != nil {
+		result.err = q.closedError()
+	} else {
+		result.ackLSN, result.err = q.ops.barrier(q.ctx, target)
+	}
+	for _, work := range shared {
+		q.complete(work, result)
+	}
+	return next
+}
+
+// barrierWaits reports whether a barrier is in jobs.
+func (q *peerWorkQueue) barrierWaits() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.barriers > 0
 }
 
 func (q *peerWorkQueue) failPending() {
