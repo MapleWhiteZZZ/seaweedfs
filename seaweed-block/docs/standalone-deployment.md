@@ -615,7 +615,7 @@ Every replica makes its store larger first, and hosts can see the new size when 
 
 1. Set `SWB_DURABLE_BLOCKS` to the new number of blocks.
 2. Restart the unit. Its log says `volume v1 is larger: 131072 blocks, it had 65536`, or `volume v1 stays at 65536 blocks` with the reason; the volume is then served at the size it has.
-3. The host has to read the new size. For NVMe/TCP run `sudo nvme ns-rescan /dev/nvme0`; it also does so when it reconnects. For iSCSI run `sudo iscsiadm -m session -R`.
+3. The host has to read the new size. An NVMe/TCP host does so by itself, when it is told of it or reconnects after the restart; `sudo nvme ns-rescan /dev/nvme0` makes it do so. For iSCSI run `sudo iscsiadm -m session -R`.
 4. Make the file system larger: `sudo xfs_growfs <mount point>`, or `sudo resize2fs <device>` for ext4.
 
 **Replicated volumes at a restart.** With `--replication-ack` `sync-quorum` or `sync-all` a volume keeps its size at a start: a replica takes no write above its own size, so a primary that is larger would stop the volume. With `best-effort`, stop the units of all replicas, set the same number of blocks for each, and start them together.

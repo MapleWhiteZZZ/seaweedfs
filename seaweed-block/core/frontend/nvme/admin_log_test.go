@@ -22,6 +22,12 @@ func (p testANAProvider) ANAChangeCount() uint64  { return p.changeCount }
 
 func newANAHarness(t *testing.T, p nvme.ANAProvider) (*nvme.Target, *nvmeClient) {
 	t.Helper()
+	return newAdminHarness(t, nvme.HandlerConfig{ANA: p})
+}
+
+// newAdminHarness starts a target of one volume and connects an admin queue.
+func newAdminHarness(t *testing.T, h nvme.HandlerConfig) (*nvme.Target, *nvmeClient) {
+	t.Helper()
 	rec := testback.NewRecordingBackend(frontend.Identity{
 		VolumeID: "v1", ReplicaID: "r1", Epoch: 1, EndpointVersion: 1,
 	})
@@ -31,9 +37,7 @@ func newANAHarness(t *testing.T, p nvme.ANAProvider) (*nvme.Target, *nvmeClient)
 		SubsysNQN: "nqn.2026-04.example.v3:subsys",
 		VolumeID:  "v1",
 		Provider:  prov,
-		Handler: nvme.HandlerConfig{
-			ANA: p,
-		},
+		Handler:   h,
 	})
 	addr, err := tg.Start()
 	if err != nil {
