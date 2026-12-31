@@ -145,6 +145,9 @@ func publishTargetFromStatus(resp *control.StatusResponse, enableMultipath bool,
 	if resp == nil {
 		return PublishTarget{}, false
 	}
+	if resp.GetService() != nil {
+		return servicePublishTarget(resp)
+	}
 	if fronts, tagged := primaryOwnedFrontends(resp, rejectLoopback); tagged {
 		if len(fronts) == 0 {
 			return PublishTarget{}, false
@@ -253,6 +256,41 @@ func publishTargetFromStatus(resp *control.StatusResponse, enableMultipath bool,
 		out.NQN = ft.GetNqn()
 		out.NSID = ft.GetNsid()
 		return out, true
+	}
+	return PublishTarget{}, false
+}
+
+// servicePublishTarget is the target of a volume that has an address of its
+// own: the write-through frontend of its primary, at that address. There is
+// none while the master does not know the address yet: a host that connects to
+// the primary's own does not follow the volume.
+func servicePublishTarget(resp *control.StatusResponse) (PublishTarget, bool) {
+	addr := resp.GetService().GetAddr()
+	if addr == "" {
+		return PublishTarget{}, false
+	}
+	for _, ft := range resp.GetFrontends() {
+		if ft.GetReplicaId() != resp.GetReplicaId() || !ft.GetWriteThrough() || ft.GetAddr() == "" {
+			continue
+		}
+		t := PublishTarget{
+			VolumeID:        resp.GetVolumeId(),
+			ReplicaID:       resp.GetReplicaId(),
+			Epoch:           resp.GetEpoch(),
+			EndpointVersion: resp.GetEndpointVersion(),
+			Protocol:        Protocol(ft.GetProtocol()),
+			FollowsPrimary:  true,
+		}
+		switch t.Protocol {
+		case ProtocolISCSI:
+			t.ISCSIAddr, t.IQN, t.LUN = addr, ft.GetIqn(), ft.GetLun()
+			return t, t.IQN != ""
+		case ProtocolNVMe:
+			t.FrontendTransport = normalizeFrontendTransport(ProtocolNVMe, FrontendTransport(ft.GetTransport()))
+			t.NVMeAddr, t.NQN, t.NSID = addr, ft.GetNqn(), ft.GetNsid()
+			return t, t.NQN != ""
+		}
+		return PublishTarget{}, false
 	}
 	return PublishTarget{}, false
 }

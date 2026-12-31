@@ -30,7 +30,7 @@ func connectedAs(t *testing.T, nodeID string) nvmeHostIdentity {
 		t.Fatal(err)
 	}
 	got := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
-	want := []string{"connect", "-t", "tcp", "-a", "10.0.0.1", "-s", "4420", "-n", nvmeSubsysNQN, "--hostnqn", "", "--hostid", ""}
+	want := []string{"connect", "-t", "tcp", "-a", "10.0.0.1", "-s", "4420", "-n", nvmeSubsysNQN, "--hostnqn", "", "--hostid", "", "--reconnect-delay", "2"}
 	if len(got) != len(want) {
 		t.Fatalf("nvme ran with %q", got)
 	}

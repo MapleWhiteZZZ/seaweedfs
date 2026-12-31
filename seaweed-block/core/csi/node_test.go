@@ -19,6 +19,7 @@ import (
 
 type mockISCSIUtil struct {
 	discoveryErr          error
+	addNodeErr            error
 	configureErr          error
 	loginErr              error
 	logoutErr             error
@@ -39,6 +40,11 @@ func newMockISCSIUtil() *mockISCSIUtil {
 func (m *mockISCSIUtil) Discovery(_ context.Context, portal string) error {
 	m.calls = append(m.calls, "discovery:"+portal)
 	return m.discoveryErr
+}
+
+func (m *mockISCSIUtil) AddNode(_ context.Context, iqn, portal string) error {
+	m.calls = append(m.calls, "addnode:"+iqn+":"+portal)
+	return m.addNodeErr
 }
 
 func (m *mockISCSIUtil) ConfigureCHAP(_ context.Context, iqn, portal string, auth ISCSIAuth) error {

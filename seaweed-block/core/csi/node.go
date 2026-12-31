@@ -33,6 +33,9 @@ var (
 
 type ISCSIUtil interface {
 	Discovery(ctx context.Context, portal string) error
+	// AddNode makes the record that Login needs for a portal that no discovery
+	// answers with: the address of a volume, which leads to its primary.
+	AddNode(ctx context.Context, iqn, portal string) error
 	ConfigureCHAP(ctx context.Context, iqn, portal string, auth ISCSIAuth) error
 	Login(ctx context.Context, iqn, portal string) error
 	Logout(ctx context.Context, iqn string) error
@@ -358,7 +361,11 @@ func (s *NodeServer) stageISCSI(ctx context.Context, req *csipb.NodeStageVolumeR
 		if loggedIn {
 			continue
 		}
-		if err := s.iscsiUtil.Discovery(ctx, p); err != nil {
+		if publishContext[followsPrimaryKey] == "true" {
+			if err := s.iscsiUtil.AddNode(ctx, iqn, p); err != nil {
+				return nil, status.Errorf(codes.Internal, "iscsi add node: %v", err)
+			}
+		} else if err := s.iscsiUtil.Discovery(ctx, p); err != nil {
 			return nil, status.Errorf(codes.Internal, "iscsi discovery: %v", err)
 		}
 		if auth.Secret != "" {

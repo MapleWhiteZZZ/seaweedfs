@@ -59,6 +59,25 @@ func (r *realISCSIUtil) Discovery(ctx context.Context, portal string) error {
 	return nil
 }
 
+// followReplacementTimeout is how long, in seconds, the host holds the I/O of
+// a volume that follows its primary while no replica serves it. An NVMe host
+// waits as long by default; an iSCSI host would give up after 120.
+const followReplacementTimeout = "600"
+
+func (r *realISCSIUtil) AddNode(ctx context.Context, iqn, portal string) error {
+	for _, op := range [][]string{
+		{"--op=new"},
+		{"--op=update", "-n", "node.session.timeo.replacement_timeout", "-v", followReplacementTimeout},
+	} {
+		cmd := exec.CommandContext(ctx, "iscsiadm", append([]string{"-m", "node", "-T", iqn, "-p", portal}, op...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("iscsiadm node %s: %s: %w", op[0], string(out), err)
+		}
+	}
+	return nil
+}
+
 func (r *realISCSIUtil) ConfigureCHAP(ctx context.Context, iqn, portal string, auth ISCSIAuth) error {
 	updates := []struct {
 		key   string
@@ -396,6 +415,11 @@ func (r *realNVMeUtil) sys() string {
 	return r.sysRoot
 }
 
+// nvmeReconnectDelay is how often, in seconds, a host tries again to reach a
+// frontend that has gone. The kernel's default is 10, and a mounted volume
+// waits that long although its primary is back, or another one is.
+const nvmeReconnectDelay = "2"
+
 func (r *realNVMeUtil) Connect(ctx context.Context, transport FrontendTransport, addr, nqn string) error {
 	transport = normalizeFrontendTransport(ProtocolNVMe, transport)
 	if transport != FrontendTransportTCP && transport != FrontendTransportRDMA {
@@ -407,7 +431,7 @@ func (r *realNVMeUtil) Connect(ctx context.Context, transport FrontendTransport,
 	}
 	identity := nodeNVMeHostIdentity(r.nodeID)
 	cmd := exec.CommandContext(ctx, "nvme", "connect", "-t", string(transport), "-a", host, "-s", port, "-n", nqn,
-		"--hostnqn", identity.nqn, "--hostid", identity.id)
+		"--hostnqn", identity.nqn, "--hostid", identity.id, "--reconnect-delay", nvmeReconnectDelay)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		if nvmeConnectAlreadyConnected(string(out)) {

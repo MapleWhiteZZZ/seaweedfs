@@ -58,6 +58,11 @@ type PublishTarget struct {
 	NVMeAddrs []string
 	NQN       string
 	NSID      uint32
+
+	// FollowsPrimary: the address is the volume's own and leads to whichever
+	// replica is the primary, so a mounted host connects to it again after a
+	// failover and goes on.
+	FollowsPrimary bool
 }
 
 type PublishTargetLookup interface {
@@ -116,6 +121,9 @@ type VolumeSpec struct {
 	StorageClass      string
 }
 
+// followsPrimaryKey is PublishTarget.FollowsPrimary in the publish context.
+const followsPrimaryKey = "followsPrimary"
+
 func publishContext(t PublishTarget) map[string]string {
 	ctx := map[string]string{}
 	if t.Protocol != "" {
@@ -139,6 +147,9 @@ func publishContext(t PublishTarget) map[string]string {
 	}
 	if t.Multipath {
 		ctx["stage2_multipath"] = "true"
+	}
+	if t.FollowsPrimary {
+		ctx[followsPrimaryKey] = "true"
 	}
 	if t.NVMeAddr != "" && t.NQN != "" {
 		ctx["nvmeAddr"] = t.NVMeAddr
