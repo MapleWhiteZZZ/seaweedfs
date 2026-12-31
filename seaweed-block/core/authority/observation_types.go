@@ -73,6 +73,12 @@ type SlotFact struct {
 	// Primary for the same volume is the
 	// ReasonConflictingPrimaryClaim trigger.
 	LocalRoleClaim LocalRoleClaim
+	// StoreBytes is the size of the replica's own store and ServedBytes
+	// what its frontends show to a host; 0: not reported. GrowRefused is
+	// why the store does not have the size it was asked for yet.
+	StoreBytes  uint64
+	ServedBytes uint64
+	GrowRefused string
 }
 
 // FrontendTargetFact is a read-only fact reported by a volume

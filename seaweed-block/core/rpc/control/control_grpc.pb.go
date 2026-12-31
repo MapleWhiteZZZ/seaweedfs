@@ -784,6 +784,7 @@ var ClusterEvidenceService_ServiceDesc = grpc.ServiceDesc{
 const (
 	LifecycleService_CreateVolume_FullMethodName           = "/seaweedfs.block.control.LifecycleService/CreateVolume"
 	LifecycleService_GetVolume_FullMethodName              = "/seaweedfs.block.control.LifecycleService/GetVolume"
+	LifecycleService_ExpandVolume_FullMethodName           = "/seaweedfs.block.control.LifecycleService/ExpandVolume"
 	LifecycleService_DeleteVolume_FullMethodName           = "/seaweedfs.block.control.LifecycleService/DeleteVolume"
 	LifecycleService_MarkVolumeDeleting_FullMethodName     = "/seaweedfs.block.control.LifecycleService/MarkVolumeDeleting"
 	LifecycleService_AbortVolumeDeleting_FullMethodName    = "/seaweedfs.block.control.LifecycleService/AbortVolumeDeleting"
@@ -803,6 +804,12 @@ type LifecycleServiceClient interface {
 	CreateVolume(ctx context.Context, in *CreateVolumeRequest, opts ...grpc.CallOption) (*CreateVolumeResponse, error)
 	// Resolve the durable volume identity without creating or changing it.
 	GetVolume(ctx context.Context, in *GetLifecycleVolumeRequest, opts ...grpc.CallOption) (*CreateVolumeResponse, error)
+	// ExpandVolume makes a volume larger while it is served. Every replica
+	// makes its store that large first; the hosts are shown the new size only
+	// then. Success: the primary serves size_bytes. A volume that is that
+	// large already is answered with the size it has. Safe to repeat: a call
+	// that ends before the volume is larger is taken up by the next one.
+	ExpandVolume(ctx context.Context, in *ExpandVolumeRequest, opts ...grpc.CallOption) (*ExpandVolumeResponse, error)
 	DeleteVolume(ctx context.Context, in *DeleteVolumeRequest, opts ...grpc.CallOption) (*DeleteVolumeResponse, error)
 	// MarkVolumeDeleting admits a chunk volume delete: under the same locks
 	// as every assignment, placement and binding write it refuses
@@ -873,6 +880,15 @@ func (c *lifecycleServiceClient) CreateVolume(ctx context.Context, in *CreateVol
 func (c *lifecycleServiceClient) GetVolume(ctx context.Context, in *GetLifecycleVolumeRequest, opts ...grpc.CallOption) (*CreateVolumeResponse, error) {
 	out := new(CreateVolumeResponse)
 	err := c.cc.Invoke(ctx, LifecycleService_GetVolume_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *lifecycleServiceClient) ExpandVolume(ctx context.Context, in *ExpandVolumeRequest, opts ...grpc.CallOption) (*ExpandVolumeResponse, error) {
+	out := new(ExpandVolumeResponse)
+	err := c.cc.Invoke(ctx, LifecycleService_ExpandVolume_FullMethodName, in, out, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -976,6 +992,12 @@ type LifecycleServiceServer interface {
 	CreateVolume(context.Context, *CreateVolumeRequest) (*CreateVolumeResponse, error)
 	// Resolve the durable volume identity without creating or changing it.
 	GetVolume(context.Context, *GetLifecycleVolumeRequest) (*CreateVolumeResponse, error)
+	// ExpandVolume makes a volume larger while it is served. Every replica
+	// makes its store that large first; the hosts are shown the new size only
+	// then. Success: the primary serves size_bytes. A volume that is that
+	// large already is answered with the size it has. Safe to repeat: a call
+	// that ends before the volume is larger is taken up by the next one.
+	ExpandVolume(context.Context, *ExpandVolumeRequest) (*ExpandVolumeResponse, error)
 	DeleteVolume(context.Context, *DeleteVolumeRequest) (*DeleteVolumeResponse, error)
 	// MarkVolumeDeleting admits a chunk volume delete: under the same locks
 	// as every assignment, placement and binding write it refuses
@@ -1036,6 +1058,9 @@ func (UnimplementedLifecycleServiceServer) CreateVolume(context.Context, *Create
 }
 func (UnimplementedLifecycleServiceServer) GetVolume(context.Context, *GetLifecycleVolumeRequest) (*CreateVolumeResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method GetVolume not implemented")
+}
+func (UnimplementedLifecycleServiceServer) ExpandVolume(context.Context, *ExpandVolumeRequest) (*ExpandVolumeResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ExpandVolume not implemented")
 }
 func (UnimplementedLifecycleServiceServer) DeleteVolume(context.Context, *DeleteVolumeRequest) (*DeleteVolumeResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method DeleteVolume not implemented")
@@ -1112,6 +1137,24 @@ func _LifecycleService_GetVolume_Handler(srv interface{}, ctx context.Context, d
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(LifecycleServiceServer).GetVolume(ctx, req.(*GetLifecycleVolumeRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _LifecycleService_ExpandVolume_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ExpandVolumeRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(LifecycleServiceServer).ExpandVolume(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: LifecycleService_ExpandVolume_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(LifecycleServiceServer).ExpandVolume(ctx, req.(*ExpandVolumeRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -1310,6 +1353,10 @@ var LifecycleService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetVolume",
 			Handler:    _LifecycleService_GetVolume_Handler,
+		},
+		{
+			MethodName: "ExpandVolume",
+			Handler:    _LifecycleService_ExpandVolume_Handler,
 		},
 		{
 			MethodName: "DeleteVolume",
