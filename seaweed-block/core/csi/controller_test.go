@@ -33,6 +33,8 @@ type stubProvisioner struct {
 	err     error
 	calls   []VolumeSpec
 	deletes []string
+
+	expansions []VolumeSpec // the volume and the size asked for
 }
 
 func (s *stubProvisioner) CreateVolume(_ context.Context, spec VolumeSpec) (VolumeSpec, error) {

@@ -42,6 +42,7 @@ func TestTheNodeSaysItReportsVolumeStats(t *testing.T) {
 	}
 	want := []csipb.NodeServiceCapability_RPC_Type{
 		csipb.NodeServiceCapability_RPC_STAGE_UNSTAGE_VOLUME, csipb.NodeServiceCapability_RPC_GET_VOLUME_STATS,
+		csipb.NodeServiceCapability_RPC_EXPAND_VOLUME,
 	}
 	if !slices.Equal(caps, want) {
 		t.Fatalf("capabilities %v; want %v", caps, want)

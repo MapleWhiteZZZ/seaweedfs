@@ -35,6 +35,12 @@ func (s *IdentityServer) GetPluginCapabilities(context.Context, *csipb.GetPlugin
 					Type: csipb.PluginCapability_Service_CONTROLLER_SERVICE,
 				},
 			},
+		}, {
+			Type: &csipb.PluginCapability_VolumeExpansion_{
+				VolumeExpansion: &csipb.PluginCapability_VolumeExpansion{
+					Type: csipb.PluginCapability_VolumeExpansion_ONLINE,
+				},
+			},
 		}},
 	}, nil
 }
