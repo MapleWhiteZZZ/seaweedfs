@@ -1,4 +1,4 @@
-name: mini
+name: swb mini
 on:
   push:
   workflow_dispatch:
