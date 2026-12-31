@@ -161,6 +161,11 @@ type ReplicationVolume struct {
 	// detached), so a barrier issued to the old membership is recognisable.
 	membershipSerial uint64
 
+	// flushed is the last entry that every peer should have on its disk: this
+	// store's end when the peers were attached, or the last one that an
+	// acknowledged Sync has covered since (Health).
+	flushed uint64
+
 	inflightLSN uint64
 	pending     map[uint64]*orderedLocalWrite
 	draining    bool
@@ -761,6 +766,7 @@ func (v *ReplicationVolume) Sync(ctx context.Context, targetLSN uint64) error {
 // any later epoch's hold, set meanwhile, in place.
 func (v *ReplicationVolume) releaseAfterAck(targetLSN uint64, mode DurabilityMode, peerCount int, membership uint64) {
 	v.mu.Lock()
+	v.flushed = max(v.flushed, targetLSN)
 	epochStart := v.epochStartLSN
 	release := epochStart != 0 && targetLSN >= epochStart && !v.epochStartAcked &&
 		(mode == DurabilityBestEffort || peerCount > 0) &&
@@ -1105,6 +1111,7 @@ func (v *ReplicationVolume) seedNewPeerLiveCursorsLocked(peers []*ReplicaPeer) [
 			v.volumeID, err)
 		return nil
 	}
+	v.flushed = frontier
 	if frontier == 0 {
 		// Nothing to seed. Where stores are required, a barrier at 0 still
 		// teaches the primary each new peer's store, so it can attest it

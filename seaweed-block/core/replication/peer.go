@@ -153,6 +153,10 @@ type ReplicaPeer struct {
 	// cleared whenever the peer leaves Healthy: a store is attested only
 	// by a barrier it answered while counting toward write ACKs.
 	storeID storage.StoreID
+	// end is the last entry that the peer has said is on its disk, in its
+	// answer to a barrier or a probe; answered: it has said so (Health).
+	end      uint64
+	answered bool
 	// degrades counts the times the peer was moved to, or kept in, a state
 	// other than Healthy (Invalidate, SetState). A heal reads it before its
 	// reconcile and marks the peer Healthy only if it has not moved since
@@ -783,6 +787,7 @@ func (p *ReplicaPeer) barrier(ctx context.Context, targetLSN uint64) (transport.
 		p.target.ReplicaID, targetLSN, ack.AchievedLSN)
 	p.mu.Lock()
 	p.storeID = ack.StoreID
+	p.end, p.answered = ack.AchievedLSN, true
 	p.mu.Unlock()
 	return ack, nil
 }
@@ -877,7 +882,15 @@ func (p *ReplicaPeer) learnStore() bool {
 		return false
 	}
 	p.storeID = ack.StoreID
+	p.end, p.answered = ack.AchievedLSN, true
 	return true
+}
+
+// NoteEnd records the end that the peer has reported in a probe.
+func (p *ReplicaPeer) NoteEnd(lsn uint64) {
+	p.mu.Lock()
+	p.end, p.answered = lsn, true
+	p.mu.Unlock()
 }
 
 // learningStore reports whether a store-learning retry should go on: the
@@ -1018,6 +1031,10 @@ func (p *ReplicaPeer) AttestedStore() (storage.StoreID, bool) {
 func (p *ReplicaPeer) countsTowardAcks() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.countsLocked()
+}
+
+func (p *ReplicaPeer) countsLocked() bool {
 	if p.closed || p.state != ReplicaHealthy {
 		return false
 	}

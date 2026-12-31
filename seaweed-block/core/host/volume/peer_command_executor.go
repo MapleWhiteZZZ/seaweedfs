@@ -162,6 +162,9 @@ func (p *PeerCommandExecutor) Probe(replicaID, dataAddr, ctrlAddr string, sessio
 	r := p.inner.Probe(replicaID, dataAddr, ctrlAddr, sessionID, epoch, endpointVersion)
 	r.ObservedAt = p.SessionIDs().Next()
 	r.Diverged = p.peer.State() == replication.ReplicaNeedsRebuild
+	if r.Success {
+		p.peer.NoteEnd(r.ReplicaFlushedLSN)
+	}
 	return r
 }
 

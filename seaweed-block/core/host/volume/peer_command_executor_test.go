@@ -268,3 +268,25 @@ func TestPeerCommandExecutor_DelegatesProbe(t *testing.T) {
 		t.Errorf("Probe result ReplicaID = %q, want r2 (delegation broken?)", result.ReplicaID)
 	}
 }
+
+// A degraded replica is asked no barrier: a probe tells what it has, and the
+// heal after its catch-up that it lacks nothing.
+func TestTheHealthOfAReplicaThatCatchesUp(t *testing.T) {
+	r := newFenceRig(t, 3, false)
+	expect := func(when string, want replication.PeerHealth) {
+		t.Helper()
+		want.ReplicaID = "r2"
+		if h, ok := r.v.Health(); !ok || len(h.Peers) != 1 || h.Peers[0] != want {
+			t.Fatalf("%s: %+v, %v; want %+v", when, h.Peers, ok, want)
+		}
+	}
+	expect("before it has answered", replication.PeerHealth{State: replication.ReplicaDegraded})
+	if res := r.exec.Probe("r2", "", "", r.exec.SessionIDs().Next(), 2, 1); !res.Success {
+		t.Fatal(res.FailReason)
+	}
+	expect("after a probe", replication.PeerHealth{State: replication.ReplicaDegraded, Answered: true, Behind: 3})
+	if res := r.catchUp(t); !res.Success {
+		t.Fatal(res.FailReason)
+	}
+	expect("after its catch-up", replication.PeerHealth{State: replication.ReplicaHealthy, InSync: true, Answered: true})
+}

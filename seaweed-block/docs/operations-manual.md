@@ -1504,7 +1504,7 @@ without it the answer is HTTP 400 `missing volume query param`. Every field is i
 | `curl -s '127.0.0.1:9203/status/recovery-progress?volume=v1'` | `CounterProgressAt`, `LastProgress`, `Stalled`, `AwaitingAuthority`, `FenceBytes`, `ReplayRecords` |
 | `curl -s '127.0.0.1:9203/status/durable?volume=v1'` | `CheckpointPersistence` with the reclaim progress (`ReclaimedBytes`, `FlusherPhase`, `LastExtentWrite`) and the fence counters (`FenceZeroed`, `FenceSkips`) |
 | `curl -s '127.0.0.1:9203/status/peers?volume=v1'` | replication |
-| `curl -s 127.0.0.1:9203/metrics` | latency, bytes and errors of reads, writes and flushes, and waits for log space, as text for Prometheus ([metrics](operator-guide.md#metrics)); needs no volume |
+| `curl -s 127.0.0.1:9203/metrics` | role, replicas, latency, bytes and errors of reads, writes and flushes, and waits for log space, as text for Prometheus ([metrics](operator-guide.md#metrics)); needs no volume |
 
 - **`CounterProgressAt`** is the time of the last completed WAL replay record or synced fence slice, and nothing else.
   **`LastProgress`** is the last progress of any recovery phase. An unchanged `CounterProgressAt` alone does not mean
