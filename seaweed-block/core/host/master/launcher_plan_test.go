@@ -1,6 +1,7 @@
 package master
 
 import (
+	"context"
 	"errors"
 	"testing"
 
@@ -298,6 +299,13 @@ func TestAVolumeWithoutAPlanIsNamed(t *testing.T) {
 	}
 	if reason := result.Unplanned["v"]; len(result.Plans) != 0 || !errors.Is(reason, lifecycle.ErrInvalidNodeRegistration) {
 		t.Fatalf("plans %+v, reason %v", result.Plans, reason)
+	}
+	// A deleted one misses no workload: its Deployments go.
+	if err := h.VolumeDeleteAuthority("v", "delete").Reserve(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if result, err = h.RunLifecycleWorkloadPlanTick(lifecycle.WorkloadPlanConfig{}); err != nil || len(result.Unplanned) != 0 || len(result.DeletedVolumes) != 1 {
+		t.Fatalf("after the delete: %+v, %v", result, err)
 	}
 }
 
