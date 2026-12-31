@@ -102,13 +102,13 @@ func TestAServedVolumeIsDeletedWhenItsReplicasHaveStopped(t *testing.T) {
 	clockAt(h, start, 0)
 	report()
 	pass([]string{"pvc-a"}, map[string][]string{"pvc-a": {"r1", "r2", "r3"}}, true, true)
-	all := "not all stopped yet: r1 on node-a, r2 on node-b, r3 on node-c"
+	all := "removed their data yet: r1 on node-a, r2 on node-b, r3 on node-c"
 	remove(codes.FailedPrecondition, all)
 	for _, windows := range []float64{.6, 1.2} {
 		clockAt(h, start, windows)
 		pass([]string{"pvc-a"}, map[string][]string{"pvc-a": {"r2"}}, true, false)
 	}
-	remove(codes.FailedPrecondition, "not all stopped yet: r2 on node-b")
+	remove(codes.FailedPrecondition, "removed their data yet: r2 on node-b")
 	// Somebody removes the pods by force, and their processes run on.
 	report()
 	pass([]string{"pvc-a"}, nil, true, false)
