@@ -562,7 +562,7 @@ iscsiadm: No active sessions.
 
 **Before you upgrade blockmaster, look for PVs whose delete is pending.** An older blockmaster (v1.2.2, for
 example) never deletes a volume that has served: the PV stays `Released`, and the volume keeps its replicas and
-its data. After the upgrade the next retry deletes it, within five minutes. List the PVs:
+its data. After the upgrade the next retry deletes it, with its data, within five minutes. List the PVs:
 
 ```bash
 kubectl get pv -o custom-columns=NAME:.metadata.name,DRIVER:.spec.csi.driver,PHASE:.status.phase,RECLAIM:.spec.persistentVolumeReclaimPolicy
@@ -574,28 +574,36 @@ Every line with `block.csi.seaweedfs.com`, `Released` and `Delete` is such a vol
 kubectl patch pv <pv> -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
 ```
 
-Do that before the upgrade. The first request to delete is final: after it `Retain` keeps the PV, but not the
-volume, and no other volume of its name is created. blockmaster deletes the generated Deployments, waits until
-their pods are gone and none of the replicas has reported for one and a half times the freshness window (45
-seconds), and then removes the volume from its records. The PV goes with the next retry of the provisioner,
-which can take up to five minutes. Until then `kubectl describe pv <pv>` names the replicas that the delete waits
-for, and why: `delete pending: blockmaster keeps the volume: its replicas have not all stopped yet: r2 on node-b (it has a Deployment)`.
+Do that before the upgrade. The first request to delete is final: after it `Retain` keeps the PV, but neither the
+volume nor its data, and no other volume of its name is created.
+
+For each replica blockmaster changes the generated Deployment: when the replica's pod is gone, a pod on the same
+node removes the replica's directory (`sw-block remove-dir`, also on a node with taints). Then blockmaster deletes
+the Deployment. When all of them and their pods are gone, and none of the replicas has reported for one and a half
+times the freshness window (45 seconds), it removes the volume from its records. The PV goes with the next retry of
+the provisioner, which can take up to five minutes. Until then `kubectl describe pv <pv>` names the replicas that
+the delete waits for, and why:
+`delete pending: blockmaster keeps the volume: its replicas have not all stopped and removed their data yet: r2 on node-b (it has a Deployment)`.
 
 - `it has a Deployment`: `kubectl -n kube-system get deploy,pods -l sw-block.seaweedfs.com/volume=<volume>` shows
-  what is left of it. If it is not being deleted, the log of blockmaster says why it cannot do that.
+  what is left of it. If neither changes, the log of blockmaster says why it cannot change or delete the Deployment.
 - `silent for 3s, not yet 30s`: the replica has no Deployment any more, and has reported, or blockmaster has only
-  just started.
-- If the node is lost, the delete waits for it: a replica that still runs there would write to addresses that
-  the next volume gets. When the node is back, the delete goes on by itself. If the machine never comes back,
-  make sure that it is switched off, and remove the node: `kubectl delete node <node>`.
-- If a pod was removed by force, its process may still run, and reports. Stop that `blockvolume` on the node.
+  just started. If its pod was removed by force, its process may still run: stop that `blockvolume` on the node.
+- If the pod cannot remove the directory, `kubectl -n kube-system logs deploy/<name> -c remove-dir` says why.
+  Kubernetes starts it again until it can. It is refused while a `blockvolume` of the volume runs on the node: if
+  the replica's pod was removed by force, stop that process.
+- If the node is lost, the delete waits for it: a replica that still runs there would write to addresses that the
+  next volume gets. When the node is back, the delete goes on by itself. If the machine never comes back, make
+  sure that it is switched off, and remove the node (`kubectl delete node <node>`) and the Deployment, for which
+  there is no node any more (`kubectl -n kube-system delete deploy <name>`).
 
-The delete does not remove the volume's data from the nodes. Where the data is decides how long it stays:
+The directory is `<replica>/<volume>-<id>/` under the host path of the replica's Deployment. What a replica left
+on a node that it was moved away from stays there: its Deployment on that node went before. How long a volume
+that is not deleted keeps its data depends on where it is:
 
-- With the default restart persistence (`hostpath`, from v1.1.1), it is a directory
-  `<replica>/<volume>-<id>/` under the host path of each replica, on that replica's node, and stays there.
+- With the default restart persistence (`hostpath`, from v1.1.1), it is that directory, and it stays.
   `restartPersistence.stateHostPath` is empty by default and the launcher derives the path, so read the
-  host path and node of every replica from its generated Deployment, before you delete the PVC:
+  host path and node from the generated Deployment instead of assuming one:
   `kubectl -n kube-system get deploy <holder> -o jsonpath='{.spec.template.spec.volumes[*].hostPath.path} {.spec.template.spec.nodeSelector}'`.
 - With the opt-in `ephemeral` restart persistence (`blockmaster.stateHostPath: ""`), the generated pod's state
   directory is an emptyDir: the data lives only as long as that pod. A container restart in the same pod keeps
