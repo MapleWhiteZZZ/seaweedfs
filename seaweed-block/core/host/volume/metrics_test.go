@@ -183,7 +183,7 @@ func TestMetricsTellTheReplicasOfThePrimary(t *testing.T) {
 	s.SetPeerStatusSource(stubPeerStatusSource{health: &replication.VolumeHealth{Replicas: 4, Required: 3, InSync: 2, Peers: []replication.PeerHealth{
 		{ReplicaID: "r2", State: replication.ReplicaHealthy, InSync: true, Answered: true, Behind: 5},
 		{ReplicaID: "r3", State: replication.ReplicaNeedsRebuild, Answered: true},
-		{ReplicaID: "r4", State: replication.ReplicaCatchingUp},
+		{ReplicaID: "r4", State: replication.ReplicaCatchingUp, RebuildSent: 1 << 20, RebuildSize: 1 << 30},
 	}}})
 
 	got := scrape(t, s, "/metrics")
@@ -200,6 +200,8 @@ func TestMetricsTellTheReplicasOfThePrimary(t *testing.T) {
 		`swblock_replica_state{volume="v1",replica="r4",state="catching_up"}`:   1,
 		`swblock_replica_behind_records{volume="v1",replica="r2"}`:              5,
 		`swblock_replica_behind_records{volume="v1",replica="r3"}`:              0,
+		`swblock_replica_rebuild_sent_bytes{volume="v1",replica="r4"}`:          1 << 20,
+		`swblock_replica_rebuild_size_bytes{volume="v1",replica="r4"}`:          1 << 30,
 	} {
 		if v, ok := got[series]; !ok || v != want {
 			t.Errorf("%s = %v (there: %v), want %v", series, v, ok, want)
@@ -207,6 +209,11 @@ func TestMetricsTellTheReplicasOfThePrimary(t *testing.T) {
 	}
 	if v, ok := got[`swblock_replica_behind_records{volume="v1",replica="r4"}`]; ok {
 		t.Errorf("r4 has not said what it has, and is %v records behind", v)
+	}
+	for _, name := range []string{"swblock_replica_rebuild_sent_bytes", "swblock_replica_rebuild_size_bytes"} {
+		if v, ok := got[name+`{volume="v1",replica="r3"}`]; ok {
+			t.Errorf("%s is %v for r3, which is not being rebuilt", name, v)
+		}
 	}
 
 	b.SetOperational(false, "test")

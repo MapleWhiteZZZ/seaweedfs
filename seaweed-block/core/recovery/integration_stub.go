@@ -402,6 +402,14 @@ func (b *PrimaryBridge) HasRegisteredSession(replicaID ReplicaID) bool {
 	return ok
 }
 
+// BaseProgress is how many bytes of the base lane of the peer's session are
+// sent, and how many it sends in all: 0 of 0 before it has begun.
+func (b *PrimaryBridge) BaseProgress(replicaID ReplicaID) (sent, size uint64) {
+	st, _ := b.coord.Status(replicaID)
+	block := uint64(b.store.BlockSize())
+	return uint64(st.BaseSent) * block, uint64(st.BaseBlocks) * block
+}
+
 // PushLiveWrite forwards a primary-side WAL append to the active
 // session for this peer (if any). Caller is the WAL shipper
 // integration; they MUST have already consulted

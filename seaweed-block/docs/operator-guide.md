@@ -739,6 +739,7 @@ volume that nobody serves, that acknowledges no flush, whose requests hang or fa
 | `swblock_volume_replicas_in_sync`, `swblock_volume_replicas_required` | gauge | how many of them count toward the acknowledgement of a write now, and how many have to |
 | `swblock_replica_state` | gauge | 1 for the `state` that a `replica` is in: `healthy`; `degraded` (it did not answer in time, or its connection broke); `catching_up` (it is being sent what it lacks: log records, or the whole volume in a rebuild); `needs_rebuild` (it has records that the primary never had, and waits for a rebuild) |
 | `swblock_replica_behind_records` | gauge | log records, of one block each, that a flush has covered and that the `replica` has not said are on its disk |
+| `swblock_replica_rebuild_sent_bytes`, `swblock_replica_rebuild_size_bytes` | gauge | how much of the rebuild of the `replica` is sent, and how much it sends in all, without what the guest writes meanwhile; only while one runs |
 | `swblock_io_duration_seconds` | histogram | how long the requests of the hosts took in `blockvolume`, without the network to the host; only requests that succeeded |
 | `swblock_io_bytes_total` | counter | bytes that the hosts read and wrote |
 | `swblock_io_errors_total` | counter | requests that ended in an error. `class="retryable"`: the host repeats the request, or takes it to another path (the volume is not ready, its log is full, too few replicas answer, another replica is the primary). `class="permanent"`: the guest sees it (a disk error) |
@@ -756,12 +757,14 @@ The label `op` is `read`, `write` or `flush`, and `discard` on a volume that tak
 and a flush.
 
 Only the primary knows the replicas, so only it has the metrics from `swblock_volume_replicas` to
-`swblock_replica_behind_records`; the last two are about the other replicas, not its own. They are left out of a scrape
-that comes while the set of replicas is being changed, for a few seconds when one does not answer, and
+`swblock_replica_rebuild_size_bytes`; those of a `replica` are about the others, not its own. They are left out of a
+scrape that comes while the set of replicas is being changed, for a few seconds when one does not answer, and
 `swblock_replica_behind_records` until the replica has said what it has.
 
 - A volume that acknowledges no writes: `swblock_volume_replicas_in_sync < swblock_volume_replicas_required`.
 - A volume that lacks a copy: `swblock_volume_replicas_in_sync < swblock_volume_replicas`.
+- How many seconds a rebuild still takes:
+  `(swblock_replica_rebuild_size_bytes - swblock_replica_rebuild_sent_bytes) / deriv(swblock_replica_rebuild_sent_bytes[5m])`.
 - What 99 of 100 flushes stay below: `histogram_quantile(0.99, rate(swblock_io_duration_seconds_bucket{op="flush"}[5m]))`.
 - A volume that hangs: `swblock_io_in_progress` stays above 0 while `rate(swblock_io_duration_seconds_count[1m])` is 0.
 - A server whose volumes can outgrow its disk:
