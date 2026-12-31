@@ -91,3 +91,46 @@ func TestG8_1_BuildSnapshot_InitialBindStillRequiresFullCoverage(t *testing.T) {
 		t.Fatalf("initial degraded partial snapshot must remain unsupported, report=%+v", result.Report)
 	}
 }
+
+// The current primary's server reports, but not the primary: failover input
+// too, when another replica reports. Without a line, or with another replica
+// missing, it stays a partial inventory.
+func TestG8_1_BuildSnapshot_APrimaryMissingOnAReportingServerIsFailoverInput(t *testing.T) {
+	line := newFakeReaderForHost()
+	line.SetVolume("v1", AuthorityBasis{Assigned: true, ReplicaID: "r1", Epoch: 1, EndpointVersion: 1, DataAddr: "data-r1", CtrlAddr: "ctrl-r1"})
+	two := twoSlotVolume("v1")
+	for _, tc := range []struct {
+		name      string
+		reader    AuthorityBasisReader
+		volume    VolumeExpected
+		s1, s2    string // the volume whose r1 or r2 the server reports
+		supported bool
+	}{
+		{"the primary is not heard", line, two, "other", "v1", true},
+		{"the other replica is not heard", line, two, "v1", "other", false},
+		{"no replica is heard", line, two, "other", "other", false},
+		{"the only replica is not heard", line, VolumeExpected{VolumeID: "v1", Slots: two.Slots[:1]}, "other", "other", false},
+		{"no line yet", nil, two, "other", "v1", false},
+	} {
+		start := time.Date(2026, 5, 2, 15, 0, 0, 0, time.UTC)
+		clk := newFakeClock(start)
+		store := NewObservationStore(FreshnessConfig{FreshnessWindow: 500 * time.Millisecond, PendingGrace: 100 * time.Millisecond}, clk.Now)
+		clk.Advance(time.Second)
+		_ = ingest(t, store, serverObs("s1", clk.Now(), healthySlot(tc.s1, "r1")))
+		_ = ingest(t, store, serverObs("s2", clk.Now(), healthySlot(tc.s2, "r2")))
+		result := BuildSnapshot(store.Snapshot(), AcceptedTopology{Volumes: []VolumeExpected{tc.volume, twoSlotVolume("other")}}, tc.reader)
+		v, ok := findSupported(result, "v1")
+		if ok != tc.supported {
+			t.Fatalf("%s: supported=%t want %t; report=%+v", tc.name, ok, tc.supported, result.Report)
+		}
+		if !ok {
+			if reasons := result.Report.Unsupported["v1"].Reasons; !contains(reasons, ReasonPartialInventory) {
+				t.Fatalf("%s: reasons %v, want %s", tc.name, reasons, ReasonPartialInventory)
+			}
+			continue
+		}
+		if r1, _ := candidateByReplica(v, "r1"); !r1.Unheard || r1.Reachable || r1.DataAddr != "data-r1" {
+			t.Fatalf("%s: r1 %+v, want a placeholder with the line's addresses", tc.name, r1)
+		}
+	}
+}
