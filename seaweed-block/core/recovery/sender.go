@@ -8,8 +8,22 @@ import (
 	"log"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/storage"
+)
+
+// A replica whose host is gone, or whose process hangs, takes no frame and
+// answers nothing. TCP finds the first out after a quarter of an hour, the second
+// never. The primary keeps its log for the session all the while, and once that is
+// full the guest cannot write. So the session ends by itself.
+const (
+	// frameWriteTimeout bounds the write of one frame. It is as long as the
+	// queue of a replica may be full without progress.
+	frameWriteTimeout = 10 * time.Second
+	// finalAnswerTimeout bounds the wait for the answer to the last frame. The
+	// replica may still have frames to apply; it syncs with each MiB of them.
+	finalAnswerTimeout = 30 * time.Second
 )
 
 // barrierEligibilityProbe is the optional sink-side hook that exposes
@@ -648,12 +662,16 @@ func (s *Sender) Run(ctx context.Context, sessionID, fromLSN, frontierHint uint6
 		return 0, newFailure(FailureWire, PhaseBarrierReq, err)
 	}
 	var achieved uint64
+	late := time.NewTimer(finalAnswerTimeout)
+	defer late.Stop()
 	select {
 	case res := <-s.barrierRespCh:
 		if res.err != nil {
 			return 0, res.err
 		}
 		achieved = res.achieved
+	case <-late.C:
+		return 0, newFailure(FailureWire, PhaseBarrierResp, fmt.Errorf("no answer in %v", finalAnswerTimeout))
 	case <-ctx.Done():
 		return 0, newFailure(FailureCancelled, PhaseBarrierResp, ctx.Err())
 	}
@@ -825,6 +843,9 @@ func (s *Sender) writeFrame(t frameType, payload []byte) error {
 	} else {
 		s.writerMu.Lock()
 		defer s.writerMu.Unlock()
+	}
+	if c, ok := s.conn.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		_ = c.SetWriteDeadline(time.Now().Add(frameWriteTimeout)) // the sink sets its own, before each of its frames
 	}
 	return writeFrame(s.conn, t, payload)
 }
