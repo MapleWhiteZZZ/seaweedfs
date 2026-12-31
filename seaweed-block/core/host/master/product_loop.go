@@ -1236,6 +1236,7 @@ func (h *Host) recordAuthorityPublishedEvent(event authority.PublishEvent) {
 	if h == nil {
 		return
 	}
+	h.assigned.note(event.Info.VolumeID, assignmentCause(event.Ask), time.Now())
 	message := fmt.Sprintf("authority published replica %s epoch=%d endpoint_version=%d", event.Info.ReplicaID, event.Info.Epoch, event.Info.EndpointVersion)
 	if event.Ask.Intent == authority.IntentReassign {
 		message = fmt.Sprintf("authority reassigned to replica %s epoch=%d endpoint_version=%d", event.Info.ReplicaID, event.Info.Epoch, event.Info.EndpointVersion)

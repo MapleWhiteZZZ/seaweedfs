@@ -752,6 +752,33 @@ that comes while the set of replicas is being changed, for a few seconds when on
 - What 99 of 100 flushes stay below: `histogram_quantile(0.99, rate(swblock_io_duration_seconds_bucket{op="flush"}[5m]))`.
 - A volume that hangs: `swblock_io_in_progress` stays above 0 while `rate(swblock_io_duration_seconds_count[1m])` is 0.
 
+### Metrics of blockmaster
+
+`GET /metrics` on the `--status-listen` address of `blockmaster` (loopback; no listener without the flag) tells the
+state of every volume and server, also of a volume that no process serves.
+
+| Metric | Type | What it says |
+|---|---|---|
+| `swblock_master_info` | gauge | 1; its label says the build (`revision`) |
+| `swblock_master_volume_status` | gauge | 1 for the `status` and the `reason` that `cluster.status` of `sw-block shell` shows for the volume |
+| `swblock_master_volume_primary_info` | gauge | 1; its labels say which `replica` is the primary, and on which `server` |
+| `swblock_master_volume_primary_ready` | gauge | 1 while the volume has a primary that reports that it is ready |
+| `swblock_master_volume_replicas_ready` | gauge | replicas that report that they are ready: the primary, and those that could take over from it |
+| `swblock_master_volume_replicas_desired` | gauge | replicas that the volume should have, its primary included |
+| `swblock_master_assignments_total` | counter | assignments of a primary, by `cause`: `first`; `failover`; `planned` and `forced`, by an operator; `renewed` (the same replica goes on, because its process restarted or a failover was given up) |
+| `swblock_master_volume_assigned_timestamp_seconds` | gauge | when the last of them was |
+| `swblock_master_server_last_heartbeat_timestamp_seconds` | gauge | when a process on the `server` last reported; if none has since `blockmaster` started, when the server was registered |
+| `swblock_master_server_replicas` | gauge | replicas that are placed on the `server` |
+
+The two about assignments cover the time since `blockmaster` started. A volume that is stopped or being deleted has no
+`primary_ready`, `replicas_ready` and `replicas_desired`. A server without a replica has no process that reports.
+
+- A volume that nobody serves: `swblock_master_volume_primary_ready == 0`.
+- A volume that lacks a replica: `swblock_master_volume_replicas_ready < swblock_master_volume_replicas_desired`.
+- A server that is gone:
+  `time() - swblock_master_server_last_heartbeat_timestamp_seconds > 60 and on(server) swblock_master_server_replicas > 0`.
+- A volume whose primary was replaced: `increase(swblock_master_assignments_total{cause="failover"}[1h]) > 0`.
+
 ## Limits
 
 - **One filer per chunk store.** It is a single point of availability for cuts, snapshots and moves.
