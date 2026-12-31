@@ -1,7 +1,9 @@
 package master
 
 import (
+	"errors"
 	"net"
+	"slices"
 	"strconv"
 
 	"github.com/seaweedfs/seaweed-block/core/lifecycle"
@@ -13,9 +15,10 @@ type LifecycleWorkloadPlanTickResult struct {
 	PlannedVolumes          int
 	MaterializedPlacements  int
 	Plans                   []lifecycle.BlockVolumeWorkloadPlan
+	DeletedVolumes          []string // their deletion is recorded, and so are they still
 	SkippedMissingVolume    int
 	SkippedMissingInventory int
-	Unplanned               map[string]error // why a volume of SkippedMissingInventory has no plan
+	Unplanned               map[string]error // why a volume has no plan, which has to keep its Deployments
 }
 
 // RunLifecycleWorkloadPlanTick converts desired lifecycle state into
@@ -30,8 +33,13 @@ func (h *Host) RunLifecycleWorkloadPlanTick(cfg lifecycle.WorkloadPlanConfig) (L
 	}
 	volumes := h.readyVolumeRecords(stores.Volumes.ListVolumes())
 	volumeByID := make(map[string]lifecycle.VolumeRecord, len(volumes))
+	result := LifecycleWorkloadPlanTickResult{Unplanned: make(map[string]error)}
 	for _, volume := range volumes {
 		volumeByID[volume.Spec.VolumeID] = volume
+		// Before the plan: a volume in this list has no workload in it.
+		if h.launcherKeepsVolumes() && stores.Deletions.CommittedSnapshot(volume.Spec.VolumeID) {
+			result.DeletedVolumes = append(result.DeletedVolumes, volume.Spec.VolumeID)
+		}
 	}
 	nodes := stores.Nodes.ListNodes()
 	type pendingPlan struct {
@@ -39,21 +47,31 @@ func (h *Host) RunLifecycleWorkloadPlanTick(cfg lifecycle.WorkloadPlanConfig) (L
 		plan        *lifecycle.BlockVolumeWorkloadPlan
 		materialize bool
 	}
-	result := LifecycleWorkloadPlanTickResult{Unplanned: make(map[string]error)}
 	var pending []pendingPlan
 	var plans []*lifecycle.BlockVolumeWorkloadPlan
 	for _, placement := range stores.Placements.ListPlacements() {
 		volume, ok := volumeByID[placement.VolumeID]
-		if !ok || stores.Deletions.Reserved(placement.VolumeID) {
+		if !ok {
 			result.SkippedMissingVolume++
 			continue
 		}
 		plan, err := lifecycle.PlanBlockVolumeWorkloads(volume, placement, nodes, cfg)
-		if err != nil {
-			result.SkippedMissingInventory++
-			result.Unplanned[placement.VolumeID] = err
-			// Its Deployments stay and listen where they did: it takes part in
-			// the assignment, so that no other volume gets its ports.
+		deleted := stores.Deletions.Reserved(placement.VolumeID)
+		if deleted || err != nil {
+			if !deleted {
+				result.SkippedMissingInventory++
+				result.Unplanned[placement.VolumeID] = err
+			} else {
+				result.SkippedMissingVolume++
+				// Nothing waits for its pods, nor knows that its data may go, before
+				// the deletion is committed and a whole pass knows it.
+				if h.launcherKeepsVolumes() && !slices.Contains(result.DeletedVolumes, placement.VolumeID) {
+					result.Unplanned[placement.VolumeID] = errors.New("its deletion is not committed yet")
+				}
+			}
+			// Its Deployments stay and listen where they did, or those of a deleted
+			// one may still do: it takes part in the assignment, so that no other
+			// volume gets its ports.
 			if plan, err := lifecycle.PlanBlockVolumeWorkloads(volume, placement, withGoneServers(nodes, placement), cfg); err == nil {
 				plans = append(plans, &plan)
 			}
