@@ -19,7 +19,8 @@ import (
 // DeleteVolume records the deletion, which is final. From then on the volume
 // gets no assignment and no workload, and no volume can take its name.
 //
-// The launcher deletes its Deployments. The first pass that finds none of them,
+// The launcher has each of its Deployments remove the replica's directory, and
+// deletes it (launcher.RemoveState). The first pass that finds none of them,
 // when no replica has reported for a freshness window and a half either, removes
 // the records. Until then they hold the volume's ports: the next volume would
 // get the same addresses, and a primary that still runs on a node that lost its
@@ -45,7 +46,7 @@ func (h *Host) beginVolumeDelete(ctx context.Context, volume string) error {
 	if err := h.Publisher().RetireDeletedWorkspace(ctx, volume); err != nil {
 		return workspaceError(err)
 	}
-	waits := "its replicas have not all stopped yet"
+	waits := "its replicas have not all stopped and removed their data yet"
 	if left := h.replicasLeft(volume, h.obs.Store().Snapshot()); len(left) > 0 {
 		waits += ": " + strings.Join(left, ", ")
 	}

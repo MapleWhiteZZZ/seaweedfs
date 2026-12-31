@@ -18,17 +18,22 @@ import (
 )
 
 // launcherEndsADeletedVolume runs launcher passes over a deleted volume, with an
-// API server that keeps its Deployment in the list until its pods are gone. Only
-// the pass that does not find it any more removes the records, however long no
-// replica has reported. Any other Deployment is out of the list at once.
+// API server that keeps its Deployment in the list until its pods are gone. That
+// Deployment first removes the replica's directory. Only the pass that does not
+// find it any more removes the records, however long no replica has reported. The
+// Deployment of a volume that is not deleted is out of the list at once, and its
+// directory stays.
 func launcherEndsADeletedVolume(t *testing.T, h *master.Host, f flags) {
 	t.Helper()
 	const volume, name = "pvc-served", "sw-blockvolume-pvc-served-r1"
 	const stale = "sw-blockvolume-pvc-served-r2" // of a replica that the volume no longer has
-	deletes, deployments := []string(nil), map[string]map[string]any{stale: {"metadata": map[string]any{
-		"name": stale, "namespace": f.launcherNamespace,
-		"labels": map[string]string{launcher.LabelApp: launcher.AppBlockVolume, launcher.LabelVolume: volume, launcher.LabelReplica: "r2"},
-	}}}
+	deletes, deployments := []string(nil), map[string]map[string]any{stale: {
+		"metadata": map[string]any{
+			"name": stale, "namespace": f.launcherNamespace,
+			"labels": map[string]string{launcher.LabelApp: launcher.AppBlockVolume, launcher.LabelVolume: volume, launcher.LabelReplica: "r2"},
+		},
+		"spec": map[string]any{"template": map[string]any{"spec": map[string]any{"volumes": []any{map[string]any{"name": "state", "hostPath": map[string]any{"path": "/data"}}}}}},
+	}}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch name := path.Base(r.URL.Path); r.Method {
 		case http.MethodGet:
@@ -42,6 +47,10 @@ func launcherEndsADeletedVolume(t *testing.T, h *master.Host, f flags) {
 			var d map[string]any
 			if err := yaml.Unmarshal(body, &d); err != nil {
 				t.Errorf("apply %s: %v", name, err)
+			}
+			if old := deployments[name]; old != nil {
+				old["metadata"].(map[string]any)["annotations"] = d["metadata"].(map[string]any)["annotations"]
+				return
 			}
 			deployments[name] = d
 		case http.MethodDelete:
@@ -58,7 +67,7 @@ func launcherEndsADeletedVolume(t *testing.T, h *master.Host, f flags) {
 		return launcher.NewKubernetesDeploymentClient(launcher.KubernetesDeploymentClientConfig{BaseURL: server.URL}), nil
 	}
 	defer func() { newDeploymentClient = launcher.NewInClusterDeploymentClient }()
-	f.launcherManifestDir, f.launcherKubernetesApply = "", true
+	f.launcherManifestDir, f.launcherKubernetesApply, f.launcherStateHostPath = "", true, "/data"
 	at := time.Now()
 	pass := func(recorded bool) {
 		t.Helper()
@@ -86,12 +95,22 @@ func launcherEndsADeletedVolume(t *testing.T, h *master.Host, f flags) {
 	if err := h.VolumeDeleteAuthority(volume, "delete").Reserve(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	for range 6 {
-		pass(true)
+	deleted := func(want ...string) {
+		t.Helper()
+		for range 6 {
+			pass(true)
+		}
+		if !reflect.DeepEqual(deletes, want) {
+			t.Fatalf("deletes %v, want %v", deletes, want)
+		}
 	}
-	if want := []string{stale + "?", name + "?propagationPolicy=Foreground"}; !reflect.DeepEqual(deletes, want) {
-		t.Fatalf("deletes %v, want %v", deletes, want)
+	deleted(stale + "?")
+	record, _ := h.Lifecycle().Volumes.GetVolume(volume)
+	if want := map[string]any{"sw-block.seaweedfs.com/removes": "/var/lib/sw-block/r1/" + volume + "-" + record.Spec.LayoutID[:8]}; !reflect.DeepEqual(deployments[name]["metadata"].(map[string]any)["annotations"], want) {
+		t.Fatalf("Deployment %v, want one with the annotation %v", deployments[name], want)
 	}
+	deployments[name]["status"] = map[string]any{"replicas": 1, "updatedReplicas": 1, "availableReplicas": 1} // its pod has done that
+	deleted(stale+"?", name+"?propagationPolicy=Foreground")
 	delete(deployments, name) // its pods are gone
 	for range 4 {
 		pass(true) // a second each, of half a window
