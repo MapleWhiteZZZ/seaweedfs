@@ -3,10 +3,15 @@ package replication
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/seaweedfs/seaweed-block/core/storage"
+	"github.com/seaweedfs/seaweed-block/core/transport"
+	"github.com/seaweedfs/seaweed-block/internal/testutil/waits"
 )
 
 // G5-5C #3 ReplicationVolume probe loop integration tests:
@@ -535,5 +540,79 @@ func TestVolume_ProbeFnError_AdvancesBackoff(t *testing.T) {
 	peer.mu.Unlock()
 	if failureCount < 3 {
 		t.Errorf("peer failureCount = %d, expected >= 3 after multiple failed probes", failureCount)
+	}
+}
+
+// A new peer that answers the seed barrier and is not in sync is probed when
+// the host asks, not at the loop's next interval: until it is back, the volume
+// can lack the replicas to acknowledge a write. One in sync is not probed, and
+// one that did not answer is left to the interval.
+func TestVolume_PeersThatAreBehindAreProbedAtOnce(t *testing.T) {
+	const blockSize = 4096
+	fill := func(n int, write func(lba uint32, data []byte, lsn uint64) error) {
+		for i := range n {
+			if err := write(uint32(i), make([]byte, blockSize), uint64(i+1)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	table := func(rows ...transport.EpochRow) *transport.EpochTable {
+		e, _ := transport.LoadEpochTable("", "vol1")
+		if err := e.Replace(rows); err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	first := transport.EpochRow{Epoch: 1, FirstLSN: 1}
+	primary := storage.NewBlockStore(64, blockSize)
+	fill(4, func(lba uint32, data []byte, _ uint64) error { _, err := primary.Write(lba, data); return err })
+	targets := []ReplicaTarget{targetFor("silent", "127.0.0.1:1", 2, 1)}
+	for _, r := range []struct {
+		id      string
+		entries int
+		rows    []transport.EpochRow
+	}{
+		{"in sync", 4, []transport.EpochRow{first}},
+		{"shorter", 2, []transport.EpochRow{first}},
+		{"longer", 5, []transport.EpochRow{first}},
+		{"of another epoch", 4, []transport.EpochRow{first, {Epoch: 3, FirstLSN: 4}}},
+	} {
+		store, l := storeListener(t, r.id)
+		fill(r.entries, store.ApplyEntry)
+		l.SetEpochTable(table(r.rows...))
+		targets = append(targets, targetFor(r.id, l.Addr(), 2, 1))
+	}
+	v := NewReplicationVolume("vol1", primary)
+	t.Cleanup(func() { _ = v.Close() })
+	v.SetEpochTable(table(first))
+	probeFn, probed := fakeProbeFn(t)
+	cfg := fastProbeCfg()
+	cfg.Interval = time.Hour
+	if err := v.ConfigureProbeLoop(cfg, probeFn, time.Now); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.StartProbeLoop(); err != nil {
+		t.Fatal(err)
+	}
+	// Twice: the host applies an assignment again when it could not write the
+	// start of the epoch.
+	for range 2 {
+		if err := v.UpdateReplicaSet(1, targets); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	v.ProbeBehind()
+
+	ctx, cancel := waits.Deadline(t, t.Context(), 5*time.Second)
+	defer cancel()
+	err := waits.Poll(ctx, "a probe of each peer that is behind", time.Millisecond, func(context.Context) (bool, error) {
+		return len(probed.snapshot()) >= 3, nil
+	})
+	_ = v.Close() // ends the loop: nothing is probed after this
+	got := probed.snapshot()
+	slices.Sort(got)
+	if want := []string{"longer", "of another epoch", "shorter"}; err != nil || !slices.Equal(got, want) {
+		t.Fatalf("probed %q (%v), want %q", got, err, want)
 	}
 }
