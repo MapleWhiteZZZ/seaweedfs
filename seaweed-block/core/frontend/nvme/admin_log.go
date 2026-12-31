@@ -9,6 +9,8 @@ const (
 	// One entry, as Identify's ELPE says.
 	errorLogSize        = 64
 	firmwareSlotLogSize = 512
+	// Up to 1024 namespace ids.
+	changedNSLogSize = 4096
 )
 
 // retainAsyncEvent is RAE, bit 15 of Get Log Page's CDW10: this read does not
@@ -44,6 +46,8 @@ func (s *Session) handleGetLogPage(req *Request) error {
 		return s.handleSMARTLogPage(req, length, lpo)
 	case logPageANA:
 		return s.handleANALogPage(req, length, lpo)
+	case logPageChangedNS:
+		return s.handleChangedNSLogPage(req, length, lpo)
 	default:
 		req.resp.Status = MakeStatusField(SCTGeneric, SCInvalidField, true)
 		s.enqueueResponse(&response{resp: req.resp})
@@ -105,6 +109,28 @@ func (s *Session) handleANALogPage(req *Request, length, offset uint64) error {
 	buf[32] = byte(report.state)
 	binary.LittleEndian.PutUint32(buf[48:], s.handler.NSID())
 
+	s.enqueueLogPageResponse(req, buf, length, offset)
+	return nil
+}
+
+// handleChangedNSLogPage lists the namespace if the volume has another size than
+// the host was told. The read clears the event, unless it fails or retains the
+// event.
+func (s *Session) handleChangedNSLogPage(req *Request, length, offset uint64) error {
+	if !s.handler.sizeChanges {
+		req.resp.Status = MakeStatusField(SCTGeneric, SCInvalidField, true)
+		s.enqueueResponse(&response{resp: req.resp})
+		return nil
+	}
+	size := s.handler.VolumeSize()
+	changed := !s.ctrl.hasSize(size)
+	if offset < changedNSLogSize && req.capsule.D10&retainAsyncEvent == 0 {
+		changed = s.ctrl.tellSize(size)
+	}
+	buf := make([]byte, changedNSLogSize)
+	if changed {
+		binary.LittleEndian.PutUint32(buf, s.handler.NSID())
+	}
 	s.enqueueLogPageResponse(req, buf, length, offset)
 	return nil
 }

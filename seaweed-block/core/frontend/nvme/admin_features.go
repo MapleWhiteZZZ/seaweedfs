@@ -27,7 +27,8 @@ import "time"
 //      AsyncEventRequestLimitExceeded response.
 //   #2 KATO store-only, no timer.
 //   #3 CC.EN→CSTS.RDY synchronous in controller.go setCC.
-//   #4 OAES advertises ANA Change Notice only when an ANA provider exists.
+//   #4 OAES advertises the ANA Change Notice only when an ANA provider exists,
+//      and the notice of a changed namespace only when its size can change.
 
 // volatileWriteCacheEnabled is WCE, bit 0 of that feature's value.
 const volatileWriteCacheEnabled uint32 = 1
@@ -51,14 +52,25 @@ func (s *Session) isNamespace(nsid uint32) bool {
 }
 
 // supportedAsyncEvents is what Async Event Configuration accepts: the SMART
-// critical warnings (bits 7:0; none is ever raised) and, with an ANA
-// provider, the ANA change notice.
+// critical warnings (bits 7:0; none is ever raised) and the notices.
 func (s *Session) supportedAsyncEvents() uint32 {
-	supported := smartCriticalWarnings
-	if s.handler != nil && s.handler.ANAProvider() != nil {
-		supported |= optionalAsyncEventANAChange
+	return smartCriticalWarnings | s.supportedNotices()
+}
+
+// supportedNotices is OAES in Identify Controller: with an ANA provider the ANA
+// change notice, and with a volume that can get larger the notice that its
+// namespace changed.
+func (s *Session) supportedNotices() (notices uint32) {
+	if s.handler == nil {
+		return 0
 	}
-	return supported
+	if s.handler.ANAProvider() != nil {
+		notices |= optionalAsyncEventANAChange
+	}
+	if s.handler.sizeChanges {
+		notices |= optionalAsyncEventNamespace
+	}
+	return notices
 }
 
 // handleSetFeatures services admin opcode 0x09.
@@ -224,9 +236,11 @@ func (s *Session) handleKeepAlive(req *Request) error {
 
 const (
 	asyncEventTypeNotice        uint8  = 0x02
+	asyncEventInfoNamespace     uint8  = 0x00
 	asyncEventInfoANAChange     uint8  = 0x03
 	asyncEventPollInterval             = 50 * time.Millisecond
 	smartCriticalWarnings       uint32 = 0xFF
+	optionalAsyncEventNamespace uint32 = 1 << 8
 	optionalAsyncEventANAChange uint32 = 1 << 11
 )
 
@@ -237,7 +251,9 @@ const (
 // AsyncEventRequestLimitExceeded. With an ANA provider, an ANA report that the
 // host does not have completes the pending AER with a Notice / ANA Change
 // event, also when it changed before the AER arrived. The next notice waits
-// until the host has read the ANA log page.
+// until the host has read the ANA log page. A volume that got larger does the
+// same with a Notice / Namespace Attribute Changed event and the Changed
+// Namespace List log page. Linux reads the size of its disk again then.
 func (s *Session) handleAsyncEventRequest(req *Request) error {
 	cmd := &req.capsule
 	if s.ctrl == nil {
@@ -254,37 +270,49 @@ func (s *Session) handleAsyncEventRequest(req *Request) error {
 		s.enqueueResponse(&response{resp: req.resp})
 		return nil
 	}
-	ana := s.handler.ANAProvider()
-	if ana != nil {
-		go s.watchANAChangeNotice(ana)
+	notices := s.supportedNotices()
+	if notices != 0 {
+		go s.watchNotices(s.handler.ANAProvider())
 	}
 	if s.logger != nil {
-		if ana == nil {
+		if notices == 0 {
 			s.logger.Printf("nvme: AER parked cid=%d (no async event sources)", cmd.CID)
 		} else {
-			s.logger.Printf("nvme: AER parked cid=%d (watching ANA state and change count)", cmd.CID)
+			s.logger.Printf("nvme: AER parked cid=%d (watching the ANA state, its change count and the size)", cmd.CID)
 		}
 	}
 	// No CapsuleResp. Session loop continues reading next PDU.
 	return nil
 }
 
-func (s *Session) watchANAChangeNotice(ana ANAProvider) {
+// watchNotices completes the parked AER at the first poll that finds a state of
+// the path (with an ANA provider) or a size of the volume that the host does
+// not have.
+func (s *Session) watchNotices(ana ANAProvider) {
 	ticker := time.NewTicker(asyncEventPollInterval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
-			cid, ok := s.ctrl.completeAERForANA(ana)
+			var cid uint16
+			var ok bool
+			event, info, page := "ana_change", asyncEventInfoANAChange, logPageANA
+			if ana != nil {
+				cid, ok = s.ctrl.completeAERForANA(ana)
+			}
+			if !ok {
+				event, info, page = "namespace_changed", asyncEventInfoNamespace, logPageChangedNS
+				cid, ok = s.ctrl.completeAERForSize(s.handler.VolumeSize())
+			}
 			if !ok {
 				continue
 			}
 			if s.logger != nil {
-				s.logger.Printf("nvme: AER completing cid=%d event=ana_change", cid)
+				s.logger.Printf("nvme: AER completing cid=%d event=%s", cid, event)
 			}
 			resp := CapsuleResponse{
 				CID: cid,
-				DW0: asyncEventDW0(asyncEventTypeNotice, asyncEventInfoANAChange, logPageANA),
+				DW0: asyncEventDW0(asyncEventTypeNotice, info, page),
 			}
 			s.enqueueResponse(&response{resp: resp})
 			return
