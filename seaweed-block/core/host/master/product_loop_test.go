@@ -598,12 +598,12 @@ func TestMountedFailover_ProductLoopRF3DoesNotReassignWhenCurrentSlotMissing(t *
 		t.Fatalf("initial line=%+v want r1", initial)
 	}
 
-	// K8s can keep the server/node fresh while the generated primary
-	// blockvolume pod is gone: PartialInventory, and the current primary's
-	// status cannot be read (CurrentKnown false). That is UNKNOWN, not
-	// failed: on a partition the primary may still be serving, so no
-	// automatic reassign happens, however ready the survivors. Failover is
-	// an admin forced move with its barrier.
+	// The unsupported gate knows nothing of a current primary whose status
+	// cannot be read (CurrentKnown false). That is UNKNOWN, not failed: on a
+	// partition the primary may still be serving, so this gate does not
+	// reassign, however ready the survivors. A primary whose own reports stay
+	// away for the freshness window is lost: the supported gate replaces it
+	// (TestAPrimaryWhoseServerStillReportsIsReplacedToo).
 	ingestRF3PartialInventoryMissingCurrent(t, h, "vol-rf3", "node-a", "node-b", "node-c")
 	placements := h.Lifecycle().Placements.ListPlacements()
 	report := authority.SupportabilityReport{Unsupported: map[string]authority.VolumeUnsupportedEvidence{

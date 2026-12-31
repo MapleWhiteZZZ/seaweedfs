@@ -337,7 +337,7 @@ func (r *realReceipts) report(t *testing.T, replicas ...string) {
 // slotless accepts a report with no slot from server (an idle node).
 func (r *realReceipts) slotless(t *testing.T, server string) {
 	t.Helper()
-	if err := r.store.Ingest(authority.Observation{ServerID: server, ObservedAt: r.now}); err != nil {
+	if err := r.store.Ingest(authority.Observation{ServerID: server, ObservedAt: r.now, Server: authority.ServerFact{Reachable: true, Eligible: true}}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -600,5 +600,35 @@ func TestAPrimaryThatComesBackLastIsKept(t *testing.T) {
 	until(24000*ms, no, func(d time.Duration) bool { return (d-14100*ms)%(1800*ms) < 300*ms })
 	if at := d - 100*ms; len(p.survivors) != 2 || at < 16400*ms || at > 16600*ms {
 		t.Fatalf("the primary is silent from 14 s: fenced %v at %v; want a round over r2 and r3 at 16.5 s", p.survivors, at)
+	}
+}
+
+// The primary's process is gone for good, while its server still reports (the
+// processes of other volumes run there). The volume fails over after the
+// window, as when the whole server is silent.
+func TestAPrimaryWhoseServerStillReportsIsReplacedToo(t *testing.T) {
+	for _, reported := range []bool{true, false} { // false: gone before the master started
+		p := &fenceProbe{plain: lossPlain, fenced: lossFenced}
+		h, _ := lossMaster(t, p)
+		r := newRealReceipts(t)
+		// The silence counts from the last report, or from the first tick.
+		// When the window is over, the report has expired, too.
+		const since = 100 * time.Millisecond
+		open := 0
+		for d := since; d <= since+2100*time.Millisecond; d += 150 * time.Millisecond {
+			if len(p.survivors) != 0 {
+				t.Fatalf("reported=%t: fenced %v inside the window", reported, p.survivors)
+			}
+			r.at(d)
+			r.slotless(t, "s1")
+			if reported && d == since {
+				r.report(t, "r1")
+			}
+			r.report(t, "r2", "r3")
+			open = r.gate(t, h)
+		}
+		if open == 0 || len(p.survivors) != 2 {
+			t.Fatalf("reported=%t: r1 is silent for the window: open for a promotion %d, fenced %v; want a round over r2 and r3", reported, open, p.survivors)
+		}
 	}
 }

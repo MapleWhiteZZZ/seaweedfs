@@ -347,7 +347,8 @@ func evaluateVolume(
 
 	// Coverage gap: some expected ReplicaIDs are not covered by
 	// fresh slot facts. This is PartialInventory. Within bootstrap
-	// grace it is pending; past it, unsupported.
+	// grace it is pending; past it, unsupported, unless only the
+	// current primary is missing.
 	if len(coveredReplicas) < len(expected.Slots) {
 		// Check whether all uncovered expected slots are explained
 		// by a missing/stale/bootstrapping server reason we already
@@ -361,9 +362,14 @@ func evaluateVolume(
 			}
 			serverFresh := store.freshnessFor(expectedSlot.ServerID)
 			if serverFresh == ServerFresh {
-				if store.evaluatedAt.Sub(store.startedAt) < store.pendingGrace {
+				switch {
+				case store.evaluatedAt.Sub(store.startedAt) < store.pendingGrace:
 					pending = true
-				} else {
+				case hasAuthorityLine && expectedSlot.ReplicaID == authorityLine.ReplicaID && len(coveredReplicas) > 0:
+					// The current primary's process alone is silent: those
+					// of other volumes report for its server. The volume is
+					// failover input, as when the whole server is silent.
+				default:
 					addReason(ReasonPartialInventory)
 				}
 			}
