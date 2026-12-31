@@ -1,6 +1,7 @@
 package master
 
 import (
+	"context"
 	"errors"
 	"testing"
 
@@ -299,6 +300,14 @@ func TestAVolumeWithoutAPlanIsNamed(t *testing.T) {
 	if reason := result.Unplanned["v"]; len(result.Plans) != 0 || !errors.Is(reason, lifecycle.ErrInvalidNodeRegistration) {
 		t.Fatalf("plans %+v, reason %v", result.Plans, reason)
 	}
+	// A deleted one misses no workload: its Deployments go.
+	h.cfg.LauncherRunsReplicas = true
+	if err := h.VolumeDeleteAuthority("v", "delete").Reserve(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if result, err = h.RunLifecycleWorkloadPlanTick(lifecycle.WorkloadPlanConfig{}); err != nil || len(result.Unplanned) != 0 || len(result.DeletedVolumes) != 1 {
+		t.Fatalf("after the delete: %+v, %v", result, err)
+	}
 }
 
 // The Deployments of a volume without a plan stay, and with them its ports: the
@@ -381,6 +390,18 @@ func TestAVolumeWithoutAPlanKeepsItsPorts(t *testing.T) {
 				if got.ISCSIListenPort == held.ISCSIListenPort || got.NVMeListenPort == held.NVMeListenPort || got.DataAddr == held.DataAddr || got.CtrlAddr == held.CtrlAddr {
 					t.Errorf("x takes the ports of %s: %+v", volumeID, got)
 				}
+			}
+
+			// So does a deleted volume: its replicas may still run.
+			h.cfg.LauncherRunsReplicas = true
+			if err := h.VolumeDeleteAuthority("v", "delete").Reserve(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := stores.Placements.ApplyPlan(placementPlanFromIntent(lifecycle.PlacementIntent{VolumeID: "x", DesiredRF: 1, Slots: []lifecycle.PlacementSlotIntent{{ServerID: "m02-r1", PoolID: "default", Source: lifecycle.PlacementSourceBlankPool}}})); err != nil {
+				t.Fatal(err)
+			}
+			if deleted := tick(); len(deleted) != 2 || deleted["w"] != after["w"] || deleted["x"] != after["x"] {
+				t.Errorf("after the delete of v: %+v, want %+v", deleted, after)
 			}
 		})
 	}

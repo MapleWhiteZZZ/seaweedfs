@@ -132,6 +132,7 @@ func (c *KubernetesDeploymentClient) ListBlockVolumeDeployments(ctx context.Cont
 				Name      string            `json:"name"`
 				Namespace string            `json:"namespace"`
 				Labels    map[string]string `json:"labels"`
+				Deletion  *string           `json:"deletionTimestamp"`
 			} `json:"metadata"`
 			Spec struct {
 				Replicas *int `json:"replicas"`
@@ -148,6 +149,7 @@ func (c *KubernetesDeploymentClient) ListBlockVolumeDeployments(ctx context.Cont
 			Name:         item.Metadata.Name,
 			Labels:       item.Metadata.Labels,
 			SpecReplicas: item.Spec.Replicas,
+			Ending:       item.Metadata.Deletion != nil,
 		})
 	}
 	return identities, nil
@@ -173,6 +175,12 @@ func (c *KubernetesDeploymentClient) ApplyDeployment(ctx context.Context, manife
 
 func (c *KubernetesDeploymentClient) DeleteDeployment(ctx context.Context, identity DeploymentIdentity) error {
 	endpoint := c.apiPath(identity.Namespace, "deployments/"+url.PathEscape(identity.Name))
+	if identity.VolumeDeleted {
+		// It stays in the list until the kubelets have seen its containers
+		// exit. A lost node never reports that, so the replica of a volume that
+		// lives on would never get to another node.
+		endpoint.RawQuery = "propagationPolicy=Foreground"
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, endpoint.String(), nil)
 	if err != nil {
 		return err

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -299,6 +300,7 @@ func run(f flags) int {
 	cfg := master.Config{
 		FailStopLifecycleWrites:          true,
 		EphemeralLauncherState:           (f.launcherManifestDir != "" || f.launcherKubernetesApply) && f.launcherStateHostPath == "",
+		LauncherRunsReplicas:             f.launcherKubernetesApply && f.launcherLoop > 0,
 		AuthorityStoreDir:                f.authorityStore,
 		LifecycleStoreDir:                f.lifecycleStore,
 		Listen:                           f.listen,
@@ -607,6 +609,8 @@ func launcherSays(about, line string, news bool) {
 	}
 }
 
+var newDeploymentClient = launcher.NewInClusterDeploymentClient // a test has a server of its own
+
 func runLifecycleLauncherTick(h *master.Host, f flags) error {
 	result, err := h.RunLifecycleWorkloadPlanTick(lifecycle.WorkloadPlanConfig{
 		ISCSIPortBase: f.launcherISCSIPortBase,
@@ -663,16 +667,23 @@ func runLifecycleLauncherTick(h *master.Host, f flags) error {
 		}
 	}
 	if f.launcherKubernetesApply {
-		client, err := launcher.NewInClusterDeploymentClient()
+		client, err := newDeploymentClient()
 		if err != nil {
 			return err
 		}
+		left := map[string][]string{} // the replicas of deleted volumes that have a Deployment
 		namespaces, renderedByNamespace := renderedManifestsByNamespace(rendered, f.launcherNamespace)
 		for _, namespace := range namespaces {
 			desired := renderedByNamespace[namespace]
 			existing, err := client.ListBlockVolumeDeployments(context.Background(), namespace)
 			if err != nil {
 				return err
+			}
+			for i, d := range existing {
+				if volume := d.Labels[launcher.LabelVolume]; slices.Contains(result.DeletedVolumes, volume) {
+					existing[i].VolumeDeleted = true
+					left[volume] = append(left[volume], d.Labels[launcher.LabelReplica])
+				}
 			}
 			reconcileResult, err := launcher.ReconcileBlockVolumeDeployments(context.Background(), launcher.ReconcileDeploymentsInput{
 				Namespace: namespace,
@@ -686,6 +697,9 @@ func runLifecycleLauncherTick(h *master.Host, f flags) error {
 			}
 			launcherSays("namespace "+namespace, fmt.Sprintf("blockmaster: launcher kubernetes reconcile namespace=%s applied=%d deleted=%d skipped=%d", namespace, reconcileResult.Applied, reconcileResult.Deleted, reconcileResult.Skipped),
 				reconcileResult.Applied+reconcileResult.Deleted > 0)
+		}
+		if len(result.DeletedVolumes) > 0 {
+			failed = append(failed, h.SettleVolumeDeletes(context.Background(), result.DeletedVolumes, left))
 		}
 	}
 	for _, volumeID := range slices.Sorted(maps.Keys(missing)) {
@@ -708,7 +722,7 @@ func renderedManifestsByNamespace(rendered []launcher.RenderedManifest, fallback
 		seen[namespace] = true
 		out = append(out, namespace)
 	}
-	add(fallback)
+	add(cmp.Or(fallback, launcher.DefaultNamespace)) // also when nothing is rendered: what is there is stale
 	for _, manifest := range rendered {
 		identity, err := launcher.DecodeRenderedDeploymentIdentity(manifest)
 		if err != nil {
