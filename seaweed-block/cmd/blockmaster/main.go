@@ -78,6 +78,7 @@ type flags struct {
 	strictJournalIsolation                bool
 	statusListen                          string
 	metricsListen                         string
+	launcherMetrics                       bool
 	version                               bool
 	// printReadyLine: test-only flag that emits a single
 	// structured JSON line to stdout after the gRPC listener is
@@ -151,6 +152,7 @@ func parseFlags(args []string) (flags, error) {
 	fs.BoolVar(&f.strictJournalIsolation, "strict-journal-isolation", false, "refuse new work on nodes whose durable root shares the authority store's file system (one journal): their heartbeats are refused until they serve a volume, and no placement or move targets them; off = alarm only")
 	fs.StringVar(&f.statusListen, "status-listen", "", "loopback HTTP address for the read-only GET /metrics and GET /status/workspace-lease; empty = off")
 	fs.StringVar(&f.metricsListen, "metrics-listen", "", "address for GET /metrics alone, which other hosts may reach (e.g. :9336): no authentication; empty = off")
+	fs.BoolVar(&f.launcherMetrics, "launcher-metrics", false, "give each new blockvolume a status endpoint and, on its node's address at the same port, --metrics-listen; its pod gets the prometheus.io annotations")
 	fs.BoolVar(&f.version, "version", false, "print build provenance and exit")
 	fs.DurationVar(&f.auth.connectionAge, "tls-connection-age-test-only", link.MasterConnectionAge, "internal test-only: how long a client connection lives before a reconnect (a fresh handshake)")
 	fs.BoolVar(&f.printReadyLine, "t0-print-ready", false, "internal test-only: emit one structured JSON line on stdout after listener bound")
@@ -629,6 +631,7 @@ func runLifecycleLauncherTick(h *master.Host, f flags) error {
 			ExternalISCSI:                 f.launcherExternalISCSI,
 			ExternalNVMe:                  f.launcherExternalNVMe,
 			ExternalStatus:                f.launcherExternalStatus,
+			Metrics:                       f.launcherMetrics,
 			MasterTLSSecretPrefix:         f.launcherMasterTLSSecretPrefix,
 			NVMeMaxH2CDataLength:          uint32(f.launcherNVMeMaxH2CDataLength),
 			ISCSICHAP: launcher.CHAPSecretRef{

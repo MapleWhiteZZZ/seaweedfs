@@ -252,6 +252,34 @@ stores its local state in an `emptyDir`, not in a node directory that you can
 mount. That state is discarded when the Pod is removed from its node or
 replaced. It survives a container restart within the same Pod.
 
+## Metrics and Alerts
+
+`metrics.enabled: true` gives blockmaster and each volume that is created from
+then on `GET /metrics` for Prometheus, on the address of their node: at
+`metrics.blockmasterPort` (9336), and 20000 above the port of the volume's
+frontend. Everybody who can reach the node can read them. The pods have the
+annotations `prometheus.io/scrape` and `prometheus.io/port`. With the Prometheus
+operator, the chart also installs PodMonitors and
+[alerts](files/alerts.yaml); `labels` are what your Prometheus selects them by:
+
+```yaml
+metrics:
+  enabled: true
+  podMonitor:
+    enabled: true
+    labels:
+      release: prometheus
+  prometheusRule:
+    enabled: true
+    labels:
+      release: prometheus
+```
+
+blockmaster leaves a volume's Deployments that exist as they are, so a volume
+that is older has no metrics of its own. Those of blockmaster cover every volume.
+What they say is in the
+[operator guide](../../docs/operator-guide.md#metrics).
+
 ## Current Boundary
 
 - Use immutable image tags such as `sha-<commit>` for QA and release checks.
