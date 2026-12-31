@@ -601,14 +601,24 @@ An abort is a delete, so `<new>`'s name is never created again; restore under an
 
 ### Make a volume larger
 
-A `walstore` volume gets larger when it is started with more blocks than it has. It cannot be made smaller, and a `walstore-chunk` volume keeps the size of its creation.
+A `walstore` volume can get larger, not smaller. A `walstore-chunk` volume keeps the size of its creation. The disk of each replica needs room for the whole volume and its WAL, as at a create.
 
-1. Set `SWB_DURABLE_BLOCKS` to the new number of blocks. The disk needs room for the whole volume and its WAL, as at a create.
+**While it is used**, with a volume record in blockmaster (`--lifecycle-store`):
+
+```bash
+sw-block ops volume expand --master 127.0.0.1:9180 --size-bytes 536870912 v1
+```
+
+Every replica makes its store larger first, and hosts can see the new size when all have it. The command waits for that, 60 seconds or `--timeout`, and then says which replica is missing and why. Run it again: it goes on from there. A replica that is away does not hold it up; it grows when it is back. If hosts have a path to every replica, expand while all of them report: one that a host can reach and blockmaster cannot goes on showing the old size. The replicas have to run this release, and a volume with a ublk or NVMe/RDMA frontend has to be started again instead. After that, do not start a replica with an older release: it shows hosts the size of its flags. Then go on with step 3.
+
+**By a restart**:
+
+1. Set `SWB_DURABLE_BLOCKS` to the new number of blocks.
 2. Restart the unit. Its log says `volume v1 is larger: 131072 blocks, it had 65536`, or `volume v1 stays at 65536 blocks` with the reason; the volume is then served at the size it has.
-3. The host has to read the new size. An NVMe/TCP host does so when it reconnects. For iSCSI run `sudo iscsiadm -m session -R`.
+3. The host has to read the new size. For NVMe/TCP run `sudo nvme ns-rescan /dev/nvme0`; it also does so when it reconnects. For iSCSI run `sudo iscsiadm -m session -R`.
 4. Make the file system larger: `sudo xfs_growfs <mount point>`, or `sudo resize2fs <device>` for ext4.
 
-**Replicated volumes.** With `--replication-ack` `sync-quorum` or `sync-all` a volume keeps its size at a start: a replica takes no write above its own size, so a primary that is larger would stop the volume. With `best-effort`, stop the units of all replicas, set the same number of blocks for each, and start them together. A replica that has another size than the primary is not rebuilt.
+**Replicated volumes at a restart.** With `--replication-ack` `sync-quorum` or `sync-all` a volume keeps its size at a start: a replica takes no write above its own size, so a primary that is larger would stop the volume. With `best-effort`, stop the units of all replicas, set the same number of blocks for each, and start them together.
 
 **Cluster spec.** Leave the volume's `size_bytes` as it is. blockmaster does not start with another size than the one it has recorded.
 
