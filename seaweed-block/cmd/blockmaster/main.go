@@ -691,6 +691,13 @@ func runLifecycleLauncherTick(h *master.Host, f flags) error {
 				Existing:  existing,
 				Missing:   missing,
 				Client:    client,
+				BeforeDelete: func(ctx context.Context, d launcher.DeploymentIdentity) (bool, error) {
+					rec, ok := h.Lifecycle().Volumes.GetVolume(d.Labels[launcher.LabelVolume])
+					if !d.VolumeDeleted || !ok {
+						return false, nil // nobody has asked to delete that data
+					}
+					return client.RemoveState(ctx, d, rec.Spec.LayoutID, f.launcherImage)
+				},
 			})
 			if err != nil {
 				failed = append(failed, err)
