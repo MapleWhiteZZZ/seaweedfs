@@ -638,14 +638,14 @@ func runLifecycleLauncherTick(h *master.Host, f flags) error {
 		}
 	}
 	if f.launcherKubernetesApply {
-		client, err := launcher.NewInClusterDeploymentClient()
+		client, err := newDeploymentClient()
 		if err != nil {
 			return err
 		}
 		namespaces, renderedByNamespace := renderedManifestsByNamespace(rendered, f.launcherNamespace)
 		for _, namespace := range namespaces {
 			desired := renderedByNamespace[namespace]
-			existing, err := client.ListBlockVolumeDeployments(context.Background(), namespace)
+			existing, err := replicaDeployments(h, client, namespace)
 			if err != nil {
 				return err
 			}

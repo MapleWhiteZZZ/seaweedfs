@@ -71,6 +71,12 @@ blockmaster:
     kubernetes.io/hostname: node-a   # the node label of the node that keeps blockmaster's stores
 ```
 
+That directory has the record of every volume. A blockmaster that starts on an
+empty one, for example on another node, knows none of them. It leaves their
+replicas running and logs `has replicas in Kubernetes and no record here` once
+for each volume. Until it runs on its own directory again, no host can attach
+those volumes, and they have no failover.
+
 Install into the namespace that holds the TLS Secrets:
 
 ```bash
