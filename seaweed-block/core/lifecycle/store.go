@@ -62,7 +62,18 @@ type VolumeRecord struct {
 	// VOLUME and unclaimed HEAD have been created in the filer. Start still
 	// checks those records independently before serving.
 	StoreReady bool `json:"store_ready,omitempty"`
+	// GrowToBytes is the size asked of every replica's store, GrownBytes the
+	// size that hosts see: it follows when all stores have it. Both are 0 until
+	// a first expansion, and Spec.SizeBytes stays the size of the creation.
+	GrowToBytes uint64 `json:"grow_to_bytes,omitempty"`
+	GrownBytes  uint64 `json:"grown_bytes,omitempty"`
 }
+
+// SizeBytes is the volume's size, as hosts see it.
+func (r VolumeRecord) SizeBytes() uint64 { return max(r.GrownBytes, r.Spec.SizeBytes) }
+
+// StoreBytes is the size each replica's store has, or is to grow to.
+func (r VolumeRecord) StoreBytes() uint64 { return max(r.GrowToBytes, r.SizeBytes()) }
 
 // FileStore persists one JSON record per volume ID.
 type FileStore struct {
@@ -151,6 +162,10 @@ func (s *FileStore) CreateVolume(spec VolumeSpec) (VolumeRecord, error) {
 		return VolumeRecord{}, err
 	}
 	if existing, ok := s.records[spec.VolumeID]; ok {
+		if spec.SizeBytes == existing.SizeBytes() {
+			// The size of now, after an expansion, names the same volume.
+			spec.SizeBytes = existing.Spec.SizeBytes
+		}
 		if existing.Spec.SourceVolume != spec.SourceVolume || existing.Spec.SourceLayoutID != spec.SourceLayoutID || existing.Spec.SourceSnapshot != spec.SourceSnapshot || existing.Spec.CreateRequestID != spec.CreateRequestID {
 			return VolumeRecord{}, ErrVolumeConflict
 		}
@@ -331,6 +346,45 @@ func (s *FileStore) MarkStoreReady(volumeID, layoutID string) (VolumeRecord, err
 		return rec, nil
 	}
 	rec.StoreReady = true
+	if err := s.putLocked(rec); err != nil {
+		return VolumeRecord{}, err
+	}
+	s.records[volumeID] = rec
+	s.publishLocked()
+	return rec, nil
+}
+
+// GrowVolume records that every replica's store of a volume is to have
+// storeBytes. shownBytes is what hosts see until then: no less than they see
+// now, or their disk would shrink.
+func (s *FileStore) GrowVolume(volumeID string, storeBytes, shownBytes uint64) (VolumeRecord, error) {
+	return s.resize(volumeID, func(rec *VolumeRecord) {
+		rec.GrowToBytes, rec.GrownBytes = storeBytes, max(rec.SizeBytes(), shownBytes)
+	})
+}
+
+// VolumeGrown records that hosts see sizeBytes: every replica's store has it.
+// The size of a volume never goes down.
+func (s *FileStore) VolumeGrown(volumeID string, sizeBytes uint64) (VolumeRecord, error) {
+	return s.resize(volumeID, func(rec *VolumeRecord) {
+		rec.GrownBytes = max(rec.SizeBytes(), sizeBytes)
+	})
+}
+
+func (s *FileStore) resize(volumeID string, change func(*VolumeRecord)) (VolumeRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := recoveryRequired(s.writeErr); err != nil {
+		return VolumeRecord{}, err
+	}
+	rec, ok := s.records[volumeID]
+	if !ok {
+		return VolumeRecord{}, ErrVolumeNotFound
+	}
+	was := rec
+	if change(&rec); rec == was {
+		return rec, nil
+	}
 	if err := s.putLocked(rec); err != nil {
 		return VolumeRecord{}, err
 	}

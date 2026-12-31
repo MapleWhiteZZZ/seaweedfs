@@ -34,6 +34,8 @@ func TestEveryStoreMutatorMovesRevision(t *testing.T) {
 	moved(t, "AttachVolume", vols.Revision, func() error { _, err := vols.AttachVolume("v1", "node-a"); return err })
 	moved(t, "DetachVolume", vols.Revision, func() error { _, err := vols.DetachVolume("v1", "node-a"); return err })
 	moved(t, "MarkStoreReady", vols.Revision, func() error { _, err := vols.MarkStoreReady("v1", layout); return err })
+	moved(t, "GrowVolume", vols.Revision, func() error { _, err := vols.GrowVolume("v1", 2<<20, 1<<20); return err })
+	moved(t, "VolumeGrown", vols.Revision, func() error { _, err := vols.VolumeGrown("v1", 2<<20); return err })
 	moved(t, "DeleteVolume", vols.Revision, func() error { return vols.DeleteVolume("v1") })
 
 	places, err := OpenPlacementIntentStore(filepath.Join(dir, "placements"))
