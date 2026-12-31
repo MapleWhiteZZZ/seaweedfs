@@ -10,6 +10,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/engine"
 	"github.com/seaweedfs/seaweed-block/core/frontend"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
+	"github.com/seaweedfs/seaweed-block/core/replication"
 	"github.com/seaweedfs/seaweed-block/core/storage"
 	"github.com/seaweedfs/seaweed-block/core/storage/memorywal"
 	"github.com/seaweedfs/seaweed-block/internal/promtext"
@@ -30,6 +31,8 @@ func (s openVolumeSource) Backend(id string) *durable.StorageBackend {
 	return s.backend
 }
 
+func (s openVolumeSource) AdmitsIO(string) error { return s.backend.AdmitsIO() }
+
 // scrape gets path as Prometheus does.
 func scrape(t *testing.T, s *StatusServer, path string) map[string]float64 {
 	t.Helper()
@@ -48,8 +51,8 @@ func TestMetricsTellTheIOOfTheVolume(t *testing.T) {
 	b := durable.NewStorageBackend(memorywal.NewStore(16, 4096), view, frontend.Identity{VolumeID: "v1", ReplicaID: "r1", Epoch: 1, EndpointVersion: 1})
 	b.SetOperational(true, "test")
 	s := NewStatusServer(view)
-	if got := scrape(t, s, "/metrics"); len(got) != 0 {
-		t.Errorf("before the volume is open: %v", got)
+	if got := scrape(t, s, "/metrics"); len(got) != 3 || got[`swblock_volume_serving{volume="v1"}`] != 0 {
+		t.Errorf("before the volume is open: %v; want its info, its epoch and that it does not serve", got)
 	}
 	s.SetDurableStatusSource(openVolumeSource{backend: b, atomicOnlyHoldSource: atomicOnlyHoldSource{holdMetricsSource{holds: map[string]storage.WALHoldStatus{"v1": {Commands: 3}}}}})
 
@@ -126,6 +129,73 @@ func TestEachIOCounterHasItsOwnSeries(t *testing.T) {
 			if got[series] != v {
 				t.Errorf("%s = %v, want %v", series, got[series], v)
 			}
+		}
+	}
+}
+
+func TestMetricsTellTheReplicasOfThePrimary(t *testing.T) {
+	view := NewAdapterProjectionView(stubProjector{p: engine.ReplicaProjection{Mode: engine.ModeHealthy, Epoch: 7, EndpointVersion: 1}}, "v1", "r1", stubProbe{})
+	s := NewStatusServer(view)
+	b := durable.NewStorageBackend(memorywal.NewStore(16, 4096), view, frontend.Identity{VolumeID: "v1", ReplicaID: "r1", Epoch: 7, EndpointVersion: 1})
+	b.SetOperational(true, "test")
+	s.SetDurableStatusSource(openVolumeSource{backend: b})
+	s.SetPeerStatusSource(stubPeerStatusSource{health: &replication.VolumeHealth{Replicas: 4, Required: 3, InSync: 2, Peers: []replication.PeerHealth{
+		{ReplicaID: "r2", State: replication.ReplicaHealthy, InSync: true, Answered: true, Behind: 5},
+		{ReplicaID: "r3", State: replication.ReplicaNeedsRebuild, Answered: true},
+		{ReplicaID: "r4", State: replication.ReplicaCatchingUp},
+	}}})
+
+	got := scrape(t, s, "/metrics")
+	for series, want := range map[string]float64{
+		`swblock_volume_serving{volume="v1"}`:                                   1,
+		`swblock_volume_epoch{volume="v1"}`:                                     7,
+		`swblock_volume_replicas{volume="v1"}`:                                  4,
+		`swblock_volume_replicas_required{volume="v1"}`:                         3,
+		`swblock_volume_replicas_in_sync{volume="v1"}`:                          2,
+		`swblock_replica_state{volume="v1",replica="r2",state="healthy"}`:       1,
+		`swblock_replica_state{volume="v1",replica="r2",state="degraded"}`:      0,
+		`swblock_replica_state{volume="v1",replica="r3",state="healthy"}`:       0,
+		`swblock_replica_state{volume="v1",replica="r3",state="needs_rebuild"}`: 1,
+		`swblock_replica_state{volume="v1",replica="r4",state="catching_up"}`:   1,
+		`swblock_replica_behind_records{volume="v1",replica="r2"}`:              5,
+		`swblock_replica_behind_records{volume="v1",replica="r3"}`:              0,
+	} {
+		if v, ok := got[series]; !ok || v != want {
+			t.Errorf("%s = %v (there: %v), want %v", series, v, ok, want)
+		}
+	}
+	if v, ok := got[`swblock_replica_behind_records{volume="v1",replica="r4"}`]; ok {
+		t.Errorf("r4 has not said what it has, and is %v records behind", v)
+	}
+
+	b.SetOperational(false, "test")
+	if got := scrape(t, s, "/metrics"); got[`swblock_volume_serving{volume="v1"}`] != 0 {
+		t.Error("a volume that admits no I/O serves")
+	}
+	b.SetOperational(true, "test")
+	s.SetNVMeListenerReady(false)
+	if got := scrape(t, s, "/metrics"); got[`swblock_volume_serving{volume="v1"}`] != 0 {
+		t.Error("a volume whose target does not listen yet serves")
+	}
+}
+
+// A process that is not the primary keeps the replicas of the time when it was.
+func TestOnlyThePrimaryTellsTheReplicas(t *testing.T) {
+	health := &replication.VolumeHealth{Replicas: 2, Required: 2, InSync: 1, Peers: []replication.PeerHealth{{ReplicaID: "r2"}}}
+	for _, c := range []struct {
+		name    string
+		mode    engine.Mode
+		health  *replication.VolumeHealth
+		replica bool
+	}{
+		{"primary", engine.ModeHealthy, health, true},
+		{"a replica", engine.ModeRecovering, health, false},
+		{"a change of the replicas goes on", engine.ModeHealthy, nil, false},
+	} {
+		s := NewStatusServer(NewAdapterProjectionView(stubProjector{p: engine.ReplicaProjection{Mode: c.mode, Epoch: 1, EndpointVersion: 1}}, "v1", "r1", stubProbe{}))
+		s.SetPeerStatusSource(stubPeerStatusSource{health: c.health})
+		if _, ok := scrape(t, s, "/metrics")[`swblock_volume_replicas{volume="v1"}`]; ok != c.replica {
+			t.Errorf("%s: tells its replicas: %v", c.name, ok)
 		}
 	}
 }

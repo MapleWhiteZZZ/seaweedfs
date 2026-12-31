@@ -717,11 +717,18 @@ and the volume does not serve. A monitor that only watches for failed units does
 
 `GET /metrics` on the status listener (`--status-addr`) answers in the text format of Prometheus. A `blockvolume`
 process serves one volume, so each process is one target; the label `volume` names the volume. The listener is on
-loopback, so what scrapes it runs on the same host. The numbers are atomic counters that start at 0 with the process: a
-scrape is answered also while the disk or a replica is stuck.
+loopback, so what scrapes it runs on the same host. The counters start at 0 with the process. A scrape is answered also
+while the disk or a replica is stuck.
 
 | Metric | Type | What it says |
 |---|---|---|
+| `swblock_volume_info` | gauge | 1; its labels say which `replica` of the volume this process has, on which `server`, and the `revision` it was built from |
+| `swblock_volume_serving` | gauge | 1 while this process is the primary and answers the hosts |
+| `swblock_volume_epoch` | gauge | the epoch of the assignment that this process has |
+| `swblock_volume_replicas` | gauge | replicas of the volume, that of the primary included |
+| `swblock_volume_replicas_in_sync`, `swblock_volume_replicas_required` | gauge | how many of them count toward the acknowledgement of a write now, and how many have to |
+| `swblock_replica_state` | gauge | 1 for the `state` that a `replica` is in: `healthy`; `degraded` (it did not answer in time, or its connection broke); `catching_up` (it is being sent what it lacks: log records, or the whole volume in a rebuild); `needs_rebuild` (it has records that the primary never had, and waits for a rebuild) |
+| `swblock_replica_behind_records` | gauge | log records, of one block each, that a flush has covered and that the `replica` has not said are on its disk |
 | `swblock_io_duration_seconds` | histogram | how long the requests of the hosts took in `blockvolume`, without the network to the host; only requests that succeeded |
 | `swblock_io_bytes_total` | counter | bytes that the hosts read and wrote |
 | `swblock_io_errors_total` | counter | requests that ended in an error. `class="retryable"`: the host repeats the request, or takes it to another path (the volume is not ready, its log is full, too few replicas answer, another replica is the primary). `class="permanent"`: the guest sees it (a disk error). That is for NVMe/TCP and iSCSI; through ublk and NVMe/RDMA the guest sees both classes, so alert on their sum |
@@ -732,9 +739,16 @@ scrape is answered also while the disk or a replica is stuck.
 | `swblock_wal_reclaim_degraded` | gauge | 1 after such a stall, until log space is freed |
 | `swblock_wal_extent_bytes_total`, `swblock_wal_reclaimed_bytes_total` | counter | bytes copied from the log to the data area, and log bytes freed by it |
 
-The label `op` of the first four is `read`, `write` or `flush`, and `discard` on a volume that takes discards;
+The label `op` is `read`, `write` or `flush`, and `discard` on a volume that takes discards;
 `swblock_io_bytes_total` has only `read` and `write`. A write with FUA is a write and a flush.
 
+Only the primary knows the replicas, so only it has the metrics from `swblock_volume_replicas` to
+`swblock_replica_behind_records`; the last two are about the other replicas, not its own. They are left out of a scrape
+that comes while the set of replicas is being changed, for a few seconds when one does not answer, and
+`swblock_replica_behind_records` until the replica has said what it has.
+
+- A volume that acknowledges no writes: `swblock_volume_replicas_in_sync < swblock_volume_replicas_required`.
+- A volume that lacks a copy: `swblock_volume_replicas_in_sync < swblock_volume_replicas`.
 - What 99 of 100 flushes stay below: `histogram_quantile(0.99, rate(swblock_io_duration_seconds_bucket{op="flush"}[5m]))`.
 - A volume that hangs: `swblock_io_in_progress` stays above 0 while `rate(swblock_io_duration_seconds_count[1m])` is 0.
 

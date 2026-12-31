@@ -92,6 +92,7 @@ func (s *StatusServer) SetNVMeListenerReady(ready bool) {
 
 type peerStatusSource interface {
 	PeerStatuses() []replication.ReplicaPeerStatus
+	Health() (h replication.VolumeHealth, ok bool)
 }
 
 type durableStatusSource interface {

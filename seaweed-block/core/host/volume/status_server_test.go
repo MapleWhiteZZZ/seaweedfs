@@ -885,7 +885,15 @@ func TestStatusServer_RecoveryEndpoint_WrongVolume_Returns404(t *testing.T) {
 }
 
 type stubPeerStatusSource struct {
-	peers []replication.ReplicaPeerStatus
+	peers  []replication.ReplicaPeerStatus
+	health *replication.VolumeHealth // nil: it cannot say now
+}
+
+func (s stubPeerStatusSource) Health() (replication.VolumeHealth, bool) {
+	if s.health == nil {
+		return replication.VolumeHealth{}, false
+	}
+	return *s.health, true
 }
 
 func (s stubPeerStatusSource) PeerStatuses() []replication.ReplicaPeerStatus {
