@@ -1615,6 +1615,9 @@ func (h *Host) applyFactAt(fact *control.AssignmentFact, expect uint64) {
 	h.adpt.OnAssignment(info)
 	h.log.Printf("blockvolume: volume %s adopted as PRIMARY at %s@%d (EV=%d) process=%q server=%q data=%q ctrl=%q",
 		h.cfg.VolumeID, info.ReplicaID, info.Epoch, info.EndpointVersion, h.cfg.ServerID, fact.ServerId, fact.DataAddr, fact.CtrlAddr)
+	if p, ok := rv.(interface{ ProbeBehind() }); ok && rv != nil {
+		p.ProbeBehind()
+	}
 	if h.cfg.ReadyMarker != nil && info.Epoch > 0 && h.readyOnce.CompareAndSwap(false, true) {
 		select {
 		case h.cfg.ReadyMarker <- info:

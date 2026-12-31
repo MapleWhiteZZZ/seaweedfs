@@ -47,6 +47,7 @@ type ProbeLoop struct {
 	stopOnce  sync.Once
 	stopCh    chan struct{}
 	doneCh    chan struct{}
+	asked     chan []*ReplicaPeer // ProbeNow's peers
 
 	state atomic.Uint32 // probeLoopState
 }
@@ -178,6 +179,7 @@ func NewProbeLoop(cfg ProbeLoopConfig, peersFn PeerSourceFn, probeFn ProbeFn, co
 		resultFn:   resultFn,
 		stopCh:     make(chan struct{}),
 		doneCh:     make(chan struct{}),
+		asked:      make(chan []*ReplicaPeer, 1),
 	}, nil
 }
 
@@ -241,6 +243,16 @@ func (l *ProbeLoop) Stop() {
 	<-l.doneCh
 }
 
+// ProbeNow has the loop probe these peers without waiting for its next
+// interval, those of them that an interval would probe. While an earlier call
+// waits for the loop, a later one does nothing: the interval comes anyway.
+func (l *ProbeLoop) ProbeNow(peers []*ReplicaPeer) {
+	select {
+	case l.asked <- peers:
+	default:
+	}
+}
+
 // run is the loop body. Spawned by Start; exits when stopCh is closed.
 func (l *ProbeLoop) run() {
 	defer close(l.doneCh)
@@ -253,23 +265,20 @@ func (l *ProbeLoop) run() {
 		case <-l.stopCh:
 			return
 		case <-ticker.C:
-			l.tick()
+			l.probe(l.peersFn())
+		case peers := <-l.asked:
+			l.probe(peers)
 		}
 	}
 }
 
-// tick runs one iteration of the loop: snapshot peers, filter to
-// degraded + cooldown-eligible, call probeFn on each up to
-// MaxConcurrent, do not block forever on any single probe.
+// probe runs one iteration of the loop: filter peers to degraded +
+// cooldown-eligible, call probeFn on each up to MaxConcurrent, do not
+// block forever on any single probe.
 //
 // CP4B-2 lesson 3: callback panic must NOT crash the goroutine. We
 // wrap each probeFn call in a recover.
-func (l *ProbeLoop) tick() {
-	peers := l.peersFn()
-	if len(peers) == 0 {
-		return
-	}
-
+func (l *ProbeLoop) probe(peers []*ReplicaPeer) {
 	// Sequential dispatch (MaxConcurrent=1). Parallel dispatch is a
 	// future optimization.
 	for _, peer := range peers {
