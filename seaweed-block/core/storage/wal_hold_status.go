@@ -18,6 +18,8 @@ type WALHoldStatus struct {
 	LastWaitNanos  int64
 	LastReason     string
 	FlusherPhase   string
+	UsedBytes      uint64 // log space in use, as a write or the flusher last saw it
+	SizeBytes      uint64 // size of the log; 0 until then
 }
 type walHoldEvent struct {
 	Reason    string
@@ -32,6 +34,13 @@ type walHoldInstrumentation struct {
 	commands, stalls, caps, waitNanos atomic.Uint64
 	degraded                          atomic.Pointer[ReclaimProgress]
 	last                              atomic.Pointer[walHoldEvent]
+	used, size                        atomic.Uint64
+}
+
+// sampled keeps how full the log is, for a status that takes no lock.
+func (w *walHoldInstrumentation) sampled(used, size uint64) {
+	w.used.Store(used)
+	w.size.Store(size)
 }
 
 func (s *WALStore) WALHoldStatus() WALHoldStatus {
@@ -46,7 +55,7 @@ func (s *WALStore) WALHoldStatus() WALHoldStatus {
 		s.walHold.degraded.CompareAndSwap(d, nil)
 		d = s.walHold.degraded.Load()
 	}
-	st := WALHoldStatus{OpenSequence: scope, ReclaimedBytes: p.ReclaimedBytes, ExtentBytes: p.ExtentBytes, Degraded: d != nil, ActiveWaiters: s.walHold.active.Load(), Commands: s.walHold.commands.Load(), StallAnswers: s.walHold.stalls.Load(), CapAnswers: s.walHold.caps.Load(), WaitNanos: s.walHold.waitNanos.Load(), FlusherPhase: p.Phase}
+	st := WALHoldStatus{OpenSequence: scope, ReclaimedBytes: p.ReclaimedBytes, ExtentBytes: p.ExtentBytes, Degraded: d != nil, ActiveWaiters: s.walHold.active.Load(), Commands: s.walHold.commands.Load(), StallAnswers: s.walHold.stalls.Load(), CapAnswers: s.walHold.caps.Load(), WaitNanos: s.walHold.waitNanos.Load(), FlusherPhase: p.Phase, UsedBytes: s.walHold.used.Load(), SizeBytes: s.walHold.size.Load()}
 	if st.Degraded {
 		st.Reason = string(walReclaimStalled)
 	}

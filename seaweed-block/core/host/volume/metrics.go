@@ -3,6 +3,8 @@ package volume
 import (
 	"net"
 	"net/http"
+	"sync/atomic"
+	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
@@ -57,6 +59,13 @@ func (s *StatusServer) answerMetrics(w http.ResponseWriter, r *http.Request) {
 	if st, ok := walHoldStatus(src, id); ok {
 		writeWALHoldMetrics(&m, id, st)
 	}
+	if disk, ok := src.(interface {
+		LocalSpace(string) (durable.LocalSpace, error)
+	}); ok {
+		if space := s.space.get(func() (durable.LocalSpace, error) { return disk.LocalSpace(id) }); space != nil {
+			writeSpaceMetrics(&m, id, s.serverID(), *space)
+		}
+	}
 	w.Header().Set("Content-Type", promtext.ContentType)
 	_, _ = w.Write(m.Bytes())
 }
@@ -74,13 +83,16 @@ func (s *StatusServer) observerAllowed(w http.ResponseWriter, r *http.Request) b
 	return true
 }
 
-func (s *StatusServer) writeVolumeMetrics(m *promtext.Writer, p frontend.Projection, serving bool) {
-	server := ""
+func (s *StatusServer) serverID() string {
 	if host, ok := s.view.probe.(*Host); ok && host != nil {
-		server = host.cfg.ServerID
+		return host.cfg.ServerID
 	}
+	return ""
+}
+
+func (s *StatusServer) writeVolumeMetrics(m *promtext.Writer, p frontend.Projection, serving bool) {
 	m.Metric("swblock_volume_info", promtext.Gauge, "1. The labels say which replica of the volume this process has, and its build.")
-	m.Value("swblock_volume_info", 1, "volume", p.VolumeID, "replica", p.ReplicaID, "server", server, "revision", buildinfo.Revision())
+	m.Value("swblock_volume_info", 1, "volume", p.VolumeID, "replica", p.ReplicaID, "server", s.serverID(), "revision", buildinfo.Revision())
 	m.Metric("swblock_volume_serving", promtext.Gauge, "1 while this process is the primary and answers the hosts.")
 	m.Flag("swblock_volume_serving", serving, "volume", p.VolumeID)
 	m.Metric("swblock_volume_epoch", promtext.Gauge, "The epoch of the assignment that this process has.")
@@ -150,6 +162,8 @@ func writeWALHoldMetrics(m *promtext.Writer, id string, st storage.WALHoldStatus
 		name, kind, help string
 		value            float64
 	}{
+		{"swblock_wal_used_bytes", promtext.Gauge, "Log space in use.", float64(st.UsedBytes)},
+		{"swblock_wal_size_bytes", promtext.Gauge, "Size of the log.", float64(st.SizeBytes)},
 		{"swblock_wal_reclaimed_bytes_total", promtext.Counter, "Log bytes freed for new writes.", float64(st.ReclaimedBytes)},
 		{"swblock_wal_extent_bytes_total", promtext.Counter, "Bytes copied from the log to the data area.", float64(st.ExtentBytes)},
 		{"swblock_wal_hold_active", promtext.Gauge, "Writes that wait for log space now.", float64(st.ActiveWaiters)},
@@ -160,5 +174,47 @@ func writeWALHoldMetrics(m *promtext.Writer, id string, st storage.WALHoldStatus
 	} {
 		m.Metric(v.name, v.kind, v.help)
 		m.Value(v.name, v.value, "volume", id)
+	}
+}
+
+// spaceProbe asks for the room on the disk. A file system may not answer while
+// its disk hangs: one question at a time is open, and a scrape waits for it
+// some milliseconds, or has the answer to the one before.
+type spaceProbe struct {
+	asking atomic.Bool
+	last   atomic.Pointer[durable.LocalSpace] // nil: none, or the last question failed
+}
+
+func (p *spaceProbe) get(ask func() (durable.LocalSpace, error)) *durable.LocalSpace {
+	if p.asking.CompareAndSwap(false, true) {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			defer p.asking.Store(false)
+			if space, err := ask(); err == nil {
+				p.last.Store(&space)
+			} else {
+				p.last.Store(nil)
+			}
+		}()
+		select {
+		case <-done:
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	return p.last.Load()
+}
+
+func writeSpaceMetrics(m *promtext.Writer, id, server string, space durable.LocalSpace) {
+	for _, v := range []struct {
+		name, help string
+		value      int64
+	}{
+		{"swblock_disk_free_bytes", "Free space on the file system that has the store of the volume.", space.Free},
+		{"swblock_disk_size_bytes", "Size of that file system.", space.Size},
+		{"swblock_disk_growth_bytes", "What the store can still take of it: a block takes no space before it is written.", space.Growth},
+	} {
+		m.Metric(v.name, promtext.Gauge, v.help)
+		m.Value(v.name, float64(v.value), "volume", id, "server", server)
 	}
 }

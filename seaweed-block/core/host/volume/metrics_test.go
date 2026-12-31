@@ -2,10 +2,13 @@ package volume
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/engine"
 	"github.com/seaweedfs/seaweed-block/core/frontend"
@@ -236,4 +239,58 @@ func TestOnlyThePrimaryTellsTheReplicas(t *testing.T) {
 			t.Errorf("%s: tells its replicas: %v", c.name, ok)
 		}
 	}
+}
+
+// localSpaceSource also knows the room on the disk.
+type localSpaceSource struct {
+	openVolumeSource
+	ask func() (durable.LocalSpace, error)
+}
+
+func (s localSpaceSource) LocalSpace(string) (durable.LocalSpace, error) { return s.ask() }
+
+// A file system may not answer while its disk hangs. Scrapes go on, and do not
+// ask it again before it has answered.
+func TestAScrapeDoesNotWaitForTheFileSystem(t *testing.T) {
+	view := NewAdapterProjectionView(stubProjector{p: engine.ReplicaProjection{Mode: engine.ModeHealthy, Epoch: 1, EndpointVersion: 1}}, "v1", "r1", stubProbe{})
+	b := durable.NewStorageBackend(memorywal.NewStore(16, 4096), view, frontend.Identity{VolumeID: "v1", ReplicaID: "r1", Epoch: 1, EndpointVersion: 1})
+	s := NewStatusServer(view)
+	type answer struct {
+		space durable.LocalSpace
+		err   error
+	}
+	var asked atomic.Int32
+	answers := make(chan answer)
+	t.Cleanup(func() { close(answers) })
+	s.SetDurableStatusSource(localSpaceSource{openVolumeSource{backend: b}, func() (durable.LocalSpace, error) {
+		asked.Add(1)
+		a := <-answers
+		return a.space, a.err
+	}})
+	const free, size, growth = `swblock_disk_free_bytes{volume="v1",server=""}`, `swblock_disk_size_bytes{volume="v1",server=""}`, `swblock_disk_growth_bytes{volume="v1",server=""}`
+	expect := func(when string, questions int32, known bool) {
+		t.Helper()
+		got := scrape(t, s, "/metrics")
+		if n := asked.Load(); n != questions {
+			t.Errorf("%s: asked %d times, want %d", when, n, questions)
+		}
+		if _, ok := got[free]; ok != known || known && (got[free] != 1 || got[size] != 4 || got[growth] != 2) {
+			t.Errorf("%s: %v of %v bytes are free (there: %v), the store takes %v more", when, got[free], got[size], ok, got[growth])
+		}
+	}
+	reply := func(a answer) {
+		t.Helper()
+		answers <- a
+		ctx, cancel := waits.Deadline(t, context.Background(), 5*time.Second)
+		defer cancel()
+		if err := waits.Poll(ctx, "the end of the question", time.Millisecond, func(context.Context) (bool, error) { return !s.space.asking.Load(), nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expect("the disk hangs", 1, false)
+	expect("it still does", 1, false)
+	reply(answer{space: durable.LocalSpace{Free: 1, Size: 4, Growth: 2}})
+	expect("it has answered, and hangs again", 2, true)
+	reply(answer{err: errors.New("test")})
+	expect("it has failed, and hangs again", 3, false)
 }

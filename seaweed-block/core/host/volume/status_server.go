@@ -62,6 +62,7 @@ type StatusServer struct {
 	ln              net.Listener
 	srv             *http.Server
 	metricsSrv      *http.Server // nil without --metrics-listen
+	space           spaceProbe
 	addr            string
 	recoveryEnabled bool // G5-5: gates /status/recovery; off by default
 	runtimeEnabled  bool

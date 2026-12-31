@@ -728,7 +728,7 @@ logs it and works without the listener.
 
 Alerts on these metrics are in [`alerts.yaml`](../charts/seaweed-block/files/alerts.yaml), a rule file of Prometheus: a
 volume that nobody serves, that acknowledges no flush, whose requests hang or fail, or that lacks a replica; a server or
-`blockmaster` that is gone. Set the limit of the slow flushes by what your disks do.
+`blockmaster` that is gone; a disk that fills up. Set the limit of the slow flushes by what your disks do.
 
 | Metric | Type | What it says |
 |---|---|---|
@@ -743,11 +743,14 @@ volume that nobody serves, that acknowledges no flush, whose requests hang or fa
 | `swblock_io_bytes_total` | counter | bytes that the hosts read and wrote |
 | `swblock_io_errors_total` | counter | requests that ended in an error. `class="retryable"`: the host repeats the request, or takes it to another path (the volume is not ready, its log is full, too few replicas answer, another replica is the primary). `class="permanent"`: the guest sees it (a disk error) |
 | `swblock_io_in_progress` | gauge | requests that have not ended yet |
+| `swblock_wal_used_bytes`, `swblock_wal_size_bytes` | gauge | how much of the log is in use, and its size. While it is full, writes wait until blocks were copied from it to the data area |
 | `swblock_wal_hold_active` | gauge | writes that wait for log space now |
 | `swblock_wal_hold_commands_total`, `swblock_wal_hold_wait_nanoseconds_total` | counter | writes that had to wait for log space, and how long |
 | `swblock_wal_reclaim_stalled_total`, `swblock_wal_hold_cap_total` | counter | writes given up because no log space was freed for five seconds, or at the [limit of their wait](#host-io-timeout-configuration) |
 | `swblock_wal_reclaim_degraded` | gauge | 1 after such a stall, until log space is freed |
 | `swblock_wal_extent_bytes_total`, `swblock_wal_reclaimed_bytes_total` | counter | bytes copied from the log to the data area, and log bytes freed by it |
+| `swblock_disk_free_bytes`, `swblock_disk_size_bytes` | gauge | free space on the file system that has the store of the volume on this `server`, and its size |
+| `swblock_disk_growth_bytes` | gauge | what the store can still take of it: a block takes no space before it is written |
 
 The label `op` is `read`, `write` or `flush`, and `discard` on a volume that takes discards. A write with FUA is a write
 and a flush.
@@ -761,6 +764,9 @@ that comes while the set of replicas is being changed, for a few seconds when on
 - A volume that lacks a copy: `swblock_volume_replicas_in_sync < swblock_volume_replicas`.
 - What 99 of 100 flushes stay below: `histogram_quantile(0.99, rate(swblock_io_duration_seconds_bucket{op="flush"}[5m]))`.
 - A volume that hangs: `swblock_io_in_progress` stays above 0 while `rate(swblock_io_duration_seconds_count[1m])` is 0.
+- A server whose volumes can outgrow its disk:
+  `sum by (server) (swblock_disk_growth_bytes) > min by (server) (swblock_disk_free_bytes)`. When the disk is full,
+  writes to all its volumes fail.
 
 ### Metrics of blockmaster
 
