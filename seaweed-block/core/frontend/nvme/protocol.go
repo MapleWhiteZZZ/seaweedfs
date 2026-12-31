@@ -46,6 +46,7 @@ const (
 	logPageError        uint8 = 0x01
 	logPageSMART        uint8 = 0x02
 	logPageFirmwareSlot uint8 = 0x03
+	logPageChangedNS    uint8 = 0x04
 	logPageANA          uint8 = 0x0C
 )
 

@@ -99,6 +99,7 @@ type IOHandler struct {
 	backend      frontend.Backend
 	blockSize    uint32
 	volumeSize   func() uint64
+	sizeChanges  bool // the volume can get larger while it is in use
 	ana          ANAProvider
 	metadataOnly bool
 	// nsid is the single namespace ID this handler serves. T2
@@ -153,6 +154,7 @@ func NewIOHandler(cfg HandlerConfig) *IOHandler {
 		backend:      cfg.Backend,
 		blockSize:    bs,
 		volumeSize:   size,
+		sizeChanges:  cfg.SizeNow != nil,
 		ana:          cfg.ANA,
 		metadataOnly: cfg.MetadataOnly,
 		nsid:         nsid,

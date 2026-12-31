@@ -94,6 +94,12 @@ type adminController struct {
 	anaTold   anaReport
 	anaMasked bool
 
+	// sizeTold is the size of the volume that the host has, in the same way:
+	// that of Connect, then that of each read of the Changed Namespace List
+	// that clears the event.
+	sizeTold   uint64
+	sizeMasked bool
+
 	// shutdownSyncing is set while a Sync runs to complete a normal shutdown;
 	// shutdownAgain records a normal shutdown asked for meanwhile.
 	shutdownSyncing bool
@@ -369,9 +375,9 @@ func (c *adminController) getKATO() uint32 {
 // emit a CapsuleResp), false if the slot is full (handler
 // rejects with AER-limit-exceeded).
 //
-// If an ANA provider is wired, Phase 127 can complete the parked AER when the
-// host does not have the current ANA report. Otherwise the AER remains parked
-// until admin session close.
+// watchNotices completes it when the host does not have the current ANA report
+// or the size of the volume. Otherwise the AER remains parked until admin
+// session close.
 func (c *adminController) tryParkAER(cid uint16) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -403,17 +409,50 @@ func (c *adminController) completeAERForANA(ana ANAProvider) (uint16, bool) {
 		return 0, false
 	}
 	c.anaMasked = true
+	return c.takeAERLocked(), true
+}
+
+// tellSize records that the host has this size of the volume. It returns
+// whether the host had another one.
+func (c *adminController) tellSize(size uint64) (changed bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	changed = size != c.sizeTold
+	c.sizeTold, c.sizeMasked = size, false
+	return changed
+}
+
+// hasSize reports whether the host has this size of the volume.
+func (c *adminController) hasSize(size uint64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return size == c.sizeTold
+}
+
+// completeAERForSize is completeAERForANA for the size of the volume and the
+// notice that the namespace changed.
+func (c *adminController) completeAERForSize(size uint64) (uint16, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.pendingAERHasCID || size == c.sizeTold || c.sizeMasked || c.aenDisabled&optionalAsyncEventNamespace != 0 {
+		return 0, false
+	}
+	c.sizeMasked = true
+	return c.takeAERLocked(), true
+}
+
+// takeAERLocked empties the pending AER slot and returns its CID.
+func (c *adminController) takeAERLocked() uint16 {
 	cid := c.pendingAERCID
 	c.pendingAERCID = 0
 	c.pendingAERHasCID = false
-	return cid, true
+	return cid
 }
 
 // clearPendingAER is called on admin-session close.
 func (c *adminController) clearPendingAER() {
 	c.mu.Lock()
-	c.pendingAERCID = 0
-	c.pendingAERHasCID = false
+	c.takeAERLocked()
 	c.mu.Unlock()
 }
 
