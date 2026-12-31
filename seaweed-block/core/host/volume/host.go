@@ -174,7 +174,7 @@ type Host struct {
 	selfFence    selfFencer
 	selfRole     selfRole
 	selfEpoch    uint64
-	selfHasPeers bool
+	selfHasPeers atomic.Bool // written under selfFenceMu
 	// shipPrepared: the replication ship order was moved to the store since
 	// this host last took a replica role (from which it may apply
 	// replicated entries that never pass its own ship order). Separate from
@@ -197,6 +197,8 @@ type Host struct {
 	// formatLevel is the format level of the latest self assignment
 	// (AssignmentFact.format_level; absent = 0).
 	formatLevel atomic.Uint32
+	// storeStoppedLogged: the log names the disk error of StoreStopped.
+	storeStoppedLogged sync.Once
 	// roleRetry: the last replica role call failed with an error a retry
 	// may outlast (a floor that could not be persisted); runRoleRetry
 	// re-applies the current role until it succeeds or is refused for good.
@@ -717,7 +719,7 @@ func (h *Host) SetSelfFence(f selfFencer) error {
 		h.selfFenceMu.Unlock()
 		return nil
 	}
-	err := applySelfRoleWithPeers(f, h.selfRole, h.selfEpoch, h.selfHasPeers)
+	err := applySelfRoleWithPeers(f, h.selfRole, h.selfEpoch, h.selfHasPeers.Load())
 	h.latchRoleAdmission(h.selfRole, h.selfEpoch, err)
 	h.selfFenceMu.Unlock()
 	if err == nil {
@@ -781,7 +783,7 @@ func (h *Host) runRoleRetry(ctx context.Context) {
 		// Re-applied directly, not through fenceSelfWithPeers: the desired
 		// role is unchanged, and shipPrepared was already cleared when this
 		// replica role was first taken there.
-		err := applySelfRoleWithPeers(h.selfFence, role, epoch, h.selfHasPeers)
+		err := applySelfRoleWithPeers(h.selfFence, role, epoch, h.selfHasPeers.Load())
 		h.latchRoleAdmission(role, epoch, err)
 		if err == nil {
 			h.log.Printf("blockvolume: replica role at epoch %d admitted on retry", epoch)
@@ -878,7 +880,8 @@ func (h *Host) fenceSelfWithPeers(role selfRole, epoch uint64, hasPeers bool) er
 	if epoch < h.selfEpoch {
 		return fmt.Errorf("stale role call at epoch %d (current desired epoch %d)", epoch, h.selfEpoch)
 	}
-	h.selfRole, h.selfEpoch, h.selfHasPeers = role, epoch, hasPeers
+	h.selfRole, h.selfEpoch = role, epoch
+	h.selfHasPeers.Store(hasPeers)
 	if role == selfRoleReplica {
 		h.shipPrepared = false
 	}

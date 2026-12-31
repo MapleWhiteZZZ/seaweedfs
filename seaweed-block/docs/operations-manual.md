@@ -2360,7 +2360,7 @@ hosts. No check after the fact replaces the checks before the guest's first I/O.
 
 A write or sync of the volume's local store can fail while the volume runs or while it starts. Warning signs include
 write errors on the volume's disk in the kernel log, guest I/O errors on the volume, and `io_error` in the volume
-status. A write or sync failure while serving may occur without an `io_error` status: that reason is set only when a
+status. A write or sync failure while serving may occur without an `io_error` status: on a volume with one copy that reason is set only when a
 start fails. While the volume serves, `LocalWrites.State` in `GET /status/durable` reads `failed`, with the error in
 `LocalWrites.Cause`. `disk_full` there is not this case: the volume tries again, and it clears when a flush has written its blocks.
 On v1.2.1 a full disk can also end in `failed`. 1.3 tries the write of the map again, so a guest that writes only over its own
@@ -2412,6 +2412,11 @@ Then either reboot the host and start the volume by name, or restore it by name 
 directory ([the restore](#a-named-volume-whose-holder-is-gone-the-restore) has the steps and says what a restore
 gives up). If the volume was already reopened in this boot, or you are unsure, isolate it and report first, as
 above.
+
+**A replica of a `sync-quorum` or `sync-all` volume.** It reports `io_error` while it serves too, and `NotReadyReason` in its status names the
+error. If it was the primary, blockmaster makes another replica the primary, as after the loss of its host. The process stays up, but it serves
+nothing and cannot become the primary. The rule above is for this replica: do not start it again in the same host boot. The volume goes on with
+the others. If no other replica can take over, the volume waits for one.
 
 ## 11. Waits an operator meets
 

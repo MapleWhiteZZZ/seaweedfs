@@ -674,9 +674,10 @@ func (b *StorageBackend) StopIO(ctx context.Context, evidence string) error {
 // error. Subject to the same gate stack as I/O: closed → Err-
 // BackendClosed, non-operational → ErrNotReady, lineage drift →
 // ErrStalePrimary.
-func (b *StorageBackend) Sync(ctx context.Context) error {
+func (b *StorageBackend) Sync(ctx context.Context) (syncErr error) {
 	iolatency.BackendEnter(ctx)
 	defer iolatency.BackendExit(ctx)
+	defer func() { syncErr = b.askNextPrimary(syncErr) }()
 	latencyStart := time.Now()
 	defer func() { b.profile.syncLatency.Observe(time.Since(latencyStart)) }()
 	release, err := b.admitPrecopy(ctx, b.admit)
@@ -869,6 +870,7 @@ func (b *StorageBackend) writeCommand(ctx context.Context, name string, offset i
 		return 0, err
 	}
 	defer release()
+	defer func() { writeErr = b.askNextPrimary(writeErr) }()
 	defer func() { storage.FinishWALWriteHold(ctx, writeErr) }()
 	if ctx.Err() != nil {
 		return 0, b.attachReadyTimeout(ctx.Err())
@@ -909,6 +911,18 @@ func (b *StorageBackend) leaseRunsAtCompletion() error {
 		return fmt.Errorf("%w: %w: the lease ended before the operation completed", frontend.ErrStalePrimary, frontend.ErrEffectUncertain)
 	}
 	return nil
+}
+
+// askNextPrimary is the answer to an admitted operation that ended with err. A
+// disk error stops the local store, and with it this replica of a replicated
+// volume is the primary no more: another one has the data. The host then learns
+// that this replica is not the one to ask. An I/O error would reach the guest.
+func (b *StorageBackend) askNextPrimary(err error) error {
+	s, ok := b.storage.(interface{ Stopped() error })
+	if err == nil || !ok || s.Stopped() == nil || b.lineageCheck() == nil {
+		return err
+	}
+	return fmt.Errorf("%w: %w: %v", frontend.ErrStalePrimary, frontend.ErrEffectUncertain, err)
 }
 
 func (b *StorageBackend) BeginDurabilityRequest(ctx context.Context, kind string) (context.Context, *iolatency.Request) {
