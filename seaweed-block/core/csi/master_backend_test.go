@@ -387,6 +387,7 @@ type fakeLifecycleClient struct {
 	control.LifecycleServiceClient
 	createReq *control.CreateVolumeRequest
 	deleteReq *control.DeleteVolumeRequest
+	expandReq *control.ExpandVolumeRequest
 }
 
 func (f *fakeLifecycleClient) CreateVolume(_ context.Context, req *control.CreateVolumeRequest, _ ...grpc.CallOption) (*control.CreateVolumeResponse, error) {

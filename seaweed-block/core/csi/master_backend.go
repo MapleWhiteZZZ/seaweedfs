@@ -124,6 +124,14 @@ func (p *ControlLifecycleProvisioner) DeleteVolume(ctx context.Context, volumeID
 	return err
 }
 
+func (p *ControlLifecycleProvisioner) ExpandVolume(ctx context.Context, volumeID string, sizeBytes uint64) (uint64, error) {
+	if p == nil || p.client == nil {
+		return 0, fmt.Errorf("csi: lifecycle provisioner not configured")
+	}
+	resp, err := p.client.ExpandVolume(ctx, &control.ExpandVolumeRequest{VolumeId: volumeID, SizeBytes: sizeBytes})
+	return resp.GetSizeBytes(), err
+}
+
 func (l *ControlStatusLookup) LookupPublishTarget(ctx context.Context, volumeID, nodeID string) (PublishTarget, error) {
 	if l == nil || l.client == nil {
 		return PublishTarget{}, fmt.Errorf("csi: control status lookup not configured")
