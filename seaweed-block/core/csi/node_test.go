@@ -100,8 +100,6 @@ func (m *mockISCSIUtil) IsLoggedIn(_ context.Context, iqn, portal string) (bool,
 	return m.loggedIn[iqn+"@"+portal], nil
 }
 
-func (m *mockISCSIUtil) RescanDevice(context.Context, string) error { return nil }
-
 type mockMountUtil struct {
 	formatAndMountErr error
 	bindMountErr      error

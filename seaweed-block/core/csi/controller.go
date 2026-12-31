@@ -244,7 +244,7 @@ func (s *ControllerServer) ControllerGetCapabilities(context.Context, *csipb.Con
 		csipb.ControllerServiceCapability_RPC_PUBLISH_UNPUBLISH_VOLUME,
 	}
 	if s.provisioner != nil {
-		caps = append(caps, csipb.ControllerServiceCapability_RPC_CREATE_DELETE_VOLUME)
+		caps = append(caps, csipb.ControllerServiceCapability_RPC_CREATE_DELETE_VOLUME, csipb.ControllerServiceCapability_RPC_EXPAND_VOLUME)
 	}
 	out := make([]*csipb.ControllerServiceCapability, 0, len(caps))
 	for _, capType := range caps {

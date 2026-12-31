@@ -70,6 +70,18 @@ spec:
           volumeMounts:
             - name: socket-dir
               mountPath: /csi
+        - name: csi-resizer
+          image: {{ .Values.sidecars.resizerImage | quote }}
+          args:
+            - "--csi-address=/csi/csi.sock"
+            - "--timeout=60s"
+            - "--leader-election=true"
+            # block-csi makes a volume larger while it is in use, so the
+            # resizer has no reason to watch the pods of the whole cluster.
+            - "--handle-volume-inuse-error=false"
+          volumeMounts:
+            - name: socket-dir
+              mountPath: /csi
       volumes:
         - name: socket-dir
           emptyDir: {}

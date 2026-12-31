@@ -42,7 +42,6 @@ type ISCSIUtil interface {
 	// SessionPortals lists one entry per session for iqn: its portal when the
 	// session is logged in, "" when it is not or cannot be read.
 	SessionPortals(ctx context.Context, iqn string) ([]string, error)
-	RescanDevice(ctx context.Context, iqn string) error
 }
 
 type NVMeUtil interface {
@@ -94,6 +93,12 @@ type MountUtil interface {
 	// FilesystemUsage reads how full the filesystem holding path is; a path
 	// that does not exist is os.ErrNotExist.
 	FilesystemUsage(ctx context.Context, path string) (FilesystemUsage, error)
+	// MountedDevice reads the block device mounted at target. RescanDevice
+	// makes the host ask for its size again, and GrowFilesystem makes its
+	// filesystem, mounted at target, fill it.
+	MountedDevice(ctx context.Context, target string) (MountedDevice, error)
+	RescanDevice(ctx context.Context, name string) error
+	GrowFilesystem(ctx context.Context, target string, dev MountedDevice) error
 }
 
 // FilesystemUsage is what statfs reports of a filesystem. The available bytes
@@ -1287,6 +1292,7 @@ func (s *NodeServer) NodeGetCapabilities(context.Context, *csipb.NodeGetCapabili
 	caps := []csipb.NodeServiceCapability_RPC_Type{
 		csipb.NodeServiceCapability_RPC_STAGE_UNSTAGE_VOLUME,
 		csipb.NodeServiceCapability_RPC_GET_VOLUME_STATS,
+		csipb.NodeServiceCapability_RPC_EXPAND_VOLUME,
 	}
 	out := make([]*csipb.NodeServiceCapability, 0, len(caps))
 	for _, capType := range caps {

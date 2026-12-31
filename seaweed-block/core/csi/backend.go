@@ -89,6 +89,9 @@ type EventReporter interface {
 type VolumeProvisioner interface {
 	CreateVolume(ctx context.Context, spec VolumeSpec) (VolumeSpec, error)
 	DeleteVolume(ctx context.Context, volumeID string) error
+	// ExpandVolume makes a volume at least sizeBytes large, and returns the
+	// size it has. It returns once a host that asks again is told that size.
+	ExpandVolume(ctx context.Context, volumeID string, sizeBytes uint64) (uint64, error)
 }
 
 // VolumeObjectRegistrar creates the Kubernetes-facing SwBlockVolume identity
