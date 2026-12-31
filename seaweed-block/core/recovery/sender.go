@@ -754,6 +754,7 @@ func (s *Sender) readerLoop() {
 // substrate basement-clearing INV.
 func (s *Sender) streamBase(numBlocks uint32) error {
 	const progressEvery uint32 = 4096
+	s.coordinator.RecordBase(s.replicaID, 0, numBlocks)
 	for lba := uint32(0); lba < numBlocks; lba++ {
 		data, err := s.primaryStore.Read(lba)
 		if err != nil {
@@ -765,8 +766,10 @@ func (s *Sender) streamBase(numBlocks uint32) error {
 		}
 		if (lba+1)%progressEvery == 0 {
 			log.Printf("g7-debug: streamBase progress replica=%s lba=%d/%d", s.replicaID, lba+1, numBlocks)
+			s.coordinator.RecordBase(s.replicaID, lba+1, numBlocks)
 		}
 	}
+	s.coordinator.RecordBase(s.replicaID, numBlocks, numBlocks)
 	return nil
 }
 

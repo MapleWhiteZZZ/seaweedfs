@@ -21,6 +21,8 @@ type PeerHealth struct {
 	InSync    bool   // it counts toward the acknowledgement of a write
 	Answered  bool   // it has told the primary what it has; before that, Behind says nothing
 	Behind    uint64 // entries that a flush has covered and that it has not said are on its disk
+
+	RebuildSent, RebuildSize uint64 // bytes: of its rebuild so far, and in all; 0 of 0 when none runs
 }
 
 // Health is false when the volume cannot say within some milliseconds. Its lock
@@ -59,6 +61,7 @@ func (v *ReplicationVolume) Health() (h VolumeHealth, ok bool) {
 // session is renewed after a recovery.
 func (p *ReplicaPeer) health(flushed uint64) PeerHealth {
 	h := PeerHealth{ReplicaID: p.target.ReplicaID}
+	h.RebuildSent, h.RebuildSize = p.executor.RebuildProgress(h.ReplicaID)
 	if !lockSoon(&p.mu) {
 		return h
 	}

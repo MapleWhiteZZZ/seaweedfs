@@ -107,6 +107,8 @@ type peerShipState struct {
 	frontierHint uint64 // legacy fourth-slot band; publication hint, not close predicate
 	shipCursor   uint64 // highest LSN successfully shipped on the session lane
 	baseDone     bool
+	baseSent     uint32 // blocks of the base lane that are sent (RecordBase)
+	baseBlocks   uint32 // blocks that it sends in all
 
 	// pinFloor is the recycle gate value for THIS peer's session. May
 	// equal fromLSN at session start; advances on replica BaseBatchAcked
@@ -225,6 +227,16 @@ func (c *PeerShipCoordinator) RecordShipped(id ReplicaID, lsn uint64) error {
 		st.shipCursor = lsn
 	}
 	return nil
+}
+
+// RecordBase notes that sent of the blocks that the session's base lane sends
+// are sent, for Status alone.
+func (c *PeerShipCoordinator) RecordBase(id ReplicaID, sent, blocks uint32) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if st, ok := c.states[id]; ok {
+		st.baseSent, st.baseBlocks = sent, blocks
+	}
 }
 
 // MarkBaseDone signals that the session's base lane has shipped its
@@ -542,6 +554,8 @@ type PeerStatus struct {
 	TargetLSN            uint64 // deprecated diagnostic alias for FrontierHint
 	ShipCursor           uint64
 	BaseDone             bool
+	BaseSent             uint32 // see RecordBase; noted every 16 MiB or so
+	BaseBlocks           uint32
 	PinFloor             uint64
 	WalLegOkWitnessed    bool // §IV.2.1 A-class: true once sender recorded the probe witness
 	WalLegOkAtBarrier    bool // §IV.2.1 A-class: most recent witness value
@@ -563,6 +577,8 @@ func (c *PeerShipCoordinator) Status(id ReplicaID) (PeerStatus, bool) {
 		TargetLSN:            st.frontierHint,
 		ShipCursor:           st.shipCursor,
 		BaseDone:             st.baseDone,
+		BaseSent:             st.baseSent,
+		BaseBlocks:           st.baseBlocks,
 		PinFloor:             st.pinFloor,
 		WalLegOkWitnessed:    st.walLegOkWitnessed,
 		WalLegOkAtBarrier:    st.walLegOkAtBarrier,

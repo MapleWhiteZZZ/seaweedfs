@@ -3,9 +3,13 @@ package replication
 import (
 	"context"
 	"reflect"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/recovery"
+	"github.com/seaweedfs/seaweed-block/core/storage"
+	"github.com/seaweedfs/seaweed-block/core/transport"
 	"github.com/seaweedfs/seaweed-block/internal/testutil/waits"
 )
 
@@ -132,5 +136,88 @@ func TestHealthDoesNotWaitForAChangeOfTheReplicas(t *testing.T) {
 	}
 	if h, ok := v.Health(); !ok || len(h.Peers) != 1 || h.Peers[0] != (PeerHealth{ReplicaID: "r2", State: ReplicaDegraded}) {
 		t.Errorf("after it: %+v, %v", h, ok)
+	}
+}
+
+// watchedStore calls onRead before it reads a block, and onSync before a sync.
+type watchedStore struct {
+	storage.LogicalStorage
+	onRead func(lba uint32)
+	onSync func()
+}
+
+func (s *watchedStore) Read(lba uint32) ([]byte, error) {
+	if s.onRead != nil {
+		s.onRead(lba)
+	}
+	return s.LogicalStorage.Read(lba)
+}
+
+func (s *watchedStore) Sync() (uint64, error) {
+	if s.onSync != nil {
+		s.onSync()
+	}
+	return s.LogicalStorage.Sync()
+}
+
+func TestHealthSaysHowFarARebuildIs(t *testing.T) {
+	const blocks, size = 10000, 512 // it is noted after every 4096 blocks
+	ctx, cancel := waits.Deadline(t, context.Background(), 20*time.Second)
+	defer cancel()
+	addr, _ := replicaHarness(t, "r2")
+	rebuilds := waits.Listen(t)
+	primary := &watchedStore{LogicalStorage: storage.NewBlockStore(blocks, size)}
+	replica := &watchedStore{LogicalStorage: storage.NewBlockStore(blocks, size)}
+	v := NewReplicationVolume("vol1", primary)
+	t.Cleanup(func() { _ = v.Close() })
+	coord := recovery.NewPeerShipCoordinator()
+	v.SetDualLaneExecutorFactory(func(s storage.LogicalStorage, addr, id string) *transport.BlockExecutor {
+		return transport.NewBlockExecutorWithDualLane(s, addr, rebuilds.Addr().String(), coord, recovery.ReplicaID(id))
+	})
+	if err := v.UpdateReplicaSet(1, []ReplicaTarget{targetFor("r2", addr, 1, 1)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := primary.Write(0, make([]byte, size)); err != nil {
+		t.Fatal(err)
+	}
+	progress := func() (sent, all uint64) {
+		for ctx.Err() == nil {
+			if h, ok := v.Health(); ok {
+				return h.Peers[0].RebuildSent, h.Peers[0].RebuildSize
+			}
+		}
+		return 0, 0
+	}
+	primary.onRead = func(lba uint32) { // the blocks before this one are sent
+		if lba%1000 != 0 {
+			return
+		}
+		if sent, all := progress(); sent != uint64(lba)/4096*4096*size || all != blocks*size {
+			t.Errorf("at block %d: %d of %d bytes are sent", lba, sent, all)
+		}
+	}
+	var atBarrier atomic.Uint64
+	replica.onSync = func() { // the last one is for the barrier: every block is sent
+		if sent, _ := progress(); sent > 0 {
+			atBarrier.Store(sent)
+		}
+	}
+	go recovery.NewReplicaBridge(replica).AcceptDualLaneLoop(ctx, rebuilds)
+
+	req := RuntimeRecoveryRequest{ReplicaID: "r2", TargetDataAddr: addr, SessionID: v.PeerStatuses()[0].SessionID + 1, Epoch: 1, EndpointVersion: 1, BasePinLSN: 1, FrontierHintLSN: 1}
+	if err := v.StartRuntimeRecovery(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if err := waits.Poll(ctx, "the replica is rebuilt", 10*time.Millisecond, func(ctx context.Context) (bool, error) {
+		st, err := v.RuntimeRecoveryStatus(ctx, req)
+		return st.State == transport.RecoverySessionStateCaughtUp, err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := atBarrier.Load(); got != blocks*size {
+		t.Errorf("when every block was sent: %d bytes, want %d", got, blocks*size)
+	}
+	if sent, all := progress(); sent != 0 || all != 0 {
+		t.Errorf("after the rebuild: %d of %d bytes are sent, want none", sent, all)
 	}
 }

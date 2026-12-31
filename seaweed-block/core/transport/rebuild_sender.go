@@ -32,6 +32,16 @@ func (e *BlockExecutor) RebuildRefusal() string {
 	return ""
 }
 
+// RebuildProgress is how many bytes of the replica's rebuild are sent, and how
+// many it sends in all, without what the guest writes meanwhile. 0 of 0: no
+// rebuild sends any now.
+func (e *BlockExecutor) RebuildProgress(replicaID string) (sent, size uint64) {
+	if e.dualLane == nil {
+		return 0, 0
+	}
+	return e.dualLane.Bridge.BaseProgress(recovery.ReplicaID(replicaID))
+}
+
 // StartRebuild streams every base block from primary to replica when
 // the replica is too far behind for a WAL-window catch-up. Runs
 // asynchronously — calls OnSessionClose when done.

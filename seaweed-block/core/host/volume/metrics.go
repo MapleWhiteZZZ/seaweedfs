@@ -124,6 +124,19 @@ func writeReplicaMetrics(m *promtext.Writer, id string, h replication.VolumeHeal
 			m.Value(behind, float64(p.Behind), "volume", id, "replica", p.ReplicaID)
 		}
 	}
+	const sent, size = "swblock_replica_rebuild_sent_bytes", "swblock_replica_rebuild_size_bytes"
+	m.Metric(sent, promtext.Gauge, "Bytes that the rebuild of the replica has sent so far. Only while one runs.")
+	for _, p := range h.Peers {
+		if p.RebuildSize > 0 {
+			m.Value(sent, float64(p.RebuildSent), "volume", id, "replica", p.ReplicaID)
+		}
+	}
+	m.Metric(size, promtext.Gauge, "Bytes that the rebuild sends in all.")
+	for _, p := range h.Peers {
+		if p.RebuildSize > 0 {
+			m.Value(size, float64(p.RebuildSize), "volume", id, "replica", p.ReplicaID)
+		}
+	}
 }
 
 func writeIOMetrics(m *promtext.Writer, id string, io durable.IOStatus) {
