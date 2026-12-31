@@ -20,6 +20,11 @@ type DeploymentIdentity struct {
 	Name         string
 	Labels       map[string]string
 	SpecReplicas *int
+	Ending       bool // it is being deleted, and is in the list until its pods are gone
+
+	// VolumeDeleted: its volume is deleted for good. Its own deletion is over
+	// when its pods are gone; that of another one ends without them.
+	VolumeDeleted bool
 }
 
 type DeploymentClient interface {
@@ -127,7 +132,7 @@ func ReconcileBlockVolumeDeployments(ctx context.Context, in ReconcileDeployment
 			})
 			continue
 		}
-		if desiredKeys[deploymentKey(existing)] {
+		if desiredKeys[deploymentKey(existing)] || existing.Ending {
 			continue
 		}
 		if err := in.Client.DeleteDeployment(ctx, existing); err != nil {

@@ -15,6 +15,9 @@ import (
 
 const stateMountPath = "/var/lib/sw-block"
 
+// DefaultNamespace has the Deployments of a launcher without a namespace.
+const DefaultNamespace = "kube-system"
+
 type K8sRenderConfig struct {
 	Namespace                     string
 	Image                         string
@@ -53,7 +56,7 @@ type RenderedManifest struct {
 
 func RenderBlockVolumeDeployments(plan lifecycle.BlockVolumeWorkloadPlan, cfg K8sRenderConfig) ([]RenderedManifest, error) {
 	if cfg.Namespace == "" {
-		cfg.Namespace = "kube-system"
+		cfg.Namespace = DefaultNamespace
 	}
 	if cfg.Image == "" {
 		cfg.Image = "sw-block:local"

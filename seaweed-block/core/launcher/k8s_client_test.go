@@ -8,13 +8,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
 
 func TestKubernetesDeploymentClient_ListApplyDelete(t *testing.T) {
 	var seenPatch bool
-	var seenDelete bool
+	var deletes []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if got := r.Header.Get("Authorization"); got != "Bearer token-123" {
 			t.Fatalf("authorization=%q", got)
@@ -36,6 +37,8 @@ func TestKubernetesDeploymentClient_ListApplyDelete(t *testing.T) {
 						},
 					},
 					"spec": map[string]any{"replicas": 0},
+				}, {
+					"metadata": map[string]any{"name": "sw-blockvolume-pvc-gone-r1", "deletionTimestamp": "2026-01-01T00:00:00Z"},
 				}},
 			})
 		case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/default/deployments/sw-blockvolume-pvc-a-r1":
@@ -48,7 +51,7 @@ func TestKubernetesDeploymentClient_ListApplyDelete(t *testing.T) {
 			}
 			w.WriteHeader(http.StatusCreated)
 		case r.Method == http.MethodDelete && r.URL.Path == "/apis/apps/v1/namespaces/default/deployments/sw-blockvolume-pvc-old-r1":
-			seenDelete = true
+			deletes = append(deletes, r.URL.RawQuery)
 			w.WriteHeader(http.StatusOK)
 		default:
 			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.String())
@@ -64,7 +67,7 @@ func TestKubernetesDeploymentClient_ListApplyDelete(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListBlockVolumeDeployments: %v", err)
 	}
-	if len(existing) != 1 || existing[0].Name != "sw-blockvolume-pvc-a-r1" {
+	if len(existing) != 2 || existing[0].Name != "sw-blockvolume-pvc-a-r1" || existing[0].Ending || !existing[1].Ending {
 		t.Fatalf("existing=%+v", existing)
 	}
 	if existing[0].SpecReplicas == nil || *existing[0].SpecReplicas != 0 {
@@ -87,14 +90,17 @@ metadata:
 	if err := client.ApplyDeployment(context.Background(), manifest); err != nil {
 		t.Fatalf("ApplyDeployment: %v", err)
 	}
-	if err := client.DeleteDeployment(context.Background(), DeploymentIdentity{
-		Namespace: "default",
-		Name:      "sw-blockvolume-pvc-old-r1",
-	}); err != nil {
-		t.Fatalf("DeleteDeployment: %v", err)
+	for _, volumeDeleted := range []bool{false, true} {
+		if err := client.DeleteDeployment(context.Background(), DeploymentIdentity{
+			Namespace:     "default",
+			Name:          "sw-blockvolume-pvc-old-r1",
+			VolumeDeleted: volumeDeleted,
+		}); err != nil {
+			t.Fatalf("DeleteDeployment: %v", err)
+		}
 	}
-	if !seenPatch || !seenDelete {
-		t.Fatalf("seenPatch=%t seenDelete=%t", seenPatch, seenDelete)
+	if want := []string{"", "propagationPolicy=Foreground"}; !seenPatch || !reflect.DeepEqual(deletes, want) {
+		t.Fatalf("seenPatch=%t deletes=%q, want %q: only that of a deleted volume waits for its pods", seenPatch, deletes, want)
 	}
 }
 

@@ -1,6 +1,7 @@
 package master
 
 import (
+	"context"
 	"errors"
 	"testing"
 
@@ -299,6 +300,14 @@ func TestAVolumeWithoutAPlanIsNamed(t *testing.T) {
 	if reason := result.Unplanned["v"]; len(result.Plans) != 0 || !errors.Is(reason, lifecycle.ErrInvalidNodeRegistration) {
 		t.Fatalf("plans %+v, reason %v", result.Plans, reason)
 	}
+	// A deleted one misses no workload: its Deployments go.
+	h.cfg.LauncherRunsReplicas = true
+	if err := h.VolumeDeleteAuthority("v", "delete").Reserve(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if result, err = h.RunLifecycleWorkloadPlanTick(lifecycle.WorkloadPlanConfig{}); err != nil || len(result.Unplanned) != 0 || len(result.DeletedVolumes) != 1 {
+		t.Fatalf("after the delete: %+v, %v", result, err)
+	}
 }
 
 // The Deployments of a volume without a plan stay, and with them its ports on
@@ -337,6 +346,21 @@ func TestAVolumeWithoutAPlanKeepsItsPorts(t *testing.T) {
 	got := result.Plans[0].Replicas[0]
 	if got.ISCSIListenPort == kept.ISCSIListenPort || got.NVMeListenPort == kept.NVMeListenPort || got.DataAddr == kept.DataAddr || got.CtrlAddr == kept.CtrlAddr {
 		t.Fatalf("w takes the ports of v: %+v", got)
+	}
+	// So does a deleted one: its replica on the node that is left may still run.
+	h.cfg.LauncherRunsReplicas = true
+	if err := h.VolumeDeleteAuthority("v", "delete").Reserve(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stores.Placements.ApplyPlan(placementPlanFromIntent(lifecycle.PlacementIntent{VolumeID: "w", DesiredRF: 1, Slots: []lifecycle.PlacementSlotIntent{next}})); err != nil {
+		t.Fatal(err)
+	}
+	result, err = h.RunLifecycleWorkloadPlanTick(lifecycle.WorkloadPlanConfig{})
+	if err != nil || len(result.Plans) != 1 || len(result.DeletedVolumes) != 1 || len(result.Unplanned) != 0 {
+		t.Fatalf("after the delete of v: %+v, %v", result, err)
+	}
+	if after := result.Plans[0].Replicas[0]; after.ISCSIListenPort != got.ISCSIListenPort || after.NVMeListenPort != got.NVMeListenPort || after.DataAddr != got.DataAddr || after.CtrlAddr != got.CtrlAddr {
+		t.Fatalf("after the delete of v, w gets %+v, want the ports of %+v", after, got)
 	}
 }
 
