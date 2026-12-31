@@ -49,6 +49,9 @@ func TestCheckpointDiagnostics_RefusalThenSuccess(t *testing.T) {
 	if _, err := s.Sync(); err != nil {
 		t.Fatal(err)
 	}
+	if w := s.v3.pub.current().W; w != 2 {
+		t.Fatalf("readers get W=%d after the Sync, want 2: the refused checkpoint still holds what they get", w)
+	}
 	if err := s.flusher.flushOnce(); err != nil {
 		t.Fatal(err)
 	}

@@ -76,6 +76,7 @@ type descriptorPublisherV3 struct {
 	// with WALStore.mu held, so one write waiting here would stop every read
 	// and write of the store until that fsync ends.
 	view atomic.Pointer[descriptorViewV3]
+	held bool // the view stays as it is (holdView)
 
 	io     descriptorIOV3
 	accept slotImplAcceptor
@@ -116,8 +117,28 @@ func newDescriptorPublisherV3(cur descriptorV3, curSlot slotIDV3, other *descrip
 	return p
 }
 
+// holdView keeps what readers get as it is, whatever is published, until
+// showView: a checkpoint retires the dirty references of the WAL bytes that
+// its publications release before a writer may see those bytes as free.
+func (p *descriptorPublisherV3) holdView() {
+	p.descMu.Lock()
+	defer p.descMu.Unlock()
+	p.held = true
+}
+
+// showView ends holdView: readers get what has been published.
+func (p *descriptorPublisherV3) showView() {
+	p.descMu.Lock()
+	defer p.descMu.Unlock()
+	p.held = false
+	p.showLocked()
+}
+
 // showLocked makes the state under descMu the one that readers get.
 func (p *descriptorPublisherV3) showLocked() {
+	if p.held {
+		return
+	}
 	floor, ok := p.reuseFloorLocked()
 	p.view.Store(&descriptorViewV3{cur: p.cur, floor: floor, floorOK: ok, mapCurrent: p.mapCurrent, mapDomain: p.mapDomain})
 }

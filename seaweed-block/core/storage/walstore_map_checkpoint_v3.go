@@ -8,7 +8,7 @@ import (
 // Actual owned-map checkpoint path, still dark until the single activation.
 // capture/lifecycle admission remains with the existing caller; preparation
 // performs no I/O under store/descriptor/leader locks. Publication uses the
-// existing syncMu -> store.mu -> descMu -> fileSyncMu graph.
+// existing syncMu -> descMu -> fileSyncMu graph, then syncMu -> store.mu.
 
 // Caller holds WALStore.mu. Higher-LSN writes update the max; a reused or
 // lower/equal effective LSN is conservative UNKNOWN, independent of the max.
@@ -67,6 +67,16 @@ func (s *WALStore) prepareOwnedMapCheckpointV3(cp uint64) (*preparedMapPublicati
 // root. A store without a chunk layer never leaves that format and is
 // checkpointed in it at every size.
 const mapFormatV1MaxBytes = 256 << 30
+
+// lockAfterCheckpointV3 takes s.mu when no checkpoint is being published, for a
+// caller that starts from the current one: made from the state before it, what
+// the caller publishes would be refused. A checkpoint keeps the leader role
+// until its references are retired, and writes its slots without s.mu.
+func (s *WALStore) lockAfterCheckpointV3() {
+	s.v3.syncMu.Lock()
+	defer s.v3.syncMu.Unlock()
+	s.mu.Lock()
+}
 
 // prepareMapCheckpointV3 prepares the map's checkpoint at cp; seed says that
 // it is a seed's.
@@ -259,13 +269,11 @@ func (s *WALStore) publishCheckpointV3(cp uint64, seed bool, recoveryGen uint64)
 		// An incomplete BASE still needs its entire install-lane suffix.
 		tail = min(tail, current.BaseCursor)
 	}
-	// Keep writer admission excluded until both durable publications AND the
-	// old dirty references are settled. The ordinary publisher releases a
-	// supplied store lock before I/O, so acquire it here and pass nil instead.
-	endLock := s.ckpt.enter(ckptStoreLockWait)
-	s.mu.Lock()
-	endLock(0)
-	defer s.mu.Unlock()
+	// The two slot publications do not hold the store lock: reads and writes
+	// go on, with the state before them, so no writer reuses a WAL byte that
+	// they release. Readers get the new state under the store lock, once the
+	// dirty references to those bytes are retired.
+	v.pub.holdView()
 	d, err := v.pub.publishMapV3(nil, nil, prepared, func(n *descriptorV3) error {
 		n.W = max(n.W, wack)
 		n.CheckpointLSN = cp
@@ -273,19 +281,23 @@ func (s *WALStore) publishCheckpointV3(cp uint64, seed bool, recoveryGen uint64)
 		n.RetainedHead = max(n.RetainedHead, n.RetainedTail)
 		return nil
 	})
-	if err != nil {
-		return descriptorV3{}, err
+	if err == nil {
+		// Reuse still waits for BOTH valid slots. This uses the same sole
+		// publisher and existing immutable map; failure keeps the old slot pin
+		// and latches the store before the flusher retires dirty entries.
+		_, err = v.pub.rolloverIfPinned()
 	}
-	// Reuse still waits for BOTH valid slots. This uses the same sole
-	// publisher and existing immutable map; failure keeps the old slot pin
-	// and latches the store before the flusher retires dirty entries.
-	if _, err := v.pub.rolloverIfPinned(); err != nil {
+	endLock := s.ckpt.enter(ckptStoreLockWait)
+	s.mu.Lock()
+	endLock(0)
+	defer s.mu.Unlock()
+	defer v.pub.showView()
+	if err != nil {
 		return descriptorV3{}, err
 	}
 	// Only a successful checkpoint plus rollover may retire retry ownership.
 	// Every current entry <= cp is durable in extent (a newer concurrent write
-	// has a higher LSN and survives). No writer can reuse a released slot until
-	// this store lock is released, after these references have disappeared.
+	// has a higher LSN and survives).
 	s.checkpointedV3Locked(d.CheckpointLSN)
 	if seed {
 		v.appended.Store(max(v.appended.Load(), cp))

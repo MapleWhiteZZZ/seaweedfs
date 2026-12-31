@@ -20,7 +20,7 @@ func (l *chunkLayerImpl) persistCapturedMapV3(versions map[uint64]uint64) {
 	if v == nil || v.ownedMap == nil {
 		return
 	}
-	s.mu.Lock()
+	s.lockAfterCheckpointV3()
 	if s.stickyIOFault() != nil {
 		s.mu.Unlock()
 		return
