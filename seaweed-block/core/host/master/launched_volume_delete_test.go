@@ -104,16 +104,16 @@ func TestAServedVolumeIsDeletedWhenItsReplicasHaveStopped(t *testing.T) {
 	clockAt(h, start, 0)
 	report()
 	pass([]string{"pvc-a"}, map[string][]string{"pvc-a": {"r1", "r2", "r3"}}, true, true)
-	remove(codes.FailedPrecondition, "not all stopped yet: r1 on node-a (it has a Deployment), r2 on node-b (it has a Deployment), r3 on node-c (it has a Deployment)")
+	remove(codes.FailedPrecondition, "removed their data yet: r1 on node-a (it has a Deployment), r2 on node-b (it has a Deployment), r3 on node-c (it has a Deployment)")
 	for _, windows := range []float64{.6, 1.2} {
 		clockAt(h, start, windows)
 		pass([]string{"pvc-a"}, map[string][]string{"pvc-a": {"r2"}}, true, false)
 	}
-	remove(codes.FailedPrecondition, "not all stopped yet: r2 on node-b (it has a Deployment)")
+	remove(codes.FailedPrecondition, "removed their data yet: r2 on node-b (it has a Deployment)")
 	// Somebody removes the pods by force, and their processes run on.
 	report()
 	pass([]string{"pvc-a"}, nil, true, false)
-	remove(codes.FailedPrecondition, "not all stopped yet: r1 on node-a (silent for 0s, not yet 10s), r2 on node-b (silent for 0s, not yet 10s), r3 on node-c (silent for 0s, not yet 10s)")
+	remove(codes.FailedPrecondition, "removed their data yet: r1 on node-a (silent for 0s, not yet 10s), r2 on node-b (silent for 0s, not yet 10s), r3 on node-c (silent for 0s, not yet 10s)")
 	// This master is paused for less than a window. It has heard nothing for
 	// more than one, and then the replicas report again.
 	clockAt(h, start, 1.3)

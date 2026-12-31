@@ -174,8 +174,11 @@ PVC/PV deletion should remove product ownership in this order:
 4. Kubernetes garbage collection may also remove PVC-owned Deployments when
    ownerReference is present; the reconciler must treat already-missing
    workloads as success.
-5. Persistent data under `/var/lib/sw-block` is not automatically wiped by this
-   plan unless a later plan explicitly adds a safe data-retention policy.
+5. Persistent data under `/var/lib/sw-block` goes with the volume, and only with
+   it. The reclaim policy of the PV decides: `Retain` deletes no volume. For a
+   volume whose deletion is committed, the reconciler has the Deployment of each
+   replica remove that replica's directory, before it deletes the Deployment. The
+   directory of any other Deployment that it deletes stays.
 
 Deletion must be retry-safe. Missing lifecycle records, missing placement
 records, and already-deleted Deployments are successful no-ops.
