@@ -163,15 +163,20 @@ const anaNoticeDW0 = uint32(0x02) | uint32(0x03)<<8 | uint32(0x0c)<<16
 
 func expectANANotice(t *testing.T, cli *nvmeClient, aerCID uint16) {
 	t.Helper()
+	expectNotice(t, cli, aerCID, anaNoticeDW0)
+}
+
+func expectNotice(t *testing.T, cli *nvmeClient, aerCID uint16, dw0 uint32) {
+	t.Helper()
 	_ = cli.admin.(*net.TCPConn).SetReadDeadline(time.Now().Add(2 * time.Second))
 	resp := recvCapsuleResp(t, cli.adminR)
 	if resp.CID != aerCID {
 		t.Fatalf("AER completion CID=%d want %d", resp.CID, aerCID)
 	}
-	expectStatusSuccess(t, resp.Status, "AER ANA Change Notice")
+	expectStatusSuccess(t, resp.Status, "AER notice")
 
-	if resp.DW0 != anaNoticeDW0 {
-		t.Fatalf("AER DW0=0x%08x want Notice/ANAChange/ANALogPage 0x%08x", resp.DW0, anaNoticeDW0)
+	if resp.DW0 != dw0 {
+		t.Fatalf("AER DW0=0x%08x want 0x%08x", resp.DW0, dw0)
 	}
 	_ = cli.admin.(*net.TCPConn).SetReadDeadline(time.Time{})
 }
