@@ -7,6 +7,7 @@ import (
 	"log"
 	"net"
 	"sync"
+	"sync/atomic"
 
 	"github.com/seaweedfs/seaweed-block/core/storage"
 )
@@ -446,6 +447,8 @@ func (b *PrimaryBridge) PushLiveWrite(replicaID ReplicaID, lba uint32, lsn uint6
 type ReplicaBridge struct {
 	store storage.LogicalStorage
 	gate  DualLaneGate
+
+	broken atomic.Pointer[heldSoFar] // what a session that broke off has left
 }
 
 // NewReplicaBridge constructs a bridge bound to the replica's substrate.
@@ -466,7 +469,7 @@ func NewReplicaBridgeWithGate(store storage.LogicalStorage, gate DualLaneGate) *
 // Caller spawns this in a goroutine per accepted connection.
 func (b *ReplicaBridge) Serve(ctx context.Context, conn net.Conn) (uint64, error) {
 	receiver := NewReceiver(b.store, conn)
-	receiver.gate = b.gate
+	receiver.gate, receiver.broken = b.gate, &b.broken
 	// Caller is responsible for closing conn on return; wire the
 	// ctx through a goroutine that closes the conn on cancel so
 	// receiver.Run returns from its blocking read.
