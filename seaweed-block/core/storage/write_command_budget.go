@@ -127,5 +127,6 @@ func (s *WALStore) walPressureRLocked() float64 {
 	if !valid || d.WALSize == 0 || d.Nonce != w.nonce || w.head < floor || w.head-floor > d.WALSize {
 		return 0
 	}
+	s.walHold.sampled(w.head-floor, d.WALSize)
 	return float64(w.head-floor) / float64(d.WALSize)
 }

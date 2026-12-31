@@ -46,6 +46,7 @@ func (s *WALStore) lockFastWALAppend(ctx context.Context, deadline time.Time, bl
 	if !valid || d.WALSize == 0 || d.BlockSize == 0 || nonce != d.Nonce || head < floor || head-floor > d.WALSize {
 		return false, nil
 	}
+	s.walHold.sampled(head-floor, d.WALSize)
 	// The normal encoder remains the format/geometry authority. Do not overflow
 	// its size arithmetic when deciding whether this optional path is available.
 	if blocks <= 0 || uint64(blocks) > (math.MaxUint32-walEntryHeaderSizeV3)/uint64(d.BlockSize) {

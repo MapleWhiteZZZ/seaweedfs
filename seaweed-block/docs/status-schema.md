@@ -123,6 +123,8 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 | `Volumes[].WALHold.LastWaitNanos` | int64 | — |
 | `Volumes[].WALHold.LastReason` | string | — |
 | `Volumes[].WALHold.FlusherPhase` | string | — |
+| `Volumes[].WALHold.UsedBytes` | uint64 | log space in use, as a write or the flusher last saw it |
+| `Volumes[].WALHold.SizeBytes` | uint64 | size of the log; 0 until then |
 | `Volumes[].Degraded` | bool | diagnostic WAL reclaim stall; does not alter authority or readiness |
 | `Volumes[].UnknownOutcome{}` | uint64 | unknown HEAD-write answers by cause since catalog start; never implies persistence |
 | `Volumes[].HeadWrites{}` | uint64 | acknowledged HEAD writes by cause since holder catalog start; unknown replies excluded |
@@ -479,6 +481,8 @@ Atomic WAL hold observations scoped to this process and store open. Go type `vol
 | `WALHold.LastWaitNanos` | int64 | — |
 | `WALHold.LastReason` | string | — |
 | `WALHold.FlusherPhase` | string | — |
+| `WALHold.UsedBytes` | uint64 | log space in use, as a write or the flusher last saw it |
+| `WALHold.SizeBytes` | uint64 | size of the log; 0 until then |
 
 ### `GET /status/recovery`
 

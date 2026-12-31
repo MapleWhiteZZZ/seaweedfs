@@ -2,6 +2,7 @@ package durable_test
 
 import (
 	"bytes"
+	"errors"
 	"io/fs"
 	"log"
 	"path/filepath"
@@ -97,6 +98,13 @@ func TestOpenWarnsWithoutLocalHeadroom(t *testing.T) {
 			t.Cleanup(func() { p.Close() })
 			if _, err := p.EnsureStorage("v1"); err != nil {
 				t.Fatalf("an existing volume did not open with %d bytes free: %v", c.free, err)
+			}
+			// The metrics tell the growth that the warning is about.
+			if space, err := p.LocalSpace("v1"); err != nil || space.Growth > 256<<20 || space.Growth < 255<<20 || space.Free < 0 || space.Size < space.Free || space.Size == 0 {
+				t.Errorf("the room for v1: %+v, %v", space, err)
+			}
+			if _, err := p.LocalSpace("v2"); !errors.Is(err, durable.ErrVolumeNotOpen) {
+				t.Errorf("the room for a volume that is not open: %v", err)
 			}
 			if got := strings.Contains(out.String(), "WARNING volume v1"); got != c.warn {
 				t.Fatalf("free %d: warning=%v, want %v:\n%s", c.free, got, c.warn, out.String())

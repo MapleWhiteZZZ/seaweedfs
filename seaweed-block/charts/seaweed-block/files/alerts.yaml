@@ -83,3 +83,19 @@ groups:
         annotations:
           summary: 1 of 100 flushes of volume {{ $labels.volume }} takes {{ $value | humanizeDuration }} or longer
           description: A database on it waits that long for a commit.
+      - alert: SeaweedBlockDiskAlmostFull
+        expr: min by (server) (swblock_disk_free_bytes / swblock_disk_size_bytes) < 0.1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: The disk with the volumes of server {{ $labels.server }} has {{ $value | humanizePercentage }} free
+          description: When it is full, writes to all volumes on the server fail.
+      - alert: SeaweedBlockDiskOvercommitted
+        expr: sum by (server) (swblock_disk_growth_bytes) > min by (server) (swblock_disk_free_bytes)
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: The volumes on server {{ $labels.server }} can still grow by {{ $value | humanize1024 }}B, more than its disk has free
+          description: They are sparse and take more space as their guests write. Move a volume away or enlarge the disk before it is full.
