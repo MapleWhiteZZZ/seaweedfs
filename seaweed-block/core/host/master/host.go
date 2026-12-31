@@ -124,7 +124,7 @@ type Config struct {
 	StrictJournalIsolation bool
 
 	// StatusListen, when non-empty, serves the read-only status endpoint
-	// GET /status/workspace-lease on this loopback address.
+	// GET /status/workspace-lease, and GET /metrics, on this loopback address.
 	StatusListen string
 
 	// FailStopLifecycleWrites exits the process on uncertain lifecycle-store
@@ -210,6 +210,8 @@ type Host struct {
 	// next call's own volume (workspaceMu held).
 	bindingRetry    map[string]bool
 	events          *eventRing
+	assigned        assignments // for the metrics
+	scraping        sync.Mutex  // one scrape of the metrics at a time
 	promotionMu     sync.RWMutex
 	promotionProber PromotionEvidenceProvider
 	// fencePending: volume -> the epoch a fencing round fenced survivors at

@@ -268,6 +268,7 @@ func (h *Host) WorkspaceLeaseStatus() WorkspaceLeaseStatus {
 
 func (h *Host) statusHandler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("/metrics", h.handleMetrics)
 	mux.HandleFunc("/status/workspace-lease", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
