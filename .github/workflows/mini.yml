@@ -1,0 +1,9 @@
+name: mini
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    steps:
+      - run: nproc; free -m; df -h /; ls -l /dev/kvm; uname -r; go version || true
