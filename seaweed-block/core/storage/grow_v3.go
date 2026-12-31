@@ -22,12 +22,17 @@ var ErrGrowRefused = errors.New("storage: the volume cannot be made larger")
 // no record of one. A crash leaves the old size or the new one, and Grow can be
 // called again.
 //
+// A replica grows in the middle of a rebuild too, and after one that was cut
+// short: a smaller store than the primary's is not rebuilt. The rebuild goes on
+// with the blocks it began with; the primary sends the writes above them.
+//
 // Called by: the durable provider, when a volume is started with more blocks
-// than its store has. Lock order: installMu, lifecycleMu, syncMu, mu.
+// than its store has, and when a volume that is served gets larger. Lock order:
+// installMu, lifecycleMu, syncMu, mu.
 func (s *WALStore) Grow(numBlocks uint32) error {
 	v := s.v3
 	size := uint64(numBlocks) * uint64(s.sb.BlockSize)
-	v.installMu.Lock() // no rebuild begins or completes
+	v.installMu.Lock() // no rebuild begins, writes or completes
 	defer v.installMu.Unlock()
 	s.lifecycleMu.RLock() // no close
 	defer s.lifecycleMu.RUnlock()
@@ -98,8 +103,6 @@ func (s *WALStore) growable(d descriptorV3, size uint64) error {
 		return refuse("the size of a volume with a chunk layer is recorded with its remote HEAD")
 	case s.metadata != nil:
 		return refuse("it has block metadata behind its last block")
-	case d.BaseState == BaseInstalling:
-		return refuse("a rebuild of it has not completed")
 	}
 	return nil
 }
@@ -130,4 +133,28 @@ func withNewChunks(entries []chunkLSNEntryV3, chunks uint64) []chunkLSNEntryV3 {
 		entries = append(entries, chunkLSNEntryV3{Unknown: true})
 	}
 	return entries
+}
+
+// ShowBlocks says that the volume has the first n blocks of the store: the
+// stores of its other replicas are smaller yet. Nobody writes above them before
+// a later call says so, and a rebuild leaves them out.
+func (s *WALStore) ShowBlocks(n uint32) { s.shownBlocks.Store(n) }
+
+// VolumeBlocks is how many blocks the volume has: those of the store, or fewer
+// (ShowBlocks).
+func (s *WALStore) VolumeBlocks() uint32 {
+	have := s.NumBlocks()
+	if n := s.shownBlocks.Load(); n != 0 {
+		return min(n, have)
+	}
+	return have
+}
+
+// VolumeBlocks is how many blocks the volume in store has: what its hosts see
+// and what a rebuild sends.
+func VolumeBlocks(store LogicalStorage) uint32 {
+	if s, ok := store.(interface{ VolumeBlocks() uint32 }); ok {
+		return s.VolumeBlocks()
+	}
+	return store.NumBlocks()
 }

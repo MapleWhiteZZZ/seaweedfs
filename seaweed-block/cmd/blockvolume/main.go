@@ -825,6 +825,13 @@ func durableGrowBytes(f flags) uint64 {
 	return blocks * blockSize
 }
 
+// sizeCanChange reports whether the volume can get larger while it is served:
+// not with a chunk layer, whose remote record has the size, and not with a ublk
+// or NVMe/RDMA frontend, which shows the size of its start.
+func sizeCanChange(f flags) bool {
+	return f.durableImpl != "walstore-chunk" && f.ublkDevice < 0 && (f.nvmeListen == "" || f.nvmeTransport != "rdma")
+}
+
 func runVolume(f flags, exits *processExit) int {
 	// Diagnostics first: parseFlags validated the directory, and nothing
 	// has been activated yet, so a failure here leaves nothing to clean up.
@@ -1278,6 +1285,7 @@ func runVolume(f flags, exits *processExit) int {
 	var (
 		replVolume *replication.ReplicationVolume
 		replListen *replicationIngress
+		sizeNow    func() uint64 // nil: the size of the start, for good
 	)
 	if durableProv != nil && named == nil { // a named volume has one holder and no peers: no replication stack
 		store := durableProv.LogicalStorage(f.volumeID)
@@ -1291,6 +1299,10 @@ func runVolume(f flags, exits *processExit) int {
 			}
 			_ = h.Close()
 			return exits.failure("replication_store_missing", errors.New("LogicalStorage returned nil"))
+		}
+		if ws, ok := store.(*storage.WALStore); ok && sizeCanChange(f) {
+			h.SetVolumeStore(ws, func(size uint64) error { return durableProv.GrowVolume(f.volumeID, size) })
+			sizeNow = h.VolumeBytes
 		}
 		replVolume = replication.NewReplicationVolume(f.volumeID, store)
 		if status != nil {
@@ -1564,6 +1576,7 @@ func runVolume(f flags, exits *processExit) int {
 				Handler: iscsi.HandlerConfig{
 					BlockSize:  frontendBlockSize,
 					VolumeSize: frontendVolumeSize,
+					SizeNow:    sizeNow,
 					ALUA:       newProjectionALUAProvider(h.ProjectionView(), f.volumeID, f.replicaID, f.iscsiIQN),
 				},
 			})
@@ -1661,6 +1674,7 @@ func runVolume(f flags, exits *processExit) int {
 						NSID:       uint32(f.nvmeNS),
 						BlockSize:  frontendBlockSize,
 						VolumeSize: frontendVolumeSize,
+						SizeNow:    sizeNow,
 						ANA:        newProjectionANAProvider(h.ProjectionView(), f.volumeID, f.replicaID, f.nvmeSubsysNQN),
 					},
 				})
