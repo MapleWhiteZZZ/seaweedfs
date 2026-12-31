@@ -17,6 +17,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/seaweedfs/seaweed-block/internal/testutil/waits"
 )
 
 func TestPrezeroCreatesInitializedVolume(t *testing.T) {
@@ -112,6 +114,80 @@ func TestAFailedSyncOfAGrowStopsTheStore(t *testing.T) {
 	}
 	if err := s.Grow(growTo); !errors.Is(err, ErrFsyncFailed) || s.NumBlocks() != growFrom {
 		t.Fatalf("grow again: %v, with %d blocks; want ErrFsyncFailed and %d", err, s.NumBlocks(), growFrom)
+	}
+}
+
+// A primary that needs the blocks does not wait for the prezero of a large
+// volume: the grow that is under way leaves out the rest of it. The volume is
+// as one that was created sparse, and the next grow has its prezero again.
+func TestAHurriedGrowLeavesOutThePrezero(t *testing.T) {
+	t.Setenv("SWBLOCK_ALLOCATION", "")
+	t.Setenv("SWBLOCK_PREZERO", "")
+	s, path := newStoreToGrow(t)
+	want := map[uint32]byte{1: 0xa1}
+	mustWriteSynced(t, s, 1, want[1])
+	t.Setenv("SWBLOCK_PREZERO", "1")
+	saved, slices := prezeroSync, 0
+	t.Cleanup(func() { prezeroSync = saved })
+	prezeroSync = func(f *os.File) error {
+		slices++
+		s.HurryGrow(true)
+		return f.Sync()
+	}
+	mustGrow(t, s, growTo)
+	if slices != 1 {
+		t.Fatalf("%d slices of zeros were written, want the one that was under way", slices)
+	}
+	s.HurryGrow(false)
+	mustWriteSynced(t, s, growTo-1, 0xbf)
+	want[growTo-1] = 0xbf
+	for range 2 {
+		mustHold(t, s, want)
+		crashRecoveryHardeningStore(t, s)
+		s = mustReopenV3(t, path)
+		mustHold(t, s, want)
+		mustFlush(t, s)
+	}
+	slices = 0
+	prezeroSync = func(f *os.File) error { slices++; return f.Sync() }
+	const more = growTo + 1024
+	old := int64(s.extentBase) + growTo*v3TestBlock
+	mustGrow(t, s, more)
+	if err := verifyInitializedFile(s.fd, old); err != nil || slices != (more-growTo)*v3TestBlock/fenceSliceBytes {
+		t.Fatalf("the next grow wrote %d slices of zeros, and what it added: %v", slices, err)
+	}
+	mustHold(t, s, want)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A close does not wait for the prezero of a grow either: a process that is
+// told to stop is the primary until it has.
+func TestACloseDoesNotWaitForThePrezeroOfAGrow(t *testing.T) {
+	t.Setenv("SWBLOCK_ALLOCATION", "")
+	t.Setenv("SWBLOCK_PREZERO", "")
+	s, _ := newStoreToGrow(t)
+	t.Setenv("SWBLOCK_PREZERO", "1")
+	ctx, cancel := waits.Deadline(t, context.Background(), 20*time.Second)
+	defer cancel()
+	saved, slices := prezeroSync, 0
+	t.Cleanup(func() { prezeroSync = saved })
+	closed := make(chan error, 1)
+	prezeroSync = func(f *os.File) error {
+		if slices++; slices == 1 {
+			go func() { closed <- s.Close() }()
+			if err := waits.Poll(ctx, "the close to tell the grow", time.Millisecond, func(context.Context) (bool, error) { return s.growHurried.Load(), nil }); err != nil {
+				return err
+			}
+		}
+		return f.Sync()
+	}
+	if err := s.Grow(growTo); err != nil || slices != 1 {
+		t.Fatalf("grow: %v, after %d slices of zeros; want the one that was under way", err, slices)
+	}
+	if err, e := waits.Recv(ctx, "the close", closed); e != nil || err != nil {
+		t.Fatalf("close: %v, %v", err, e)
 	}
 }
 

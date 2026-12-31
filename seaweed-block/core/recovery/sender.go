@@ -481,7 +481,7 @@ func (s *Sender) Run(ctx context.Context, sessionID, fromLSN, frontierHint uint6
 	}
 
 	// Step 1: SessionStart frame.
-	numBlocks := s.primaryStore.NumBlocks()
+	numBlocks := storage.VolumeBlocks(s.primaryStore) // of the volume: the store may have more
 	log.Printf("g7-debug: Sender.Run writing frameSessionStart replica=%s numBlocks=%d", s.replicaID, numBlocks)
 	if err := s.writeFrame(frameSessionStart, encodeSessionStart(sessionStartPayload{
 		SessionID: sessionID, FromLSN: fromLSN, TargetLSN: frontierHint, NumBlocks: numBlocks, Epoch: s.epoch,

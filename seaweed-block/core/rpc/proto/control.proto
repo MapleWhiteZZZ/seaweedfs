@@ -262,6 +262,14 @@ message HeartbeatSlot {
     // role_admission_failed for the G1 latch. Set together with
     // eligible=false; empty when healthy.
     string unhealthy_reason = 13;
+    // store_bytes is the size of this replica's own store, and served_bytes
+    // the size its frontends show to a host. 0: not known (no store open yet,
+    // or a release that does not make a volume larger while it is served).
+    uint64 store_bytes = 14;
+    uint64 served_bytes = 15;
+    // grow_refused is why the store is still smaller than the assignment's
+    // grow_to_bytes: the last attempt's error. Empty: none failed.
+    string grow_refused = 16;
 }
 
 // FrontendTarget — read-only frontend publication fact reported by
@@ -395,6 +403,13 @@ message AssignmentFact {
     // only at level 1; absent (an older master, or no assignment yet) means
     // level 0.
     uint32 format_level = 19;
+    // size_bytes is the size every replica shows to a host, whatever the size
+    // of its store: a store that is larger waits for the others. 0: the
+    // volume was never made larger, and its size is that of its store.
+    uint64 size_bytes = 20;
+    // grow_to_bytes is the size that every replica makes its store, at least.
+    // Never below size_bytes; 0 with it.
+    uint64 grow_to_bytes = 21;
 }
 
 // PrimaryKind is how a line made its primary the primary.

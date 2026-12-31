@@ -3,12 +3,14 @@ package durable_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log"
 	"strings"
 	"testing"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/geometry"
+	"github.com/seaweedfs/seaweed-block/core/storage"
 )
 
 // A volume that is started with a larger size than its store has gets it, and
@@ -76,5 +78,48 @@ func TestAVolumeStartedWithALargerSizeGrows(t *testing.T) {
 				t.Fatalf("want the line %q in:\n%s", c.log, out.String())
 			}
 		})
+	}
+}
+
+// A volume that is served gets the size it is asked for, also one whose writes
+// wait for its replicas. It never gets smaller. A size that the disk has no
+// room for, or that no volume can have, is refused, and so is a volume that is
+// not open.
+func TestAServedVolumeGrows(t *testing.T) {
+	const mib = uint64(1 << 20)
+	p, err := durable.NewDurableProvider(durable.ProviderConfig{Impl: durable.ImplWALStore, StorageRoot: t.TempDir(), NumBlocks: 4096, AckNeedsReplicas: true}, v1View())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+	if _, err := p.EnsureStorage("v1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.RecoverVolume(context.Background(), "v1"); err != nil {
+		t.Fatal(err)
+	}
+	store := p.LogicalStorage("v1")
+	size := func() uint64 { return uint64(store.NumBlocks()) * uint64(store.BlockSize()) }
+	for _, c := range []struct{ to, want uint64 }{{32 * mib, 32 * mib}, {32 * mib, 32 * mib}, {8 * mib, 32 * mib}} {
+		if err := p.GrowVolume("v1", c.to); err != nil || size() != c.want {
+			t.Fatalf("to %d: %v, the volume has %d bytes, want %d", c.to, err, size(), c.want)
+		}
+	}
+	data := bytes.Repeat([]byte{0xa5}, 4096)
+	if _, err := store.Write(8191, data); err != nil {
+		t.Fatalf("a write of the last block: %v", err)
+	}
+	if err := p.GrowVolume("v1", 1<<62); err == nil || size() != 32*mib {
+		t.Fatalf("a size that no volume can have: %v, the volume has %d bytes", err, size())
+	}
+	if err := p.GrowVolume("v2", 64*mib); !errors.Is(err, storage.ErrGrowRefused) {
+		t.Fatalf("a volume that is not open: %v", err)
+	}
+	if geometry.LabBigVolume {
+		return // a lab build does not ask for the room
+	}
+	t.Cleanup(durable.SetRootFreeForTest(8 << 20))
+	if err := p.GrowVolume("v1", 64*mib); err == nil || !strings.Contains(err.Error(), "bytes free") || size() != 32*mib {
+		t.Fatalf("without room on the disk: %v, the volume has %d bytes", err, size())
 	}
 }

@@ -300,11 +300,11 @@ func NewBlockExecutorWithDualLane(
 			// doRebuild Printf form so QA's wait_until_rebuild_complete
 			// helper regex catches the dual-lane path identically). The
 			// "blocks sent" count is the dense streamBase coverage (==
-			// volume's NumBlocks); future sparse base lane would emit
+			// the volume's blocks); future sparse base lane would emit
 			// the actual count.
 			if err == nil {
 				log.Printf("executor: rebuild complete, sent %d blocks (targetLSN=%d)",
-					e.primaryStore.NumBlocks(), achieved)
+					storage.VolumeBlocks(e.primaryStore), achieved)
 			}
 			e.mu.Lock()
 			cb := e.onSessionClose

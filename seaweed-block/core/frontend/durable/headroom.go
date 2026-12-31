@@ -66,24 +66,46 @@ func (p *DurableProvider) lowHeadroom(path string, size int64) error {
 // growToConfigured makes a store that is smaller than cfg.GrowToBytes that
 // large. When it cannot, the volume is served at the size it has.
 func (p *DurableProvider) growToConfigured(volumeID string, ws *storage.WALStore) {
-	blockSize := uint64(ws.BlockSize())
-	have, want := uint64(ws.NumBlocks()), p.cfg.GrowToBytes/blockSize
-	if want <= have {
+	blocks := p.cfg.GrowToBytes / uint64(ws.BlockSize())
+	if blocks <= uint64(ws.NumBlocks()) {
 		return
 	}
-	err := geometry.ValidateBlockGeometry(want, blockSize)
-	if err == nil && p.cfg.AckNeedsReplicas {
-		err = errors.New("its writes wait for its replicas, and a replica takes none above its own size")
-	}
-	if err == nil && !geometry.LabBigVolume { // a lab build's volumes are larger than its disk
-		err = p.lowHeadroom(p.volumePath(volumeID), int64(want*blockSize))
-	}
-	if err == nil {
-		err = ws.Grow(uint32(want))
+	err := errors.New("its writes wait for its replicas, and a replica takes none above its own size")
+	if !p.cfg.AckNeedsReplicas {
+		err = p.growStore(volumeID, ws, p.cfg.GrowToBytes)
 	}
 	if err != nil {
-		log.Printf("durable: WARNING volume %s stays at %d blocks, not the %d it was started with: %v", volumeID, have, want, err)
-		return
+		log.Printf("durable: WARNING volume %s stays at %d blocks, not the %d it was started with: %v", volumeID, ws.NumBlocks(), blocks, err)
+	}
+}
+
+// GrowVolume makes the volume's store at least size bytes large, while it is
+// served.
+func (p *DurableProvider) GrowVolume(volumeID string, size uint64) error {
+	ws, ok := p.LogicalStorage(volumeID).(*storage.WALStore)
+	if !ok {
+		return fmt.Errorf("%w: volume %s has no open walstore", storage.ErrGrowRefused, volumeID)
+	}
+	return p.growStore(volumeID, ws, size)
+}
+
+func (p *DurableProvider) growStore(volumeID string, ws *storage.WALStore, size uint64) error {
+	blockSize := uint64(ws.BlockSize())
+	have, want := uint64(ws.NumBlocks()), size/blockSize
+	if want <= have {
+		return nil
+	}
+	if err := geometry.ValidateBlockGeometry(want, blockSize); err != nil {
+		return err
+	}
+	if !geometry.LabBigVolume { // a lab build's volumes are larger than its disk
+		if err := p.lowHeadroom(p.volumePath(volumeID), int64(want*blockSize)); err != nil {
+			return err
+		}
+	}
+	if err := ws.Grow(uint32(want)); err != nil {
+		return err
 	}
 	log.Printf("durable: volume %s is larger: %d blocks, it had %d", volumeID, want, have)
+	return nil
 }

@@ -249,7 +249,6 @@ func TestAGrowThatIsRefusedChangesNothing(t *testing.T) {
 				t.Fatal(err)
 			}
 		}},
-		{"a rebuild has not completed", growTo, func(t *testing.T, s *WALStore) { beginV3(t, s, 0, idA) }},
 		{"block metadata behind the extent", growTo, func(t *testing.T, s *WALStore) { s.metadata = noBlockMetadata{} }},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -384,6 +383,110 @@ func TestAReplicaTakesEntriesWhileItGrows(t *testing.T) {
 	if _, err := s.Sync(); err != nil {
 		t.Fatal(err)
 	}
+	crashRecoveryHardeningStore(t, s)
+	s = mustReopenV3(t, path)
+	mustHold(t, s, want)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A replica that is being rebuilt grows like any other: the rebuild completes
+// with the blocks it began with, and takes the primary's writes to the new ones.
+func TestAReplicaGrowsInTheMiddleOfARebuild(t *testing.T) {
+	for _, checkpointed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("checkpointed=%v", checkpointed), func(t *testing.T) {
+			s, path := newStoreToGrow(t)
+			mustWriteSynced(t, s, 1, 0xa1)
+			h := beginV3(t, s, 10, idA)
+			want := map[uint32]byte{}
+			base := func(lba uint32, fill byte) {
+				t.Helper()
+				if err := h.WriteBase(lba, blk(fill)); err != nil {
+					t.Fatal(err)
+				}
+				want[lba] = fill
+			}
+			entry := func(lba uint32, fill byte, lsn uint64) {
+				t.Helper()
+				if err := h.ApplyInstallEntry(lba, blk(fill), lsn); err != nil {
+					t.Fatal(err)
+				}
+				want[lba] = fill
+			}
+			base(1, 0xb1)
+			entry(6, 0xc6, 11)
+			mustGrow(t, s, growTo)
+			if a, b := slotsV3(t, path); a.BaseState != BaseInstalling || b.BaseState != BaseInstalling || a.BaseInstallID != idA || a.BaseLSN != 10 || a.BaseCursor != b.BaseCursor {
+				t.Fatalf("the rebuild in the slots of the grown store: %+v, %+v", a, b)
+			}
+			base(growFrom-1, 0xb9)
+			entry(growTo-1, 0xcf, 12)
+			if checkpointed {
+				mustFlush(t, s)
+			}
+			entry(growFrom, 0xca, 13)
+			if err := h.MarkBaseComplete(); err != nil {
+				t.Fatal(err)
+			}
+			entry(7, 0xc7, 14) // the primary's writes go on
+			if _, err := s.Sync(); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				mustHold(t, s, want)
+				crashRecoveryHardeningStore(t, s)
+				s = mustReopenV3(t, path)
+				mustHold(t, s, want)
+				mustFlush(t, s)
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// A store whose rebuild was cut short grows after the open that found it so:
+// the next rebuild is of a larger volume, and refuses a smaller store.
+func TestAReplicaGrowsAfterARebuildThatWasCutShort(t *testing.T) {
+	s, path := newStoreToGrow(t)
+	h := beginV3(t, s, 10, idA)
+	if err := h.WriteBase(1, blk(0xb1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.ApplyInstallEntry(2, blk(0xb2), 11); err != nil {
+		t.Fatal(err)
+	}
+	crashRecoveryHardeningStore(t, s)
+	s, err := OpenWALStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.DisableAutoFlushForRecoveryTest()
+	if _, err := s.Recover(); !errors.Is(err, ErrBaseIncomplete) {
+		t.Fatalf("recovery in the middle of a rebuild: %v, want ErrBaseIncomplete", err)
+	}
+	mustGrow(t, s, growTo)
+	h = beginV3(t, s, 20, idB)
+	want := map[uint32]byte{}
+	for lba := uint32(0); lba < growTo; lba += growFrom - 1 {
+		if err := h.WriteBase(lba, blk(byte(lba)|1)); err != nil {
+			t.Fatal(err)
+		}
+		want[lba] = byte(lba) | 1
+	}
+	for lba := range uint32(growFrom) { // what the cut rebuild wrote is replaced
+		if _, ok := want[lba]; !ok {
+			if err := h.WriteBase(lba, blk(0)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := h.MarkBaseComplete(); err != nil {
+		t.Fatal(err)
+	}
+	mustHold(t, s, want)
 	crashRecoveryHardeningStore(t, s)
 	s = mustReopenV3(t, path)
 	mustHold(t, s, want)

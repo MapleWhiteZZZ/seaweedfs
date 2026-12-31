@@ -243,6 +243,10 @@ type Host struct {
 	// not renew before it (identity check (1) of the format finalize bound).
 	heartbeatAnswered     chan struct{}
 	heartbeatAnsweredOnce sync.Once
+	// reportNow sends a heartbeat without waiting for its interval.
+	reportNow chan struct{}
+	// size is the size of the volume and of its store (volume_size.go).
+	size volumeSize
 
 	workspaceLeaseStarted atomic.Bool
 	// Guard installation and terminal host fencing share this lock. Order:
@@ -420,6 +424,8 @@ func New(cfg Config) (*Host, error) {
 		conn:     conn,
 
 		heartbeatAnswered: make(chan struct{}),
+		reportNow:         make(chan struct{}, 1),
+		size:              volumeSize{changed: make(chan struct{}, 1)},
 	}
 	if conn != nil {
 		h.obsCli = control.NewObservationServiceClient(conn)
@@ -992,16 +998,17 @@ func (h *Host) Start() context.Context {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	h.cancel = cancel
-	if h.cfg.Named { // no master: no heartbeat, no assignment stream, no probe rounds, no role retry
+	if h.cfg.Named { // no master: no heartbeat, no assignment stream, no probe rounds, no role retry, no new size
 		return ctx
 	}
 
-	h.loops = 4
-	h.wg.Add(4)
+	h.loops = 5
+	h.wg.Add(5)
 	go h.runHeartbeat(ctx)
 	go h.runSubscribe(ctx)
 	go h.runProbeRounds(ctx)
 	go h.runRoleRetry(ctx)
+	go h.runGrow(ctx)
 	return ctx
 }
 
@@ -1065,6 +1072,8 @@ func (h *Host) runHeartbeat(ctx context.Context) {
 			return
 		case <-tick.C:
 			send()
+		case <-h.reportNow:
+			send()
 		}
 	}
 }
@@ -1079,6 +1088,7 @@ const ReadsFormatLevel = 1
 func (h *Host) buildReport() *control.HeartbeatReport {
 	fact, ready := h.promotionReady()
 	unhealthy := h.unhealthyReason(fact, ready)
+	storeBytes, servedBytes, growRefused := h.size.report()
 	return &control.HeartbeatReport{
 		ServerId:  h.cfg.ServerID,
 		SentAt:    timestamppb.Now(),
@@ -1102,6 +1112,9 @@ func (h *Host) buildReport() *control.HeartbeatReport {
 				Eligible:        unhealthy == "", // an explicit unhealthy slot is ineligible
 				Incarnation:     h.incarnation,
 				UnhealthyReason: unhealthy,
+				StoreBytes:      storeBytes,
+				ServedBytes:     servedBytes,
+				GrowRefused:     growRefused,
 			},
 		},
 	}
@@ -1372,6 +1385,7 @@ func (h *Host) applyFactAt(fact *control.AssignmentFact, expect uint64) {
 	// level never undoes a level adopted at a lease renewal.
 	if fact.GetEpoch() >= h.factEpochSeen {
 		h.raiseFormatLevel(fact.GetFormatLevel())
+		h.noteVolumeSize(fact.GetSizeBytes(), fact.GetGrowToBytes())
 	}
 	h.selfFenceMu.Unlock()
 	// INV-AUTH-HOLDER-IDENTITY-001: matching r1 and loopback endpoints do not identify a host.
@@ -1489,6 +1503,17 @@ func (h *Host) applyFactAt(fact *control.AssignmentFact, expect uint64) {
 				h.cfg.VolumeID, fact.Epoch, refused)
 			return
 		}
+	}
+
+	// Hosts were shown this much. The store of a replica that was away when
+	// the volume got larger has less, until it is made as large here. No host
+	// can write to a block before the store has it: the role is taken after.
+	if err := h.growStore(fact.GetSizeBytes(), true); err != nil {
+		h.retainEpochStartRetry(fact, applySeq)
+		h.armEpochStartRetry()
+		h.log.Printf("blockvolume: volume %s has %d bytes and its store has less: %v — NOT applying to adapter (fail-closed; retrying)",
+			h.cfg.VolumeID, fact.GetSizeBytes(), err)
+		return
 	}
 
 	// The target's own store must still show what the master probed before

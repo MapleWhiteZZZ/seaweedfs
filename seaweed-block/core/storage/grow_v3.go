@@ -3,6 +3,7 @@ package storage
 import (
 	"errors"
 	"fmt"
+	"log"
 
 	"github.com/seaweedfs/seaweed-block/core/geometry"
 )
@@ -22,12 +23,17 @@ var ErrGrowRefused = errors.New("storage: the volume cannot be made larger")
 // no record of one. A crash leaves the old size or the new one, and Grow can be
 // called again.
 //
+// A replica grows in the middle of a rebuild too, and after one that was cut
+// short: a smaller store than the primary's is not rebuilt. The rebuild goes on
+// with the blocks it began with; the primary sends the writes above them.
+//
 // Called by: the durable provider, when a volume is started with more blocks
-// than its store has. Lock order: installMu, lifecycleMu, syncMu, mu.
+// than its store has, and when a volume that is served gets larger. Lock order:
+// installMu, lifecycleMu, syncMu, mu.
 func (s *WALStore) Grow(numBlocks uint32) error {
 	v := s.v3
 	size := uint64(numBlocks) * uint64(s.sb.BlockSize)
-	v.installMu.Lock() // no rebuild begins or completes
+	v.installMu.Lock() // no rebuild begins, writes or completes
 	defer v.installMu.Unlock()
 	s.lifecycleMu.RLock() // no close
 	defer s.lifecycleMu.RUnlock()
@@ -98,8 +104,6 @@ func (s *WALStore) growable(d descriptorV3, size uint64) error {
 		return refuse("the size of a volume with a chunk layer is recorded with its remote HEAD")
 	case s.metadata != nil:
 		return refuse("it has block metadata behind its last block")
-	case d.BaseState == BaseInstalling:
-		return refuse("a rebuild of it has not completed")
 	}
 	return nil
 }
@@ -117,12 +121,29 @@ func (s *WALStore) lengthenFile(from, to int64) error {
 			return fmt.Errorf("storage: lengthen %s: %w", s.path, err)
 		}
 	}
-	sync := func() error { return s.syncFile(nil, func() error { return prezeroSync(s.fd) }) }
-	if err := prezeroNewStore(s.fd, sync, from, to, nil); err != nil {
+	sync := func() error {
+		if s.growHurried.Load() {
+			return errGrowHurried
+		}
+		return s.syncFile(nil, func() error { return prezeroSync(s.fd) })
+	}
+	if err := prezeroNewStore(s.fd, sync, from, to, nil); errors.Is(err, errGrowHurried) {
+		log.Printf("storage: %s gets its new blocks without prezero: the volume waits for them", s.path)
+	} else if err != nil {
 		return err
 	}
 	return s.syncFile(nil, s.fd.Sync)
 }
+
+// errGrowHurried ends the prezero of a Grow (HurryGrow).
+var errGrowHurried = errors.New("storage: the grow does not wait for its prezero")
+
+// HurryGrow makes a Grow, also one that is under way, leave out the rest of its
+// prezero until it is called with false: the volume has no primary meanwhile,
+// and prezero takes as long as writing all that is new. The blocks that it
+// leaves are holes, as in a store without prezero: they read as zeros, and a
+// write to one takes its room on the disk then.
+func (s *WALStore) HurryGrow(hurry bool) { s.growHurried.Store(hurry) }
 
 // withNewChunks returns entries with those of the chunks a larger volume adds:
 // no write is recorded, and nothing is known about them, as in a new store.
@@ -131,4 +152,28 @@ func withNewChunks(entries []chunkLSNEntryV3, chunks uint64) []chunkLSNEntryV3 {
 		entries = append(entries, chunkLSNEntryV3{Unknown: true})
 	}
 	return entries
+}
+
+// ShowBlocks says that the volume has the first n blocks of the store: the
+// stores of its other replicas are smaller yet. Nobody writes above them before
+// a later call says so, and a rebuild leaves them out.
+func (s *WALStore) ShowBlocks(n uint32) { s.shownBlocks.Store(n) }
+
+// VolumeBlocks is how many blocks the volume has: those of the store, or fewer
+// (ShowBlocks).
+func (s *WALStore) VolumeBlocks() uint32 {
+	have := s.NumBlocks()
+	if n := s.shownBlocks.Load(); n != 0 {
+		return min(n, have)
+	}
+	return have
+}
+
+// VolumeBlocks is how many blocks the volume in store has: what its hosts see
+// and what a rebuild sends.
+func VolumeBlocks(store LogicalStorage) uint32 {
+	if s, ok := store.(interface{ VolumeBlocks() uint32 }); ok {
+		return s.VolumeBlocks()
+	}
+	return store.NumBlocks()
 }

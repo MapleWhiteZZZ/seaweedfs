@@ -98,7 +98,7 @@ func (r IOResult) AsError() *StatusError {
 type IOHandler struct {
 	backend      frontend.Backend
 	blockSize    uint32
-	volumeSize   uint64
+	volumeSize   func() uint64
 	ana          ANAProvider
 	metadataOnly bool
 	// nsid is the single namespace ID this handler serves. T2
@@ -123,6 +123,9 @@ type HandlerConfig struct {
 	// MetadataOnly serves admin/Identify/ANA discovery on a standby path but
 	// rejects all namespace data commands before touching Backend.
 	MetadataOnly bool
+	// SizeNow, when set, is asked for the size in bytes with every command,
+	// instead of VolumeSize: a volume can get larger while it is in use.
+	SizeNow func() uint64
 }
 
 // NewIOHandler builds a handler. Backend MUST be non-nil.
@@ -138,6 +141,10 @@ func NewIOHandler(cfg HandlerConfig) *IOHandler {
 	if vs == 0 {
 		vs = DefaultVolumeBlocks * uint64(bs)
 	}
+	size := cfg.SizeNow
+	if size == nil {
+		size = func() uint64 { return vs }
+	}
 	nsid := cfg.NSID
 	if nsid == 0 {
 		nsid = 1
@@ -145,7 +152,7 @@ func NewIOHandler(cfg HandlerConfig) *IOHandler {
 	return &IOHandler{
 		backend:      cfg.Backend,
 		blockSize:    bs,
-		volumeSize:   vs,
+		volumeSize:   size,
 		ana:          cfg.ANA,
 		metadataOnly: cfg.MetadataOnly,
 		nsid:         nsid,
@@ -156,7 +163,7 @@ func NewIOHandler(cfg HandlerConfig) *IOHandler {
 func (h *IOHandler) BlockSize() uint32 { return h.blockSize }
 
 // VolumeSize exposes the volume size in bytes.
-func (h *IOHandler) VolumeSize() uint64 { return h.volumeSize }
+func (h *IOHandler) VolumeSize() uint64 { return h.volumeSize() }
 
 // NSID exposes the namespace this handler serves.
 func (h *IOHandler) NSID() uint32 { return h.nsid }
@@ -264,7 +271,7 @@ func (h *IOHandler) read(ctx context.Context, cmd IOCommand) IOResult {
 		// Fail closed.
 		return IOResult{SCT: SCTGeneric, SC: SCInvalidField, Reason: "NLB=0"}
 	}
-	totalBlocks := h.volumeSize / uint64(h.blockSize)
+	totalBlocks := h.volumeSize() / uint64(h.blockSize)
 	if cmd.SLBA >= totalBlocks || cmd.SLBA+uint64(cmd.NLB) > totalBlocks {
 		return IOResult{SCT: SCTGeneric, SC: SCLBAOutOfRange, Reason: "read LBA out of range"}
 	}
@@ -283,7 +290,7 @@ func (h *IOHandler) write(ctx context.Context, cmd IOCommand) IOResult {
 	if cmd.NLB == 0 {
 		return IOResult{SCT: SCTGeneric, SC: SCInvalidField, Reason: "NLB=0"}
 	}
-	totalBlocks := h.volumeSize / uint64(h.blockSize)
+	totalBlocks := h.volumeSize() / uint64(h.blockSize)
 	if cmd.SLBA >= totalBlocks || cmd.SLBA+uint64(cmd.NLB) > totalBlocks {
 		return IOResult{SCT: SCTGeneric, SC: SCLBAOutOfRange, Reason: "write LBA out of range"}
 	}
@@ -337,7 +344,7 @@ func (h *IOHandler) discard(ctx context.Context, cmd IOCommand) IOResult {
 	if len(cmd.Data)%discardRangeSize != 0 || len(cmd.Data) > maxDiscardRanges*discardRangeSize {
 		return IOResult{SCT: SCTGeneric, SC: SCInvalidField, Reason: "bad range list of a discard"}
 	}
-	totalBlocks, bs := h.volumeSize/uint64(h.blockSize), uint64(h.blockSize)
+	totalBlocks, bs := h.volumeSize()/uint64(h.blockSize), uint64(h.blockSize)
 	var ranges []frontend.ByteRange
 	var sum uint64
 	for d := cmd.Data; len(d) > 0; d = d[discardRangeSize:] {

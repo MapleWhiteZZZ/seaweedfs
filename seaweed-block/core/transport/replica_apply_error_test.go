@@ -4,12 +4,14 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/storage"
+	"github.com/seaweedfs/seaweed-block/internal/testutil/waits"
 )
 
 // failingApplyStore refuses ApplyEntry for one LSN, the way walstore does when
@@ -116,6 +118,67 @@ func TestReplicaApplyFailureStopsBarrierAtTheGap(t *testing.T) {
 	}
 	if got := store.applyCalls(); len(got) != 2 || got[0] != 1 || got[1] != 2 {
 		t.Fatalf("ApplyEntry calls %v, want [1 2]: LSN 3 must never reach the store after the failed LSN 2", got)
+	}
+}
+
+// A replica whose store is smaller than the volume stops at the first write
+// above its store: it closes the connection, applies nothing after that write
+// and never acknowledges it or a later one. Once its store is larger it goes on
+// from there.
+func TestAReplicaStopsAtAWriteAboveItsStore(t *testing.T) {
+	store, err := storage.CreateWALStore(filepath.Join(t.TempDir(), "store"), 8, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	l := waits.Listen(t)
+	addr := l.Addr().String()
+	_ = l.Close()
+	listener, err := NewReplicaListener(addr, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener.Serve()
+	t.Cleanup(listener.Stop)
+	lineage := RecoveryLineage{SessionID: 1, Epoch: 1, EndpointVersion: 1, TargetLSN: 1}
+	// ship sends entries from the LSN from on, one for each block, and returns
+	// what a barrier on the same connection acknowledges; 0: it was closed.
+	ship := func(from uint64, lbas ...uint32) uint64 {
+		t.Helper()
+		conn := g2Dial(t, addr)
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+		for i, lba := range lbas {
+			_ = WriteMsg(conn, MsgShipEntry, EncodeShipEntry(ShipEntry{Lineage: lineage, LBA: lba, LSN: from + uint64(i), Data: make([]byte, 4096)}))
+		}
+		_ = WriteMsg(conn, MsgBarrierReq, EncodeLineage(lineage))
+		msgType, payload, err := ReadMsg(conn)
+		if err != nil && closedByPeer(err) {
+			return 0
+		}
+		if err != nil || msgType != MsgBarrierResp {
+			t.Fatalf("barrier: type 0x%02x, %v", msgType, err)
+		}
+		resp, err := DecodeBarrierResp(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.AchievedLSN
+	}
+	if got := ship(1, 1, 8, 2); got != 0 {
+		t.Fatalf("a barrier after a write above the store acknowledged LSN %d", got)
+	}
+	if got := ship(0); got != 1 {
+		t.Fatalf("a new connection: LSN %d is acknowledged, want 1, the last one before that write", got)
+	}
+	if got := ship(3, 2); got != 0 {
+		t.Fatalf("a write after the one that is missing: a barrier acknowledged LSN %d", got)
+	}
+	if err := store.Grow(16); err != nil {
+		t.Fatal(err)
+	}
+	if got := ship(2, 8, 2); got != 3 {
+		t.Fatalf("with a larger store: LSN %d is acknowledged, want 3", got)
 	}
 }
 

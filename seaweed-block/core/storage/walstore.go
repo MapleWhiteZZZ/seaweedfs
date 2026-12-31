@@ -67,6 +67,8 @@ type WALStore struct {
 	// volumeBytes is sb.VolumeSize for a reader without the store's locks:
 	// Grow raises both, sb's under mu and installMu.
 	volumeBytes atomic.Uint64
+	shownBlocks atomic.Uint32 // ShowBlocks; 0: all of them
+	growHurried atomic.Bool   // HurryGrow
 
 	dm        *dirtyMap
 	committer *GroupCommitter
@@ -1431,6 +1433,7 @@ func (s *WALStore) Close() (err error) {
 		phases.ChunkCloseNs = time.Since(start).Nanoseconds()
 	}
 
+	s.growHurried.Store(true) // a grow holds lifecycleMu for its whole prezero
 	lifecycleStart := time.Now()
 	s.lifecycleMu.Lock()
 	phases.LifecycleWaitNs = time.Since(lifecycleStart).Nanoseconds()
