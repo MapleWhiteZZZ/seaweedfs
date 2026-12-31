@@ -362,6 +362,7 @@ func TestG15e_BlockmasterLauncherTickRemovesManifestAfterVolumeDelete(t *testing
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("manifest still exists after delete or stat err=%v", err)
 	}
+	launcherEndsADeletedVolume(t, h, f)
 }
 
 func TestLifecycleLauncherKubernetesApplyTracksRenderedNamespaces(t *testing.T) {
