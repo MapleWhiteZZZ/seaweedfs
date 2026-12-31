@@ -164,3 +164,23 @@ func TestAnExistingVolumeGrowsToTheFlagsThatAreGiven(t *testing.T) {
 		}
 	}
 }
+
+// A volume gets larger while it is served unless its size is recorded remotely
+// (a chunk layer) or its frontend shows the size of its start.
+func TestTheSizeOfSomeVolumesIsFixedWhileTheyAreServed(t *testing.T) {
+	for _, c := range []struct {
+		f    flags
+		want bool
+	}{
+		{flags{durableImpl: "walstore", ublkDevice: -1}, true},
+		{flags{ublkDevice: -1, iscsiListen: "127.0.0.1:3260"}, true},
+		{flags{ublkDevice: -1, nvmeListen: "127.0.0.1:4420", nvmeTransport: "tcp"}, true},
+		{flags{ublkDevice: -1, nvmeListen: "127.0.0.1:4420", nvmeTransport: "rdma"}, false},
+		{flags{ublkDevice: 0}, false},
+		{flags{durableImpl: "walstore-chunk", ublkDevice: -1}, false},
+	} {
+		if got := sizeCanChange(c.f); got != c.want {
+			t.Errorf("%q, ublk device %d, NVMe %q %q: %v, want %v", c.f.durableImpl, c.f.ublkDevice, c.f.nvmeListen, c.f.nvmeTransport, got, c.want)
+		}
+	}
+}

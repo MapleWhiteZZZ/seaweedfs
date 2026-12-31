@@ -29,7 +29,7 @@ func TestSerialISCSIWriteKeepsLegacyBudget(t *testing.T) {
 	// four-second budget look longer than four seconds.
 	synctest.Test(t, func(t *testing.T) {
 		b := &serialBudgetBackend{}
-		h := &SCSIHandler{backend: b, blockSize: 4096, volumeSize: 4096}
+		h := &SCSIHandler{backend: b, blockSize: 4096, volumeSize: func() uint64 { return 4096 }}
 		start := time.Now()
 		r := h.doWrite(context.Background(), 0, 1, make([]byte, 4096), false)
 		if r.Status != StatusGood || !b.legacy || b.deadline.IsZero() || b.deadline.After(start.Add(4*time.Second)) {

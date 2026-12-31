@@ -100,7 +100,7 @@ func (r SCSIResult) AsError() *SCSIError {
 type SCSIHandler struct {
 	backend    frontend.Backend
 	blockSize  uint32
-	volumeSize uint64 // bytes
+	volumeSize func() uint64
 	vendorID   string // 8 bytes
 	productID  string // 16 bytes
 	serialNo   string
@@ -117,6 +117,9 @@ type HandlerConfig struct {
 	ProductID  string
 	SerialNo   string
 	ALUA       ALUAProvider
+	// SizeNow, when set, is asked for the size in bytes with every command,
+	// instead of VolumeSize: a volume can get larger while it is in use.
+	SizeNow func() uint64
 }
 
 // NewSCSIHandler constructs a handler. Backend MUST be non-nil.
@@ -131,6 +134,10 @@ func NewSCSIHandler(cfg HandlerConfig) *SCSIHandler {
 	vs := cfg.VolumeSize
 	if vs == 0 {
 		vs = DefaultVolumeBlocks * uint64(bs)
+	}
+	size := cfg.SizeNow
+	if size == nil {
+		size = func() uint64 { return vs }
 	}
 	vendor := cfg.VendorID
 	if vendor == "" {
@@ -150,7 +157,7 @@ func NewSCSIHandler(cfg HandlerConfig) *SCSIHandler {
 	return &SCSIHandler{
 		backend:    cfg.Backend,
 		blockSize:  bs,
-		volumeSize: vs,
+		volumeSize: size,
 		vendorID:   vendor,
 		productID:  product,
 		serialNo:   cfg.SerialNo,
@@ -163,7 +170,7 @@ func NewSCSIHandler(cfg HandlerConfig) *SCSIHandler {
 func (h *SCSIHandler) BlockSize() uint32 { return h.blockSize }
 
 // VolumeSize exposes the advertised volume size in bytes.
-func (h *SCSIHandler) VolumeSize() uint64 { return h.volumeSize }
+func (h *SCSIHandler) VolumeSize() uint64 { return h.volumeSize() }
 
 // HandleCommand dispatches a CDB to the matching op-handler.
 // The minimum op set for T2 L0 is declared above; every other
@@ -272,7 +279,7 @@ func (h *SCSIHandler) doRead(ctx context.Context, lba uint64, transferLen uint32
 	if transferLen == 0 {
 		return SCSIResult{Status: StatusGood}
 	}
-	totalBlocks := h.volumeSize / uint64(h.blockSize)
+	totalBlocks := h.volumeSize() / uint64(h.blockSize)
 	if lba >= totalBlocks || uint64(transferLen) > totalBlocks-lba {
 		return illegalRequest(ASCLBAOutOfRange, 0x00, "read LBA out of range")
 	}
@@ -299,7 +306,7 @@ func (h *SCSIHandler) doWrite(ctx context.Context, lba uint64, transferLen uint3
 	if transferLen == 0 {
 		return SCSIResult{Status: StatusGood}
 	}
-	totalBlocks := h.volumeSize / uint64(h.blockSize)
+	totalBlocks := h.volumeSize() / uint64(h.blockSize)
 	if lba >= totalBlocks || uint64(transferLen) > totalBlocks-lba {
 		log.Printf("iscsi: SCSI WRITE rejected (LBA out of range): lba=%d transferLen=%d totalBlocks=%d",
 			lba, transferLen, totalBlocks)
@@ -568,7 +575,7 @@ func serialFromVolumeID(volumeID string) string {
 }
 
 func (h *SCSIHandler) readCapacity10() SCSIResult {
-	totalBlocks := h.volumeSize / uint64(h.blockSize)
+	totalBlocks := h.volumeSize() / uint64(h.blockSize)
 	data := make([]byte, 8)
 	if totalBlocks > 0 {
 		// Returns LBA of last block, not count. If >2^32 blocks,
@@ -607,7 +614,7 @@ func (h *SCSIHandler) readCapacity16(cdb [16]byte) SCSIResult {
 	// allocLen=0, SPC-5 §6.6 says "no data shall be transferred"
 	// — we return an empty Good response in that case.
 	allocLen := binary.BigEndian.Uint32(cdb[10:14])
-	totalBlocks := h.volumeSize / uint64(h.blockSize)
+	totalBlocks := h.volumeSize() / uint64(h.blockSize)
 	data := make([]byte, 32)
 	if totalBlocks > 0 {
 		binary.BigEndian.PutUint64(data[0:8], totalBlocks-1)

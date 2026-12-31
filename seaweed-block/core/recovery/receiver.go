@@ -181,10 +181,12 @@ func (r *Receiver) Run() (achievedLSN uint64, err error) {
 				return 0, newFailure(FailureProtocol, PhaseRecvDispatch,
 					errors.New("duplicate SessionStart"))
 			}
-			// numBlocks is sent by primary so receiver sizes the bitmap
-			// matching primary's view; if the substrate disagrees, the
-			// session would silently mis-arbitrate, so we sanity-check.
-			if got := r.store.NumBlocks(); got != s.NumBlocks {
+			// numBlocks is how many blocks the volume has for the primary.
+			// It must have as many for this replica, or some would be
+			// left as they are here. Either store may have more: stores
+			// grow one at a time, before the volume does, and nothing was
+			// written above its last block.
+			if got := storage.VolumeBlocks(r.store); got != s.NumBlocks {
 				log.Printf("g7-debug: Receiver.Run numBlocks mismatch primary=%d local=%d", s.NumBlocks, got)
 				return 0, newFailure(FailureContract, PhaseRecvDispatch,
 					fmt.Errorf("numBlocks mismatch primary=%d local=%d", s.NumBlocks, got))

@@ -67,6 +67,7 @@ type WALStore struct {
 	// volumeBytes is sb.VolumeSize for a reader without the store's locks:
 	// Grow raises both, sb's under mu and installMu.
 	volumeBytes atomic.Uint64
+	shownBlocks atomic.Uint32 // ShowBlocks; 0: all of them
 
 	dm        *dirtyMap
 	committer *GroupCommitter
