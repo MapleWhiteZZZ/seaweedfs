@@ -754,6 +754,16 @@ func (s *services) SubscribeAssignments(req *control.SubscribeRequest, stream co
 	if s.host.attest != nil {
 		storesChanged = s.host.attest.watch(req.VolumeId)
 	}
+	// send holds back a primary's own fact that names too few replicas. The
+	// report of a replica that it leaves out sends it again.
+	send := func(fact *control.AssignmentFact) error {
+		if storesChanged != nil && fact.ReplicaId == req.ReplicaId && s.namesTooFew(fact) {
+			fmt.Printf("services: volume %s: the assignment of its primary %s names %d other replicas, too few for %s; waiting for another replica to report\n",
+				fact.VolumeId, fact.ReplicaId, len(fact.Peers), fact.AckProfile)
+			return nil
+		}
+		return stream.Send(fact)
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -761,7 +771,7 @@ func (s *services) SubscribeAssignments(req *control.SubscribeRequest, stream co
 		case <-storesChanged:
 			storesChanged = s.host.attest.watch(req.VolumeId)
 			if current != nil {
-				if err := stream.Send(current()); err != nil {
+				if err := send(current()); err != nil {
 					return err
 				}
 			}
@@ -800,8 +810,7 @@ func (s *services) SubscribeAssignments(req *control.SubscribeRequest, stream co
 			lastEV = info.EndpointVersion
 			current = func() *control.AssignmentFact { return s.assignmentFact(info) }
 			sentAny = true
-			fact := s.assignmentFact(info)
-			if err := stream.Send(fact); err != nil {
+			if err := send(current()); err != nil {
 				return err
 			}
 		}
@@ -1351,6 +1360,22 @@ func (s *services) assignmentFact(info adapter.AssignmentInfo) *control.Assignme
 		fact.ReplicaStoresAwaited, fact.ReplicaStoresInitial = uint32(waiting), uint32(initial)
 	}
 	return fact
+}
+
+// namesTooFew reports whether a primary that adopts fact would acknowledge a
+// write under a sync profile that too few replicas have. It counts itself and
+// the replicas that the fact names (replication.waitForSyncAcks), and
+// resolvePeers leaves out those that have not reported. With none named, one
+// of one is a majority: the primary would acknowledge alone.
+func (s *services) namesTooFew(fact *control.AssignmentFact) bool {
+	named, replicas := 1+len(fact.Peers), len(s.host.replicaSlotsFor(fact.VolumeId))
+	switch fact.AckProfile {
+	case "sync_quorum": // it waits for named/2+1
+		return named/2 < replicas/2
+	case "sync_all": // it waits for all that are named
+		return named < replicas
+	}
+	return false
 }
 
 // deleteHolderEvidence reads vol's HEAD with the configured reader, bounded

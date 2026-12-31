@@ -13,10 +13,9 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/rpc/control"
 )
 
-// lineOf subscribes replica on server to vol-rf3. Each call of the result
-// receives its next assignment, written as "<primary>@<epoch>/<endpoint
-// version> <peer>...", which must be want.
-func lineOf(t *testing.T, h *Host, replica, server string) func(want string) {
+// linesOf subscribes replica on server to vol-rf3 and passes its assignments
+// on, each written as "<primary>@<epoch>/<endpoint version> <peer>...".
+func linesOf(t *testing.T, h *Host, replica, server string) <-chan string {
 	t.Helper()
 	conn, err := grpc.NewClient(h.Addr(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
@@ -28,17 +27,34 @@ func lineOf(t *testing.T, h *Host, replica, server string) func(want string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	lines := make(chan string, 16)
+	go func() {
+		defer close(lines)
+		for {
+			fact, err := stream.Recv()
+			if err != nil {
+				return
+			}
+			line := fmt.Sprintf("%s@%d/%d", fact.ReplicaId, fact.Epoch, fact.EndpointVersion)
+			for _, p := range fact.Peers {
+				line += " " + p.ReplicaId
+			}
+			lines <- line
+		}
+	}()
+	return lines
+}
+
+// lineOf is linesOf for a test that knows them: each call of the result
+// receives the next assignment, which must be want.
+func lineOf(t *testing.T, h *Host, replica, server string) func(want string) {
+	t.Helper()
+	lines := linesOf(t, h, replica, server)
 	return func(want string) {
 		t.Helper()
-		fact, err := stream.Recv()
-		if err != nil {
-			t.Fatalf("%s waits for the assignment %q: %v", replica, want, err)
-		}
-		got := fmt.Sprintf("%s@%d/%d", fact.ReplicaId, fact.Epoch, fact.EndpointVersion)
-		for _, p := range fact.Peers {
-			got += " " + p.ReplicaId
-		}
-		if got != want {
+		if got, ok := <-lines; !ok {
+			t.Fatalf("%s waits for the assignment %q: the stream ended", replica, want)
+		} else if got != want {
 			t.Fatalf("%s got the assignment %q, want %q", replica, got, want)
 		}
 	}
