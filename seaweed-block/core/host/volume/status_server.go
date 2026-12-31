@@ -61,6 +61,7 @@ type StatusServer struct {
 	mu              sync.Mutex
 	ln              net.Listener
 	srv             *http.Server
+	metricsSrv      *http.Server // nil without --metrics-listen
 	addr            string
 	recoveryEnabled bool // G5-5: gates /status/recovery; off by default
 	runtimeEnabled  bool
@@ -505,9 +506,12 @@ func (s *StatusServer) Close(ctx context.Context) error {
 		return err
 	}
 	s.mu.Lock()
-	srv := s.srv
-	s.srv = nil
+	srv, metrics := s.srv, s.metricsSrv
+	s.srv, s.metricsSrv = nil, nil
 	s.mu.Unlock()
+	if metrics != nil {
+		_ = metrics.Close()
+	}
 	if srv == nil {
 		return nil
 	}

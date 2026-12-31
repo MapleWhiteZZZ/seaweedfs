@@ -13,6 +13,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/internal/buildinfo"
 	"github.com/seaweedfs/seaweed-block/internal/promtext"
 	"github.com/seaweedfs/seaweed-block/internal/testutil/promtest"
+	"github.com/seaweedfs/seaweed-block/internal/testutil/waits"
 )
 
 func scrapeMaster(t *testing.T, h *Host) map[string]float64 {
@@ -168,4 +169,26 @@ func TestAScrapeDoesNotQueueBehindAnother(t *testing.T) {
 		t.Errorf("while another scrape waits: %d", w.Code)
 	}
 	scrapeMaster(t, h)
+}
+
+// Other hosts may ask the metrics listener, and get nothing but the metrics.
+func TestTheMetricsListenerTellsNothingElse(t *testing.T) {
+	h := newTestMaster(t, "")
+	ln := waits.Listen(t)
+	h.ServeMetrics(ln)
+	for path, want := range map[string]int{"/metrics": http.StatusOK, "/status/workspace-lease": http.StatusNotFound} {
+		a, err := http.Get("http://" + ln.Addr().String() + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = a.Body.Close()
+		if a.StatusCode != want {
+			t.Errorf("GET %s: %d, want %d", path, a.StatusCode, want)
+		}
+	}
+	closeTestMaster(t, h)
+	if a, err := http.Get("http://" + ln.Addr().String() + "/metrics"); err == nil {
+		_ = a.Body.Close()
+		t.Error("the metrics listener outlives the master")
+	}
 }

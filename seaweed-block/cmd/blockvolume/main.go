@@ -77,6 +77,7 @@ type flags struct {
 	// addr on the ready line so the test harness can discover it.
 	enableT1Readiness bool
 	statusAddr        string
+	metricsListen     string
 	// statusRecovery — opt-in: enable /status/recovery?volume=v1
 	// endpoint exposing engine.ReplicaProjection (Mode/R/S/H/Decision).
 	// Default off; production binaries do NOT enable. Used by hardware
@@ -293,6 +294,7 @@ func parseFlagsWithOutput(args []string, readFile func(string) ([]byte, error), 
 	fs.BoolVar(&f.printReadyLine, "t0-print-ready", false, "internal test-only: emit one structured JSON line on stdout on first assignment")
 	fs.BoolVar(&f.enableT1Readiness, "t1-readiness", false, "enable readiness bridge (HealthyPathExecutor) so adapter projection reaches Healthy")
 	fs.StringVar(&f.statusAddr, "status-addr", "", "address for the status HTTP endpoint (e.g. 127.0.0.1:0); empty disables")
+	fs.StringVar(&f.metricsListen, "metrics-listen", "", "address for GET /metrics alone, which other hosts may reach (e.g. :9403): no authentication; needs --status-addr; empty = off")
 	fs.StringVar(&f.cpuProfileDir, "cpu-profile-dir", os.Getenv(cpuProfileEnv), "diagnostics: an existing directory; SIGUSR1 then toggles a CPU profile written there (default $"+cpuProfileEnv+"; empty disables)")
 	fs.BoolVar(&f.statusRecovery, "status-recovery", false, "expose /status/recovery?volume=<id> with engine.ReplicaProjection (Mode/R/S/H/RecoveryDecision); off by default; loopback-only; intended for hardware test orchestration")
 	fs.BoolVar(&f.allowExternalStatusBind, "allow-external-status-bind", false, "allow the unauthenticated status endpoint to bind and serve non-loopback addresses; intended only for explicit Kubernetes node-loss gates")
@@ -470,6 +472,9 @@ func parseFlagsWithOutput(args []string, readFile func(string) ([]byte, error), 
 	}
 	if f.workspaceLease && (f.durableRoot == "" || f.durableImpl != "walstore-chunk") {
 		return f, fmt.Errorf("--workspace-lease requires --durable-root and --durable-impl=walstore-chunk")
+	}
+	if f.metricsListen != "" && f.statusAddr == "" {
+		return f, errors.New("--metrics-listen needs --status-addr")
 	}
 	if err := validateChunkFlags(f); err != nil {
 		return f, err
@@ -895,6 +900,13 @@ func runVolume(f flags, exits *processExit) int {
 			Phase:      "status-listening",
 			StatusAddr: bound,
 		})
+		if f.metricsListen != "" {
+			if ln, err := net.Listen("tcp", f.metricsListen); err != nil {
+				log.Printf("blockvolume: --metrics-listen: %v; the volume serves without it", err)
+			} else {
+				status.ServeMetrics(ln)
+			}
+		}
 	}
 
 	// T3b: pick Provider per --durable-root flag. When the flag is

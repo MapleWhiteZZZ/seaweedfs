@@ -1,6 +1,7 @@
 package master
 
 import (
+	"net"
 	"net/http"
 	"sync"
 	"time"
@@ -55,6 +56,10 @@ func assignmentCause(ask authority.AssignmentAsk) string {
 	}
 	return "failover"
 }
+
+// ServeMetrics answers GET /metrics, and nothing else, on ln until Close. Other
+// hosts may reach ln, unlike the status listener.
+func (h *Host) ServeMetrics(ln net.Listener) { h.metricsHTTP = promtext.Serve(ln, h.handleMetrics) }
 
 // handleMetrics answers GET /metrics from the evidence that the status of the
 // cluster is made of. That evidence takes locks which the master holds while it

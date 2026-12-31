@@ -15,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/storage/memorywal"
 	"github.com/seaweedfs/seaweed-block/internal/promtext"
 	"github.com/seaweedfs/seaweed-block/internal/testutil/promtest"
+	"github.com/seaweedfs/seaweed-block/internal/testutil/waits"
 )
 
 // openVolumeSource is a provider with one open volume whose locks are held: a
@@ -97,6 +98,43 @@ func TestMetricsTellTheIOOfTheVolume(t *testing.T) {
 	}
 	if named := scrape(t, s, "/metrics?volume=v1"); len(named) != len(got) {
 		t.Errorf("%d lines with the volume named, %d without", len(named), len(got))
+	}
+}
+
+// Other hosts may ask the metrics listener, and get nothing but the metrics.
+func TestOnlyTheMetricsAreForOtherHosts(t *testing.T) {
+	s := NewStatusServer(NewAdapterProjectionView(stubProjector{p: engine.ReplicaProjection{Mode: engine.ModeHealthy, Epoch: 1, EndpointVersion: 1}}, "v1", "r1", stubProbe{}))
+	ln := waits.Listen(t)
+	s.ServeMetrics(ln)
+	r := httptest.NewRequest("GET", "/metrics", nil)
+	r.RemoteAddr = "192.0.2.1:9000"
+	for name, c := range map[string]struct {
+		ask  http.HandlerFunc
+		want int
+	}{"status listener": {s.handleMetrics, http.StatusForbidden}, "metrics listener": {s.metricsSrv.Handler.ServeHTTP, http.StatusOK}} {
+		w := httptest.NewRecorder()
+		c.ask(w, r)
+		if w.Code != c.want {
+			t.Errorf("another host asks the %s: %d, want %d", name, w.Code, c.want)
+		}
+	}
+
+	for path, want := range map[string]int{"/metrics": http.StatusOK, "/metrics?volume=v2": http.StatusNotFound, "/status?volume=v1": http.StatusNotFound} {
+		a, err := http.Get("http://" + ln.Addr().String() + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = a.Body.Close()
+		if a.StatusCode != want {
+			t.Errorf("GET %s on the metrics listener: %d, want %d", path, a.StatusCode, want)
+		}
+	}
+	if err := s.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if a, err := http.Get("http://" + ln.Addr().String() + "/metrics"); err == nil {
+		_ = a.Body.Close()
+		t.Error("the metrics listener outlives the status server")
 	}
 }
 
