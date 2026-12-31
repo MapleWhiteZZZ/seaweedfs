@@ -103,9 +103,10 @@ func configuredAllocationMode() (string, error) {
 // prezeroSync syncs one prezero slice; tests replace it to order or fail it.
 var prezeroSync = func(f *os.File) error { return f.Sync() }
 
-// Only newly-created files reach this hook; existing bytes are never rewritten.
+// Only newly-created files reach this hook, and the part that Grow adds to one;
+// existing bytes are never rewritten: from is where the new ones start.
 // Each synced slice is reported to progress (nil: not reported).
-func prezeroNewStore(f *os.File, size int64, progress *recoveryReporter) error {
+func prezeroNewStore(f *os.File, from, size int64, progress *recoveryReporter) error {
 	mode, err := configuredAllocationMode()
 	if err != nil {
 		return err
@@ -116,10 +117,10 @@ func prezeroNewStore(f *os.File, size int64, progress *recoveryReporter) error {
 	zero := make([]byte, 1<<20)
 	// Allocation/size/extent metadata must be fully durable before the check:
 	// every slice is synced, the last one included.
-	err = syncedSlices(uint64(size), func(base, n uint64) error {
+	err = syncedSlices(uint64(size-from), func(base, n uint64) error {
 		for off := uint64(0); off < n; {
 			b := zero[:min(uint64(len(zero)), n-off)]
-			w, err := f.WriteAt(b, int64(base+off))
+			w, err := f.WriteAt(b, from+int64(base+off))
 			if err != nil {
 				return fmt.Errorf("storage: prezero: %w", err)
 			}

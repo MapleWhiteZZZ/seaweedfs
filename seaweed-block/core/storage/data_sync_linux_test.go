@@ -45,6 +45,28 @@ func TestPrezeroCreatesInitializedVolume(t *testing.T) {
 	}
 }
 
+// A grow initializes what it adds, and writes nothing over what was there.
+func TestPrezeroInitializesWhatAGrowAdds(t *testing.T) {
+	t.Setenv("SWBLOCK_ALLOCATION", "")
+	t.Setenv("SWBLOCK_PREZERO", "1")
+	s, path := newStoreToGrow(t)
+	mustWriteSynced(t, s, growFrom-1, 0xa9)
+	mustFlush(t, s)
+	mustGrow(t, s, growTo)
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := verifyInitializedFile(f); err != nil {
+		t.Fatalf("the longer file has holes or unwritten extents: %v", err)
+	}
+	mustHold(t, s, map[uint32]byte{growFrom - 1: 0xa9})
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestInitializedFileRejectsSparseAndUnwritten(t *testing.T) {
 	f, e := os.CreateTemp(t.TempDir(), "volume")
 	if e != nil {
