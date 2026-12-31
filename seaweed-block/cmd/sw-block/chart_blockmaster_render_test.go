@@ -184,6 +184,7 @@ func renderChartText(t *testing.T, name string, edit func(values map[string]any)
 		"Values":  values,
 		"Release": map[string]any{"Name": "sw-block", "Namespace": "sw", "Service": "Helm", "IsInstall": running == nil, "IsUpgrade": running != nil},
 		"Chart":   map[string]any{"Name": meta["name"], "Version": meta["version"], "AppVersion": meta["appVersion"]},
+		"Files":   chartFiles(chart),
 	}
 	if err := tp.ExecuteTemplate(&out, name, data); err != nil {
 		var f *templateFail
@@ -193,6 +194,14 @@ func renderChartText(t *testing.T, name string, edit func(values map[string]any)
 		t.Fatalf("render %s: %v", name, err)
 	}
 	return out.String(), ""
+}
+
+// chartFiles is Helm's .Files of the chart in this directory.
+type chartFiles string
+
+func (dir chartFiles) Get(name string) (string, error) {
+	b, err := os.ReadFile(filepath.Join(string(dir), filepath.FromSlash(name)))
+	return string(b), err
 }
 
 // blockmaster uses the host network and, with a state path, is pinned to one

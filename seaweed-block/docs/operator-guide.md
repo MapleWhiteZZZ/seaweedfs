@@ -722,8 +722,13 @@ with the process. A scrape is answered also while the disk or a replica is stuck
 The status listener is on loopback. For a Prometheus on another host, give `blockvolume` and `blockmaster`
 `--metrics-listen=ADDRESS:PORT` too. That listener answers `GET /metrics` and nothing else, to everyone who can reach
 it, without authentication or TLS: take an address of the management network. With the systemd units it goes into
-`SWB_VOLUME_EXTRA_ARGS` and `SWB_MASTER_EXTRA_ARGS`. If the address cannot be taken, the process logs it and works
-without the listener.
+`SWB_VOLUME_EXTRA_ARGS` and `SWB_MASTER_EXTRA_ARGS`; the Helm chart sets it with
+[`metrics.enabled`](../charts/seaweed-block/README.md#metrics-and-alerts). If the address cannot be taken, the process
+logs it and works without the listener.
+
+Alerts on these metrics are in [`alerts.yaml`](../charts/seaweed-block/files/alerts.yaml), a rule file of Prometheus: a
+volume that nobody serves, that acknowledges no flush, whose requests hang or fail, or that lacks a replica; a server or
+`blockmaster` that is gone. Set the limit of the slow flushes by what your disks do.
 
 | Metric | Type | What it says |
 |---|---|---|

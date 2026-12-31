@@ -152,6 +152,24 @@ ports:
 nvme:
   maxH2CDataLength: 32768
 
+metrics:
+  # true: blockmaster and the volumes that are created from then on answer
+  # GET /metrics on the address of their node, without authentication or TLS, and
+  # their pods have the prometheus.io annotations. It needs images of this
+  # release or later. See docs/operator-guide.md, "Metrics".
+  enabled: false
+  blockmasterPort: 9336
+  # For the Prometheus operator, whose CRDs have to be installed. labels: what
+  # your Prometheus selects PodMonitors and PrometheusRules by.
+  podMonitor:
+    enabled: false
+    interval: 30s
+    labels: {}
+  # The rules in files/alerts.yaml.
+  prometheusRule:
+    enabled: false
+    labels: {}
+
 # Initial block-capable nodes. D2 will add a generator that derives this from
 # `kubectl get nodes` so node names and InternalIPs are verified against the
 # live cluster.

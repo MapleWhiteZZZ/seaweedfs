@@ -2,11 +2,14 @@ package launcher
 
 import (
 	"errors"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/lifecycle"
+	"gopkg.in/yaml.v3"
 )
 
 func TestG15d_K8sRenderer_RendersBlockVolumeDeploymentArgs(t *testing.T) {
@@ -461,6 +464,40 @@ func TestG15d_K8sRenderer_CanOptIntoBlockVolumeStatusEndpoint(t *testing.T) {
 	}
 	if !strings.Contains(string(manifests[1].YAML), "--status-addr=127.0.0.1:23261") {
 		t.Fatalf("second manifest missing distinct status addr:\n%s", manifests[1].YAML)
+	}
+}
+
+func TestK8sRendererServesMetricsOnTheNodesAddress(t *testing.T) {
+	plan := sampleWorkloadPlan()
+	for i := range plan.Replicas { // the network of the hosts is not that of the nodes
+		plan.Replicas[i].DataAddr, plan.Replicas[i].CtrlAddr = "198.51.100.1:9201", "192.0.2.1:9101"
+	}
+	for _, on := range []bool{false, true} {
+		manifests, err := RenderBlockVolumeDeployments(plan, K8sRenderConfig{MasterAddr: "m:9333", OwnerReferenceToPVC: true, Metrics: on})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, port := range []string{"23260", "23261"} {
+			var d blockVolumeDeployment
+			if err := yaml.Unmarshal(manifests[i].YAML, &d); err != nil {
+				t.Fatal(err)
+			}
+			pod := d.Spec.Template
+			c := pod.Spec.Containers[0]
+			args := slices.Contains(c.Args, "--status-addr=127.0.0.1:"+port) && slices.Contains(c.Args, "--metrics-listen=192.0.2.1:"+port)
+			ports := len(c.Ports) == 1 && c.Ports[0].Name == "metrics" && strconv.Itoa(c.Ports[0].ContainerPort) == port
+			told := pod.Metadata.Annotations["prometheus.io/scrape"] == "true" && pod.Metadata.Annotations["prometheus.io/port"] == port
+			if args != on || ports != on || told != on {
+				t.Errorf("metrics %v: arguments %v, ports %v, annotations %v:\n%s", on, args, ports, told, manifests[i].YAML)
+			}
+			if pod.Metadata.Annotations[AnnotationPVCName] != "demo-pvc" || d.Metadata.Annotations["prometheus.io/scrape"] != "" {
+				t.Errorf("metrics %v: the pod has the annotations %v, its Deployment %v", on, pod.Metadata.Annotations, d.Metadata.Annotations)
+			}
+		}
+	}
+	plan.Replicas[0].CtrlAddr = "127.0.0.1:9101"
+	if _, err := RenderBlockVolumeDeployments(plan, K8sRenderConfig{MasterAddr: "m:9333", Metrics: true}); err == nil || !strings.Contains(err.Error(), "loopback") {
+		t.Errorf("a node that is on loopback only: %v", err)
 	}
 }
 

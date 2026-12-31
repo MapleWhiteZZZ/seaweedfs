@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"path"
+	"strconv"
 	"strings"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
@@ -31,6 +32,7 @@ type K8sRenderConfig struct {
 	ExternalISCSI                 bool
 	ExternalNVMe                  bool
 	ExternalStatus                bool
+	Metrics                       bool // with the status endpoint, GET /metrics on the node's address at its port
 	NVMeMaxH2CDataLength          uint32
 	ISCSICHAP                     CHAPSecretRef
 	// MasterTLSSecretPrefix, when set, gives every volume mutual TLS to
@@ -141,6 +143,13 @@ func RenderBlockVolumeDeployments(plan lifecycle.BlockVolumeWorkloadPlan, cfg K8
 			)
 			securityContext = &containerSecurityContext{RunAsUser: int64Ptr(0), Privileged: boolPtr(true)}
 		}
+		podAnnotations, ports := annotations, []containerPort(nil)
+		if cfg.Metrics {
+			podAnnotations, ports, err = scrapeTarget(plan, replica, annotations)
+			if err != nil {
+				return nil, err
+			}
+		}
 		deploy := blockVolumeDeployment{
 			APIVersion: "apps/v1",
 			Kind:       "Deployment",
@@ -163,7 +172,7 @@ func RenderBlockVolumeDeployments(plan lifecycle.BlockVolumeWorkloadPlan, cfg K8
 						"app":                            name,
 						"sw-block.seaweedfs.com/volume":  plan.VolumeID,
 						"sw-block.seaweedfs.com/replica": replica.ReplicaID,
-					}, Annotations: annotations},
+					}, Annotations: podAnnotations},
 					Spec: podSpec{
 						HostNetwork:    true,
 						DNSPolicy:      "ClusterFirstWithHostNet",
@@ -175,6 +184,7 @@ func RenderBlockVolumeDeployments(plan lifecycle.BlockVolumeWorkloadPlan, cfg K8
 							Command:         []string{"/usr/local/bin/blockvolume"},
 							Args:            args,
 							Env:             blockVolumeEnv(cfg),
+							Ports:           ports,
 							VolumeMounts:    volumeMounts,
 							SecurityContext: securityContext,
 						}},
@@ -296,7 +306,7 @@ func blockVolumeArgs(plan lifecycle.BlockVolumeWorkloadPlan, replica lifecycle.B
 			"--master-ca="+masterTLSMountPath+"/ca.crt",
 		)
 	}
-	if cfg.EnableStatus {
+	if cfg.EnableStatus || cfg.Metrics {
 		port, err := blockVolumeStatusPort(plan, replica)
 		if err != nil {
 			return nil, err
@@ -312,6 +322,13 @@ func blockVolumeArgs(plan lifecycle.BlockVolumeWorkloadPlan, replica lifecycle.B
 		args = append(args, fmt.Sprintf("--status-addr=%s:%d", statusHost, port))
 		if cfg.ExternalStatus {
 			args = append(args, "--allow-external-status-bind")
+		}
+		if cfg.Metrics {
+			host, err := hostFromAddr(replica.CtrlAddr)
+			if err != nil {
+				return nil, fmt.Errorf("launcher: metrics volume=%s replica=%s: %w", plan.VolumeID, replica.ReplicaID, err)
+			}
+			args = append(args, "--metrics-listen="+net.JoinHostPort(host, strconv.Itoa(port)))
 		}
 	}
 	switch plan.Protocol {
@@ -385,6 +402,21 @@ func isLocalhostOrLoopbackHost(host string) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+// scrapeTarget tells Prometheus where the pod of a replica answers GET /metrics:
+// in the annotations that many configurations of it go by, and in a port that a
+// PodMonitor can name.
+func scrapeTarget(plan lifecycle.BlockVolumeWorkloadPlan, replica lifecycle.BlockVolumeReplicaWorkload, annotations map[string]string) (map[string]string, []containerPort, error) {
+	port, err := blockVolumeStatusPort(plan, replica)
+	if err != nil {
+		return nil, nil, err
+	}
+	out := map[string]string{"prometheus.io/scrape": "true", "prometheus.io/port": strconv.Itoa(port)}
+	for k, v := range annotations {
+		out[k] = v
+	}
+	return out, []containerPort{{Name: "metrics", ContainerPort: port}}, nil
 }
 
 func replicaKubernetesNodeName(replica lifecycle.BlockVolumeReplicaWorkload) string {
@@ -574,8 +606,14 @@ type container struct {
 	Command         []string                  `yaml:"command,omitempty"`
 	Args            []string                  `yaml:"args"`
 	Env             []envVar                  `yaml:"env,omitempty"`
+	Ports           []containerPort           `yaml:"ports,omitempty"`
 	VolumeMounts    []volumeMount             `yaml:"volumeMounts,omitempty"`
 	SecurityContext *containerSecurityContext `yaml:"securityContext,omitempty"`
+}
+
+type containerPort struct {
+	Name          string `yaml:"name"`
+	ContainerPort int    `yaml:"containerPort"`
 }
 
 type containerSecurityContext struct {

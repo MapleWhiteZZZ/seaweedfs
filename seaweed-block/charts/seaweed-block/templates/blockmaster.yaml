@@ -61,6 +61,11 @@ spec:
       labels:
         app: sw-blockmaster
         {{- include "seaweed-block.labels" . | nindent 8 }}
+      {{- if .Values.metrics.enabled }}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ .Values.metrics.blockmasterPort | quote }}
+      {{- end }}
     spec:
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
@@ -148,10 +153,18 @@ spec:
             - "--frontend-publication-runtime-http"
             - "--frontend-publication-runtime-listen=0.0.0.0:{{ .Values.blockmaster.frontendPublicationRuntimePort }}"
             {{- end }}
+            {{- if .Values.metrics.enabled }}
+            - "--metrics-listen=:{{ .Values.metrics.blockmasterPort }}"
+            - "--launcher-metrics"
+            {{- end }}
             - "--expected-slots-per-volume={{ include "seaweed-block.expectedSlotsPerVolume" . }}"
           ports:
             - name: grpc
               containerPort: {{ .Values.blockmaster.listenPort }}
+            {{- if .Values.metrics.enabled }}
+            - name: metrics
+              containerPort: {{ .Values.metrics.blockmasterPort }}
+            {{- end }}
             {{- if .Values.blockmaster.frontendPublicationRuntimeHTTP }}
             - name: frontend-http
               containerPort: {{ .Values.blockmaster.frontendPublicationRuntimePort }}
