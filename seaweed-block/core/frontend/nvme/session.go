@@ -884,6 +884,7 @@ func (s *Session) enter(ctx context.Context, c *connect) (status uint16, result 
 		if ana := s.handler.ANAProvider(); ana != nil {
 			ctrl.tellANA(ana)
 		}
+		ctrl.tellSize(s.handler.VolumeSize())
 	}
 	s.connected.Store(true)
 	if s.target != nil {
