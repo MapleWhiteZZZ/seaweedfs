@@ -363,6 +363,7 @@ func TestG15e_BlockmasterLauncherTickRemovesManifestAfterVolumeDelete(t *testing
 	if _, err := os.Stat(filepath.Join(outDir, "sw-blockvolume-pvc-c-r1.yaml")); err != nil {
 		t.Errorf("pvc-c has lost its manifest: %v", err)
 	}
+	launcherEndsADeletedVolume(t, h, f)
 }
 
 func TestLifecycleLauncherKubernetesApplyTracksRenderedNamespaces(t *testing.T) {
