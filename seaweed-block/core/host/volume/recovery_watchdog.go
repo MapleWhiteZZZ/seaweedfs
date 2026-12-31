@@ -54,6 +54,8 @@ import (
 //     primary-assigned replica reports that typed reason at once instead
 //     of waiting out the timeout. An unclassified failure reports nothing
 //     early; recovery_stalled still covers it.
+//   - io_error too when the local store of a replicated volume stops later,
+//     after a failed write or sync (StoreStopped), in either role.
 
 const (
 	// UnhealthyRecoveryStalled: no completed recovery, fence, create or
@@ -340,6 +342,12 @@ func (h *Host) unhealthyReason(fact engine.PromotionReadyFact, ready bool) strin
 	if h.rebuildRetainedBase() {
 		return UnhealthyRebuildRetainedBase
 	}
+	if why := h.StoreStopped(); why != "" {
+		h.storeStoppedLogged.Do(func() {
+			h.log.Printf("blockvolume: volume %s: %s; this replica serves nothing and cannot become the primary until the process starts again", h.cfg.VolumeID, why)
+		})
+		return UnhealthyIOError
+	}
 	if h.wd == nil {
 		return ""
 	}
@@ -427,4 +435,21 @@ func (h *Host) rebuildRetainedBase() bool {
 	// the refusal.
 	r, ok := f.(interface{ RebuildRetainedBase() string })
 	return ok && r.RebuildRetainedBase() != ""
+}
+
+// StoreStopped says why this replica of a replicated volume serves nothing and
+// cannot be made the primary: a write or a sync of its local store failed, and
+// the store takes nothing more in this process. "" while the store goes on, and
+// where no other replica takes over, a volume's only copy or best-effort: the
+// guest gets the error, and its reads go on.
+func (h *Host) StoreStopped() string {
+	s, ok := h.getReplication().(interface{ LocalStoreStopped() error })
+	if !ok {
+		return ""
+	}
+	err := s.LocalStoreStopped()
+	if err == nil || !h.selfHasPeers.Load() || canonicalAckProfile(h.cfg.AckProfile) == "best_effort" {
+		return ""
+	}
+	return "the local store stopped after a disk error: " + err.Error()
 }

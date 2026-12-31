@@ -1758,6 +1758,15 @@ func replicationDurationNanos(d time.Duration) uint64 {
 // when the store carries none).
 func (v *ReplicationVolume) LocalStoreID() storage.StoreID { return storage.StoreIDOf(v.store) }
 
+// LocalStoreStopped is the failed write or sync after which the local store
+// takes nothing more in this process (storage.WALStore.Stopped), or nil.
+func (v *ReplicationVolume) LocalStoreStopped() error {
+	if s, ok := v.store.(interface{ Stopped() error }); ok {
+		return s.Stopped()
+	}
+	return nil
+}
+
 // applyExpectedStoresLocked sets each kept peer's expected store from its
 // target, when the target names the peer's current lineage.
 func (v *ReplicationVolume) applyExpectedStoresLocked(targets []ReplicaTarget) {
