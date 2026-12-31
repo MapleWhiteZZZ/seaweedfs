@@ -121,7 +121,7 @@ func TestAddNodeMakesARecordThatWaitsThroughAFailover(t *testing.T) {
 		t.Fatal(err)
 	}
 	record := "-m node -T " + followedIQN + " -p 10.96.0.7:3260 "
-	if want := record + "--op=new\n" + record + "--op=update -n node.session.timeo.replacement_timeout -v 600\n"; string(raw) != want {
+	if want := record + "--op=new\n" + record + "--op=update -n node.startup -v manual\n" + record + "--op=update -n node.session.timeo.replacement_timeout -v 600\n"; string(raw) != want {
 		t.Errorf("iscsiadm ran with\n%s\nwant\n%s", strings.TrimSpace(string(raw)), want)
 	}
 }

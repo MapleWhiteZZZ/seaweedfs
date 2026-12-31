@@ -198,6 +198,11 @@ another replica becomes the primary, blockmaster changes the Service, the
 replaced one ends the connections of its hosts, and a host that connects to the
 address again goes on with the next primary, with its filesystem mounted.
 
+The CSI driver attaches the volume at this address. So when the machine of the
+primary is lost, a pod on another machine keeps running: its reads and writes
+wait until the volume has a new primary, for up to 10 minutes, and then go on.
+A pod on the lost machine has to be started on another one, as before.
+
 A host must not lose a write that had completed when it does that. So these
 volumes run with `--write-through`: a write completes once a quorum has it on
 disk, not only a flush. Writes that an application does not flush get slower.

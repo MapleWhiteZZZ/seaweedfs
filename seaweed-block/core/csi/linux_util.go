@@ -67,6 +67,9 @@ const followReplacementTimeout = "600"
 func (r *realISCSIUtil) AddNode(ctx context.Context, iqn, portal string) error {
 	for _, op := range [][]string{
 		{"--op=new"},
+		// iscsid.conf may say automatic: after a reboot the host would then log
+		// in by itself to a volume that another node uses now.
+		{"--op=update", "-n", "node.startup", "-v", "manual"},
 		{"--op=update", "-n", "node.session.timeo.replacement_timeout", "-v", followReplacementTimeout},
 	} {
 		cmd := exec.CommandContext(ctx, "iscsiadm", append([]string{"-m", "node", "-T", iqn, "-p", portal}, op...)...)

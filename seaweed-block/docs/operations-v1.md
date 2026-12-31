@@ -663,7 +663,9 @@ Reserved Stage 2 claim profile:
 **Withdrawn for replicated volumes in v1.1.4.** After an unplanned failover, a guest that continues on the promoted
 replica can silently lose writes it saw complete after its last flush: under `best_effort` always, under the sync
 modes a small in-flight window. Do not rely on mounted failover for unplanned loss: stop the workload and let the
-filesystem recover. The CSI driver refuses `--stage2-multipath` and skips `--nvme-reconnect-owner` for volumes whose
+filesystem recover. On Kubernetes, a volume with
+[an address of its own](../charts/seaweed-block/README.md#an-address-for-each-volume) does without this: it writes
+through, and its host goes on with the next primary over one path. The CSI driver refuses `--stage2-multipath` and skips `--nvme-reconnect-owner` for volumes whose
 `replicationFactor` is not 1; the chart refuses `stage2Multipath.enabled` and `csiNode.nvmeReconnect.enabled` with
 `storageClass.replicationFactor` above 1; `sw-block ops generate-helm-values` refuses `--stage2-multipath` with
 `--replication-factor` above 1. Do not build host multipath across a volume's replica targets by hand either: every

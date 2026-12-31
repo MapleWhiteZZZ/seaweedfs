@@ -595,8 +595,11 @@ acts. The limits, as they show on a running system:
   waits for no replica, so a replica whose connection dropped can keep showing `healthy` in the primary's status
   while it misses writes. `sync-quorum` waits for a majority. For what a
   failover can lose, see the [known issue](releases/replicated-volumes-preview.md#known-issue-up-to-v12x-a-failover-could-lose-flushed-writes).
-- **No path failover in the guest.** A guest on one target has no replica path to switch to. When an NVMe/TCP target
-  returns a stale-primary completion, it sets Do Not Retry (`--write-through`: it ends the connection, see above). No path failover in a standalone setup or any
+- **No path failover in the guest**, except on Kubernetes with the chart's `replication.volumeService`: a volume
+  that has [an address of its own](../charts/seaweed-block/README.md#an-address-for-each-volume) runs with
+  `--write-through`, and its mounted filesystem goes on with the next primary. Otherwise a guest on one target has
+  no replica path to switch to. When an NVMe/TCP target returns a stale-primary completion, it sets Do Not Retry
+  (`--write-through`: it ends the connection, see above). No path failover in a standalone setup or any other
   Kubernetes install: Stage 2 mounted failover (iSCSI ALUA/dm-multipath) is
   withdrawn for replicated volumes in v1.1.4, and the chart refuses it with a replication factor above 1
   ([v1.1.4 notes](releases/v1.1.4.md)). Do not configure host multipath across a volume's replica targets.
