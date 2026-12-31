@@ -210,8 +210,9 @@ type Host struct {
 	// next call's own volume (workspaceMu held).
 	bindingRetry    map[string]bool
 	events          *eventRing
-	assigned        assignments // for the metrics
-	scraping        sync.Mutex  // one scrape of the metrics at a time
+	assigned        assignments  // for the metrics
+	scraping        sync.Mutex   // one scrape of the metrics at a time
+	metricsHTTP     *http.Server // nil without --metrics-listen
 	promotionMu     sync.RWMutex
 	promotionProber PromotionEvidenceProvider
 	// fencePending: volume -> the epoch a fencing round fenced survivors at
@@ -718,6 +719,9 @@ func (h *Host) Close(ctx context.Context) error {
 	}
 	if h.frontendRuntimeHTTP != nil {
 		_ = h.frontendRuntimeHTTP.Shutdown(ctx)
+	}
+	if h.metricsHTTP != nil {
+		_ = h.metricsHTTP.Close()
 	}
 	var statusErr error
 	if h.statusHTTP != nil {

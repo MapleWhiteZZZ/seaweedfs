@@ -1,6 +1,7 @@
 package volume
 
 import (
+	"net"
 	"net/http"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend"
@@ -11,15 +12,25 @@ import (
 	"github.com/seaweedfs/seaweed-block/internal/promtext"
 )
 
-// handleMetrics answers GET /metrics with the numbers of this process's one
-// volume, in the text format of Prometheus. A volume parameter is not needed; one
-// that names another volume is refused. A scrape waits for no slow disk and no
-// slow replica: the numbers are atomic counters, or are left out of it
-// (ReplicationVolume.Health).
+// ServeMetrics answers GET /metrics, and nothing else, on ln until Close. Other
+// hosts may reach ln, unlike the status listener.
+func (s *StatusServer) ServeMetrics(ln net.Listener) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.metricsSrv = promtext.Serve(ln, s.answerMetrics)
+}
+
 func (s *StatusServer) handleMetrics(w http.ResponseWriter, r *http.Request) {
-	if !s.observerAllowed(w, r) {
-		return
+	if s.observerAllowed(w, r) {
+		s.answerMetrics(w, r)
 	}
+}
+
+// answerMetrics tells the numbers of this process's one volume, in the text
+// format of Prometheus. A volume parameter is not needed; one that names another
+// volume is refused. A scrape waits for no slow disk and no slow replica: the
+// numbers are atomic counters, or are left out of it (ReplicationVolume.Health).
+func (s *StatusServer) answerMetrics(w http.ResponseWriter, r *http.Request) {
 	p := s.view.Projection()
 	id := p.VolumeID
 	if asked := r.URL.Query().Get("volume"); asked != "" && asked != id {

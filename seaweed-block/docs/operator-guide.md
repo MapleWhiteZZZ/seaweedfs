@@ -716,9 +716,14 @@ and the volume does not serve. A monitor that only watches for failed units does
 ## Metrics
 
 `GET /metrics` on the status listener (`--status-addr`) answers in the text format of Prometheus. A `blockvolume`
-process serves one volume, so each process is one target; the label `volume` names the volume. The listener is on
-loopback, so what scrapes it runs on the same host. The counters start at 0 with the process. A scrape is answered also
-while the disk or a replica is stuck.
+process serves one volume, so each process is one target; the label `volume` names the volume. The counters start at 0
+with the process. A scrape is answered also while the disk or a replica is stuck.
+
+The status listener is on loopback. For a Prometheus on another host, give `blockvolume` and `blockmaster`
+`--metrics-listen=ADDRESS:PORT` too. That listener answers `GET /metrics` and nothing else, to everyone who can reach
+it, without authentication or TLS: take an address of the management network. With the systemd units it goes into
+`SWB_VOLUME_EXTRA_ARGS` and `SWB_MASTER_EXTRA_ARGS`. If the address cannot be taken, the process logs it and works
+without the listener.
 
 | Metric | Type | What it says |
 |---|---|---|
@@ -754,8 +759,9 @@ that comes while the set of replicas is being changed, for a few seconds when on
 
 ### Metrics of blockmaster
 
-`GET /metrics` on the `--status-listen` address of `blockmaster` (loopback; no listener without the flag) tells the
-state of every volume and server, also of a volume that no process serves.
+`GET /metrics` on the `--status-listen` address of `blockmaster` (loopback), or on its `--metrics-listen` address, tells
+the state of every volume and server, also of a volume that no process serves. Without these flags it has no such
+listener.
 
 | Metric | Type | What it says |
 |---|---|---|
