@@ -74,7 +74,7 @@ func PlanBlockVolumeWorkloads(volume VolumeRecord, placement PlacementIntent, no
 	out := BlockVolumeWorkloadPlan{
 		VolumeID:      volume.Spec.VolumeID,
 		LayoutID:      volume.Spec.LayoutID,
-		SizeBytes:     volume.Spec.SizeBytes,
+		SizeBytes:     volume.StoreBytes(),
 		Protocol:      protocol,
 		NVMeTransport: volume.Spec.FrontendTransport,
 		PVCName:       volume.Spec.PVCName,

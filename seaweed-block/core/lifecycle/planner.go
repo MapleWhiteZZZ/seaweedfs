@@ -44,7 +44,7 @@ type PlacementPlan struct {
 // pass the plan through a controller/publisher seam before any assignment can
 // exist.
 func PlanPlacement(volume VolumeRecord, nodes []NodeRegistration) PlacementPlan {
-	spec := volume.Spec
+	spec, size := volume.Spec, volume.StoreBytes()
 	plan := PlacementPlan{
 		VolumeID:  spec.VolumeID,
 		DesiredRF: spec.ReplicationFactor,
@@ -65,12 +65,12 @@ func PlanPlacement(volume VolumeRecord, nodes []NodeRegistration) PlacementPlan 
 		}
 		seenServers[node.ServerID] = true
 		if existing, ok := matchingReplica(spec.VolumeID, node.Replicas); ok {
-			if existing.SizeBytes != spec.SizeBytes {
+			if existing.SizeBytes != size {
 				plan.Conflicts = append(plan.Conflicts, PlacementConflict{
 					VolumeID: spec.VolumeID,
 					ServerID: node.ServerID,
 					Reason: fmt.Sprintf("existing replica %s size %d != desired %d",
-						existing.ReplicaID, existing.SizeBytes, spec.SizeBytes),
+						existing.ReplicaID, existing.SizeBytes, size),
 				})
 				continue
 			}
@@ -82,7 +82,7 @@ func PlanPlacement(volume VolumeRecord, nodes []NodeRegistration) PlacementPlan 
 			})
 			continue
 		}
-		if pool, ok := firstPoolWithCapacity(spec.SizeBytes, node.Pools); ok {
+		if pool, ok := firstPoolWithCapacity(size, node.Pools); ok {
 			plan.Candidates = append(plan.Candidates, PlacementCandidate{
 				VolumeID: spec.VolumeID,
 				ServerID: node.ServerID,

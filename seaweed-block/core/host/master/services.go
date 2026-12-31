@@ -282,7 +282,7 @@ func lifecycleVolumeResponse(rec lifecycle.VolumeRecord) (*control.CreateVolumeR
 	return &control.CreateVolumeResponse{
 		VolumeId:          rec.Spec.VolumeID,
 		LayoutId:          rec.Spec.LayoutID,
-		SizeBytes:         rec.Spec.SizeBytes,
+		SizeBytes:         rec.SizeBytes(),
 		BlockSize:         rec.Spec.BlockSize,
 		ChunkBytes:        rec.Spec.ChunkBytes,
 		StoreReady:        rec.StoreReady,
@@ -587,6 +587,7 @@ func (s *services) ReportHeartbeat(ctx context.Context, r *control.HeartbeatRepo
 	// whose own report is below the cluster's level, typed binary_too_old.
 	s.host.reads.noteHeartbeat(r.GetServerId(), r.GetSlots(), r.GetReadsLevel())
 	msg := heartbeatFromWire(r)
+	s.host.refuseSmallStores(msg.Slots)
 	if err := s.host.ingestHeartbeatRecordingHealth(msg); err != nil {
 		return nil, fmt.Errorf("ingest: %w", err)
 	}
@@ -1188,6 +1189,9 @@ func heartbeatFromWire(r *control.HeartbeatReport) authority.HeartbeatMessage {
 			Incarnation:     s.Incarnation,
 			UnhealthyReason: s.UnhealthyReason,
 			LocalRoleClaim:  authority.LocalRoleClaim(s.LocalRoleClaim),
+			StoreBytes:      s.StoreBytes,
+			ServedBytes:     s.ServedBytes,
+			GrowRefused:     s.GrowRefused,
 		})
 	}
 	return authority.HeartbeatMessage{
@@ -1334,6 +1338,11 @@ func (s *services) assignmentFact(info adapter.AssignmentInfo) *control.Assignme
 	if s.host.attest != nil {
 		waiting, initial := s.host.attest.awaited(info.VolumeID, s.host.replicaSlotsFor(info.VolumeID))
 		fact.ReplicaStoresAwaited, fact.ReplicaStoresInitial = uint32(waiting), uint32(initial)
+	}
+	if s.host.lifecycle != nil {
+		if rec, ok := s.host.lifecycle.Volumes.GetVolumeSnapshot(info.VolumeID); ok && rec.GrowToBytes != 0 {
+			fact.SizeBytes, fact.GrowToBytes = rec.SizeBytes(), rec.StoreBytes()
+		}
 	}
 	return fact
 }

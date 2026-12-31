@@ -64,6 +64,10 @@ type HeartbeatSlot struct {
 	// for the same VolumeID triggers
 	// ReasonConflictingPrimaryClaim at the builder.
 	LocalRoleClaim LocalRoleClaim
+	// StoreBytes, ServedBytes and GrowRefused: see SlotFact.
+	StoreBytes  uint64
+	ServedBytes uint64
+	GrowRefused string
 }
 
 // HeartbeatToObservation translates a V2-shaped heartbeat into
@@ -98,6 +102,9 @@ func HeartbeatToObservation(msg HeartbeatMessage) (Observation, error) {
 			Incarnation:     s.Incarnation,
 			UnhealthyReason: s.UnhealthyReason,
 			LocalRoleClaim:  s.LocalRoleClaim,
+			StoreBytes:      s.StoreBytes,
+			ServedBytes:     s.ServedBytes,
+			GrowRefused:     s.GrowRefused,
 		})
 	}
 

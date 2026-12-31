@@ -40,6 +40,7 @@ var masterRules = map[string]auth.Rule{
 	control.ClusterEvidenceService_WatchClusterEvents_FullMethodName: {Min: auth.RoleViewer},
 
 	control.LifecycleService_CreateVolume_FullMethodName:         {Min: auth.RoleOperator, Strict: true},
+	control.LifecycleService_ExpandVolume_FullMethodName:         {Min: auth.RoleOperator, Strict: true},
 	control.LifecycleService_DeleteVolume_FullMethodName:         {Min: auth.RoleAdmin, Strict: true},
 	control.LifecycleService_MarkVolumeDeleting_FullMethodName:   {Min: auth.RoleAdmin, Strict: true},
 	control.LifecycleService_AbortVolumeDeleting_FullMethodName:  {Min: auth.RoleAdmin, Strict: true},

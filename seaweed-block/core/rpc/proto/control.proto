@@ -97,6 +97,12 @@ service LifecycleService {
     rpc CreateVolume(CreateVolumeRequest) returns (CreateVolumeResponse);
     // Resolve the durable volume identity without creating or changing it.
     rpc GetVolume(GetLifecycleVolumeRequest) returns (CreateVolumeResponse);
+    // ExpandVolume makes a volume larger while it is served. Every replica
+    // makes its store that large first; the hosts are shown the new size only
+    // then. Success: the primary serves size_bytes. A volume that is that
+    // large already is answered with the size it has. Safe to repeat: a call
+    // that ends before the volume is larger is taken up by the next one.
+    rpc ExpandVolume(ExpandVolumeRequest) returns (ExpandVolumeResponse);
     rpc DeleteVolume(DeleteVolumeRequest) returns (DeleteVolumeResponse);
     // MarkVolumeDeleting admits a chunk volume delete: under the same locks
     // as every assignment, placement and binding write it refuses
@@ -759,4 +765,14 @@ message GetReplicaStoreResponse {
     // single-replica volume, whose local store is its only copy, and to the
     // line's primary of a replicated one.
     bool replicated = 4;
+}
+
+// ExpandVolume (LifecycleService) makes a volume larger while it is served.
+message ExpandVolumeRequest {
+    string volume_id = 1;
+    uint64 size_bytes = 2; // the size the volume shall have, not what to add
+}
+
+message ExpandVolumeResponse {
+    uint64 size_bytes = 1; // the size its primary serves
 }
