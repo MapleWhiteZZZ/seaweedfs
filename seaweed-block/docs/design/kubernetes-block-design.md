@@ -40,7 +40,7 @@ flowchart TB
     CRD["SwBlock* custom resources"]
   end
   subgraph CTRL["CSI controller Deployment"]
-    CC["csi-provisioner, csi-attacher, blockcsi controller"]
+    CC["csi-provisioner, csi-attacher, csi-resizer, blockcsi controller"]
   end
   OPS["operator controllers: sw-block ops (opt-in)"]
   BM["blockmaster, 1 replica: authority, launcher, evidence"]
@@ -70,7 +70,7 @@ flowchart TB
 |---|---|---|
 | blockmaster | one Deployment (`replicas: 1`, host network). The only component that mints epochs; it records volume intent, places replicas, publishes assignments, collects heartbeats and serves evidence. All its gRPC services share one listener (Helm port 9333). | `cmd/blockmaster`; `core/host/master/host.go`; services in `core/rpc/proto/control.proto` |
 | blockvolume | one Deployment per volume replica, created by blockmaster's launcher, pinned to a node by `kubernetes.io/hostname`. Not a chart workload. | `core/launcher/k8s_renderer.go` `RenderBlockVolumeDeployments`; `k8s_reconciler.go` `ReconcileBlockVolumeDeployments` |
-| CSI controller | Deployment: `blockcsi` with csi-provisioner and csi-attacher | `cmd/blockcsi/main.go` `run`; `core/csi/controller.go` |
+| CSI controller | Deployment: `blockcsi` with csi-provisioner, csi-attacher and csi-resizer | `cmd/blockcsi/main.go` `run`; `core/csi/controller.go` |
 | CSI node | privileged DaemonSet with node-driver-registrar; loads `iscsi_tcp`, `nvme_tcp`, `dm_multipath`, `scsi_dh_alua` | `core/csi/node.go` |
 | Custom resources | group `block.seaweedfs.com`, version `v1alpha1`: `SwBlockCluster`, `SwBlockVolume`, `SwBlockReplicaEligibility`, `SwBlockReplicaRebuild`, `SwBlockReplicaFailback`, `SwBlockFrontendPublication` | `charts/seaweed-block` |
 | Operator controllers | opt-in Deployments running `sw-block ops <name>` (§3) | `cmd/sw-block/main.go`; `core/ops` |
@@ -109,13 +109,14 @@ sequenceDiagram
 - **NodeStageVolume** (`NodeServer.NodeStageVolume`): `refreshPublishContext` asks blockmaster for the current target first, so a re-stage after failover finds the new primary. iSCSI (`stageISCSI`): discovery, optional CHAP from the node-stage secret, login on every portal, with multipath the dm device by IQN (`linux_util.go` `GetMultipathDeviceByIQN`), then `FormatAndMount`: a device without a filesystem gets one (ext4 by default) with the StorageClass's mkfs options, but only when its first 2 KiB read as zeros, otherwise the stage fails; for a claim that asks for xfs, an XFS that an `mkfs.xfs` did not finish is made again, when its superblock is marked in progress and has the right checksum (so not with `-m crc=0`); the mount gets the claim's mount options. NVMe (`stageNVMe`): `nvme connect` per address with the node's own host identity (`nodeNVMeHostIdentity`), wait up to 60 s, mount; NVMe uses kernel native multipath, no dm layer. After a successful stage the node reports `csi_reattach_observed` (`reportCSIReattachObserved`).
 - **NodeUnstageVolume** unmounts, then logs out or disconnects; after a plugin restart it uses the files written into the staging directory.
 - **NodePublishVolume** bind-mounts the staged path.
-- **NodeGetVolumeStats** answers with the bytes and inodes `statfs` reports of a published path; kubelet exports them as `kubelet_volume_stats_*`. Capabilities: `STAGE_UNSTAGE_VOLUME` and `GET_VOLUME_STATS`; `NodeGetInfo` reports topology key `topology.block.csi.seaweedfs.com/node` and 256 volumes per node.
+- **ControllerExpandVolume** and **NodeExpandVolume** (`volume_expansion.go`) make a volume larger while a pod uses it. The first calls `LifecycleService.ExpandVolume`, which returns when every replica has room for the new size and the primary shows it. The second makes the node read the size of the disk again, through sysfs, and runs `xfs_growfs` or `resize2fs`. A dm-multipath device is not read again while it is attached.
+- **NodeGetVolumeStats** answers with the bytes and inodes `statfs` reports of a published path; kubelet exports them as `kubelet_volume_stats_*`. Capabilities: `STAGE_UNSTAGE_VOLUME`, `GET_VOLUME_STATS` and `EXPAND_VOLUME`; `NodeGetInfo` reports topology key `topology.block.csi.seaweedfs.com/node` and 256 volumes per node.
 
 **Idempotency.** A repeated create with the same spec is a no-op; a different size, RF, protocol or transport is a conflict (`lifecycle.FileStore.CreateVolume`, `ErrVolumeConflict`). Stage onto a mounted path succeeds only for the same volume identity (`validateMountedStagingVolume`); a logged-in session with no staged identity fails closed; a failed mount or device lookup rolls back the login or connect; unstage with nothing mounted still succeeds.
 
 ## 3. Helm chart and operator controllers
 
-The chart is `charts/seaweed-block`. It deploys blockmaster (with `--launcher-kubernetes-apply`), the CSI controller and node, the `CSIDriver` (`attachRequired: true`), the CRDs, RBAC, a StorageClass (default name `sw-block-dynamic`, `allowVolumeExpansion: false`), and the operator controllers below. `sw-block ops generate-helm-values` writes a values file for a cluster.
+The chart is `charts/seaweed-block`. It deploys blockmaster (with `--launcher-kubernetes-apply`), the CSI controller and node, the `CSIDriver` (`attachRequired: true`), the CRDs, RBAC, a StorageClass (default name `sw-block-dynamic`, `allowVolumeExpansion: true`), and the operator controllers below. `sw-block ops generate-helm-values` writes a values file for a cluster.
 
 Key values: `blockNodes[]`; `ports.iscsiBase`, `ports.nvmeBase`, `ports.statusBase`; `network.externalISCSI` (requires `chap.enabled`), `network.externalNVMe`; `tls.masterSecret`, `tls.roleSecret`, `tls.clientSecret`, `tls.nodeSecretPrefix` (blockmaster runs with mutual TLS; `network.externalStatus` is refused); `stage2Multipath.enabled` (false); `restartPersistence.mode` (ephemeral by default) and `blockmaster.stateHostPath`; `replication.expectedSlotsPerVolume`, `replication.ackProfile`, `compat.launcherReplicationAckFlag` (false); `blockmaster.launcherStatus`.
 
@@ -279,7 +280,7 @@ The operation layer is read-only except for one mutation: the finalizer `block.s
 
 Status per feature is in [Kubernetes status](../kubernetes-status.md) and [what you should not expect yet](../kubernetes-status.md#what-you-should-not-expect-yet). Confirmed in the code at this revision:
 
-- **Not implemented:** snapshots, clones and restore (`VolumeContentSource` is not read), expansion (no `EXPAND_VOLUME`; the StorageClass sets `allowVolumeExpansion: false`), `ListVolumes`, `GetCapacity`. They fall through to the CSI "unimplemented" stubs.
+- **Not implemented:** snapshots, clones and restore (`VolumeContentSource` is not read), `ListVolumes`, `GetCapacity`. They fall through to the CSI "unimplemented" stubs.
 - **Access modes:** `ReadWriteOnce` only (`SINGLE_NODE_WRITER`); RWX and ROX are refused.
 - **Raw block volumes** are refused: create and stage answer InvalidArgument before anything is provisioned or attached.
 - **No topology-aware provisioning**, one RF per cluster on the failover path, and a single blockmaster (no master high availability).

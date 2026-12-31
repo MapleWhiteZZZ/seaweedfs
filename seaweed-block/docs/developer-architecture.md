@@ -243,7 +243,7 @@ Current alpha coverage:
 Non-claims:
 
 - no production-grade operator lifecycle yet
-- no snapshot/resize/clone support yet
+- no snapshot/clone support yet
 - no topology-aware scheduling yet
 - no failover-under-mounted-pod guarantee yet
 

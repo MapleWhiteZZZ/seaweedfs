@@ -371,15 +371,6 @@ func iscsiPortalHostPortForByPath(portal string) string {
 	return strings.ReplaceAll(portal, ":", "-")
 }
 
-func (r *realISCSIUtil) RescanDevice(ctx context.Context, iqn string) error {
-	cmd := exec.CommandContext(ctx, "iscsiadm", "-m", "node", "-T", iqn, "--rescan")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("iscsiadm rescan: %s: %w", string(out), err)
-	}
-	return nil
-}
-
 // realNVMeUtil reads the kernel's NVMe state under sysRoot ("/sys" when empty).
 // loadCore loads the nvme_core kernel module ("modprobe nvme_core" when nil).
 // nodeID is the CSI node ID that the node's NVMe host identity comes from.
