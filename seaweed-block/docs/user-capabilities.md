@@ -82,6 +82,21 @@ mountOptions: [noatime]
   take effect at the first attach after the upgrade, and an option that the file
   system does not know fails that attach.
 
+A claim gets larger when its request does. Its pod goes on:
+
+```bash
+kubectl patch pvc data -p '{"spec":{"resources":{"requests":{"storage":"20Gi"}}}}'
+kubectl get pvc data -w    # CAPACITY changes when the file system has the new size
+```
+
+- Every replica gets the room first, then the volume and its file system, ext4
+  or XFS, get larger. `kubectl describe pvc` says what an expansion waits for,
+  such as a replica whose disk has no room left.
+- A claim that names a StorageClass with `allowVolumeExpansion: false` cannot
+  get larger. The field can be changed on an existing StorageClass.
+- blockmaster and every replica of the volume must run a release that can do
+  this. A volume does not get smaller.
+
 ### Multi-Volume Lab Path
 
 The gated lab path validates three RF=3 PVC-backed volumes at the same time:

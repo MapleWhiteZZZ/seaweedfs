@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -20,6 +21,16 @@ func (r *realMountUtil) MountedTarget(ctx context.Context, target string) (strin
 // device-mapper map every slave must give the same answer. Anything that
 // cannot be read or does not agree is an error.
 func mountedTarget(mountinfoPath, sysRoot, target string) (string, string, error) {
+	dev, _, err := deviceMountedAt(mountinfoPath, sysRoot, target)
+	if err != nil {
+		return "", "", err
+	}
+	return blockDeviceTarget(sysRoot, dev, 0)
+}
+
+// deviceMountedAt finds the one mount at target: the sysfs directory of its
+// block device, and the type of its filesystem.
+func deviceMountedAt(mountinfoPath, sysRoot, target string) (dev, filesystem string, err error) {
 	resolved, err := filepath.EvalSymlinks(target)
 	if err != nil {
 		return "", "", fmt.Errorf("resolve %s: %w", target, err)
@@ -33,16 +44,19 @@ func mountedTarget(mountinfoPath, sysRoot, target string) (string, string, error
 	for _, line := range strings.Split(string(mountinfo), "\n") {
 		if f := strings.Fields(line); len(f) > 4 && unescapeMountinfo(f[4]) == resolved {
 			numbers = append(numbers, f[2])
+			if i := slices.Index(f, "-"); i > 0 && i+1 < len(f) {
+				filesystem = f[i+1]
+			}
 		}
 	}
 	if len(numbers) != 1 {
 		return "", "", fmt.Errorf("%s has %d mounts, want exactly one", target, len(numbers))
 	}
-	dev, err := filepath.EvalSymlinks(filepath.Join(sysRoot, "dev", "block", numbers[0]))
+	dev, err = filepath.EvalSymlinks(filepath.Join(sysRoot, "dev", "block", numbers[0]))
 	if err != nil {
 		return "", "", fmt.Errorf("block device %s: %w", numbers[0], err)
 	}
-	return blockDeviceTarget(sysRoot, dev, 0)
+	return dev, filesystem, nil
 }
 
 func blockDeviceTarget(sysRoot, dev string, depth int) (string, string, error) {

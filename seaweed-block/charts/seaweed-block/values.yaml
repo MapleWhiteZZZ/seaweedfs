@@ -20,6 +20,7 @@ csiImage:
 sidecars:
   provisionerImage: registry.k8s.io/sig-storage/csi-provisioner:v5.2.0
   attacherImage: registry.k8s.io/sig-storage/csi-attacher:v4.8.1
+  resizerImage: registry.k8s.io/sig-storage/csi-resizer:v1.13.2
   nodeDriverRegistrarImage: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.13.0
 
 driver:
@@ -78,7 +79,7 @@ storageClass:
   name: sw-block-dynamic
   reclaimPolicy: Delete
   volumeBindingMode: Immediate
-  allowVolumeExpansion: false
+  allowVolumeExpansion: true
   replicationFactor: 1
   protocol: iscsi
   # tcp is the backward-compatible NVMe fabric. Set protocol=nvme and
