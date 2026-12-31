@@ -560,29 +560,53 @@ No resources found in kube-system namespace.
 iscsiadm: No active sessions.
 ```
 
-In this release a volume whose holder served it is not removed by the PVC delete. blockmaster refuses
-the delete while the holder has not released the volume (a Kubernetes holder has no lease to release),
-and the CSI delete answers `delete pending: blockmaster keeps the volume (the volume's holder has not released
-it; ...): <blockmaster's reason>` (FailedPrecondition; `kubectl describe pv` shows it). The PV stays.
-Where the volume's data is decides how long it stays:
+**Before you upgrade blockmaster, look for PVs whose delete is pending.** An older blockmaster (v1.2.2, for
+example) never deletes a volume that has served: the PV stays `Released`, and the volume keeps its replicas and
+its data. After the upgrade the next retry deletes it, within five minutes. List the PVs:
+
+```bash
+kubectl get pv -o custom-columns=NAME:.metadata.name,DRIVER:.spec.csi.driver,PHASE:.status.phase,RECLAIM:.spec.persistentVolumeReclaimPolicy
+```
+
+Every line with `block.csi.seaweedfs.com`, `Released` and `Delete` is such a volume. Keep one with:
+
+```bash
+kubectl patch pv <pv> -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
+```
+
+Do that before the upgrade. The first request to delete is final: after it `Retain` keeps the PV, but not the
+volume, and no other volume of its name is created. blockmaster deletes the generated Deployments, waits until
+their pods are gone and none of the replicas has reported for one and a half times the freshness window (45
+seconds), and then removes the volume from its records. The PV goes with the next retry of the provisioner,
+which can take up to five minutes. Until then `kubectl describe pv <pv>` names the replicas that the delete waits
+for, and why: `delete pending: blockmaster keeps the volume: its replicas have not all stopped yet: r2 on node-b (it has a Deployment)`.
+
+- `it has a Deployment`: `kubectl -n kube-system get deploy,pods -l sw-block.seaweedfs.com/volume=<volume>` shows
+  what is left of it. If it is not being deleted, the log of blockmaster says why it cannot do that.
+- `silent for 3s, not yet 30s`: the replica has no Deployment any more, and has reported, or blockmaster has only
+  just started.
+- If the node is lost, the delete waits for it: a replica that still runs there would write to addresses that
+  the next volume gets. When the node is back, the delete goes on by itself. If the machine never comes back,
+  make sure that it is switched off, and remove the node: `kubectl delete node <node>`.
+- If a pod was removed by force, its process may still run, and reports. Stop that `blockvolume` on the node.
+
+The delete does not remove the volume's data from the nodes. Where the data is decides how long it stays:
 
 - With the default restart persistence (`hostpath`, from v1.1.1), it is a directory
-  `<replica>/<volume>-<id>/` under the holder's host path, on the holder's node, and stays there.
+  `<replica>/<volume>-<id>/` under the host path of each replica, on that replica's node, and stays there.
   `restartPersistence.stateHostPath` is empty by default and the launcher derives the path, so read the
-  host path and node from the generated holder Deployment instead of assuming one:
+  host path and node of every replica from its generated Deployment, before you delete the PVC:
   `kubectl -n kube-system get deploy <holder> -o jsonpath='{.spec.template.spec.volumes[*].hostPath.path} {.spec.template.spec.nodeSelector}'`.
 - With the opt-in `ephemeral` restart persistence (`blockmaster.stateHostPath: ""`), the generated pod's state
   directory is an emptyDir: the data lives only as long as that pod. A container restart in the same pod keeps
   it; removing or replacing the pod (deleting the generated Deployment, a node drain, a reschedule) loses it.
 
-Before any manual cleanup of a node's data, check that the holder Deployment and its Pods are gone:
+Before any manual cleanup of a node's data, check that the volume's Deployments and their Pods are gone:
 `kubectl -n kube-system get deploy,pods -l app=sw-blockvolume` must succeed and list none of them.
 `helm uninstall` returning is not that check.
 
-Removing such a volume comes with v1.2.
-
 Run inventory again. Empty cluster is a valid result, unless a volume's delete is still pending (above): then
-its PV and data remain, whatever the inventory lists:
+its PV remains, whatever the inventory lists:
 
 ```text
 inventory_status: ok
