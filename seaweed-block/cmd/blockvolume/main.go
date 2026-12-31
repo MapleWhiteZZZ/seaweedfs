@@ -1588,6 +1588,8 @@ func runVolume(f flags, exits *processExit) int {
 				Addr:     iscsiAddr,
 				Iqn:      f.iscsiIQN,
 				Lun:      uint32(f.iscsiLUN),
+
+				WriteThrough: f.writeThrough && f.replicationAck != "best-effort",
 			})
 			h.SetFrontendTargets(frontendTargets)
 		}
@@ -1709,6 +1711,9 @@ func runVolume(f flags, exits *processExit) int {
 					Addr:      nvmeAddr,
 					Nqn:       f.nvmeSubsysNQN,
 					Nsid:      uint32(f.nvmeNS),
+					// The kernel serves NVMe/RDMA: this process cannot end its
+					// connections when the replica stops being the primary.
+					WriteThrough: f.writeThrough && f.replicationAck != "best-effort" && f.nvmeTransport == "tcp",
 				})
 				h.SetFrontendTargets(frontendTargets)
 			}

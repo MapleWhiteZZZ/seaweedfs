@@ -189,6 +189,31 @@ Before using it, check that `helm template` renders
 arguments, and after install that the generated blockvolume Deployments run
 with `--replication-ack=sync-quorum`.
 
+### An Address for Each Volume
+
+`replication.volumeService: true` gives each new volume an address that does not
+change: the Service `sw-blockvolume-<volume>` in the namespace of the release,
+port 4420 for NVMe/TCP or 3260 for iSCSI. It leads to the current primary. When
+another replica becomes the primary, blockmaster changes the Service, the
+replaced one ends the connections of its hosts, and a host that connects to the
+address again goes on with the next primary, with its filesystem mounted.
+
+A host must not lose a write that had completed when it does that. So these
+volumes run with `--write-through`: a write completes once a quorum has it on
+disk, not only a flush. Writes that an application does not flush get slower.
+
+```yaml
+replication:
+  ackProfile: sync-quorum
+  volumeService: true
+```
+
+The chart refuses it with `ackProfile: best-effort`, and without
+`network.externalNVMe` or `network.externalISCSI`: the address has to lead to a
+frontend on another node. A volume that exists already keeps its Deployments,
+and has no address of its own. blockmaster gets the right to change Services and
+EndpointSlices in the namespace.
+
 ## Stage 2 Multipath Baseline
 
 Stage 2 iSCSI ALUA/dm-multipath requires host prerequisites and is intentionally

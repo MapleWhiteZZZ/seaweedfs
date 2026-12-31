@@ -90,6 +90,13 @@ storageClass:
 replication:
   ackProfile: best-effort
   expectedSlotsPerVolume: 0
+  # true: the replicas of a new volume write through (a completed write is
+  # durable on a quorum), and the volume has an address that does not change, a
+  # Service that leads to its current primary: a host that is connected there
+  # goes on with the next primary after a failover. It needs ackProfile
+  # sync-quorum or sync-all, and network.externalNVMe or network.externalISCSI.
+  # The volumes that already exist do not change.
+  volumeService: false
 
 # blockmaster listens on the pod network only with mutual TLS: create these
 # Secrets before installing (docs/operator-guide.md, "Authenticate the control

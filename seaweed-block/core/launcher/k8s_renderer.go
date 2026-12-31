@@ -38,6 +38,10 @@ type K8sRenderConfig struct {
 	// ca.crt; the certificate's CN is the server id) is mounted read-only and
 	// passed as --master-tls-cert/--master-tls-key/--master-ca.
 	MasterTLSSecretPrefix string
+	// WriteThrough runs the replicas of a volume with --write-through where a
+	// host can go on with the next primary: with more than one replica, and
+	// not over NVMe/RDMA, whose connections blockvolume cannot end.
+	WriteThrough bool
 }
 
 type CHAPSecretRef struct {
@@ -279,6 +283,9 @@ func blockVolumeArgs(plan lifecycle.BlockVolumeWorkloadPlan, replica lifecycle.B
 		"--durable-blocksize=4096",
 		"--recovery-mode=" + cfg.RecoveryMode,
 		"--replication-ack=" + cfg.ReplicationAck,
+	}
+	if cfg.WriteThrough && len(plan.Replicas) > 1 && plan.NVMeTransport != "rdma" {
+		args = append(args, "--write-through")
 	}
 	if plan.LayoutID != "" {
 		args = append(args, "--layout-id="+plan.LayoutID)

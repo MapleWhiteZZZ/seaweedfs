@@ -123,6 +123,10 @@ type Config struct {
 	// renewals). Off: alarm only.
 	StrictJournalIsolation bool
 
+	// VolumeServices: blockmaster keeps an address of its own for each volume
+	// whose primary reports a write-through frontend (volume_service.go).
+	VolumeServices bool
+
 	// StatusListen, when non-empty, serves the read-only status endpoint
 	// GET /status/workspace-lease on this loopback address.
 	StatusListen string
@@ -172,6 +176,7 @@ type Host struct {
 	statusLn            net.Listener
 	statusHTTP          *http.Server
 	journal             *journalIsolation
+	serviceAddrs        volumeServiceAddrs   // each volume's own address (volume_service.go)
 	reads               *readsLevels         // each server's reported format read level (format_gate.go)
 	grantWaitMu         sync.Mutex           // one status snapshot reads and reconciles the grant waits at a time
 	grantWait           map[string]time.Time // "server\x00volume" -> first seen waiting for its grant without its process's report (format_gate.go grantWaits)

@@ -16,6 +16,14 @@
 {{- if and (ne (.Values.replication.ackProfile | default "best-effort") "best-effort") (not .Values.compat.launcherReplicationAckFlag) -}}
 {{- fail "replication.ackProfile other than best-effort requires compat.launcherReplicationAckFlag=true: without it the volumes run best-effort, which acknowledges a flush that no replica holds. A release that has volumes keeps replication.ackProfile=best-effort: the flag does not change them, and their primaries then stop serving" -}}
 {{- end -}}
+{{- if .Values.replication.volumeService -}}
+{{- if eq (.Values.replication.ackProfile | default "best-effort") "best-effort" -}}
+{{- fail "replication.volumeService=true requires replication.ackProfile sync-quorum or sync-all: a volume that runs best-effort can lose completed writes when its primary is replaced, and a mounted filesystem must not go on over that" -}}
+{{- end -}}
+{{- if not (or .Values.network.externalNVMe .Values.network.externalISCSI) -}}
+{{- fail "replication.volumeService=true requires network.externalNVMe or network.externalISCSI: a volume's address leads to a frontend on another node" -}}
+{{- end -}}
+{{- end -}}
 {{- if and .Values.blockmaster.stateHostPath (not (index (.Values.blockmaster.nodeSelector | default dict) "kubernetes.io/hostname")) -}}
 {{- fail "blockmaster.stateHostPath keeps blockmaster's stores on one node: set blockmaster.nodeSelector.kubernetes.io/hostname to that node (a broader selector can start it on another node, on an empty state path)" -}}
 {{- end -}}
@@ -112,6 +120,9 @@ spec:
             {{- end }}
             {{- if .Values.compat.launcherReplicationAckFlag }}
             - "--launcher-replication-ack={{ .Values.replication.ackProfile }}"
+            {{- end }}
+            {{- if .Values.replication.volumeService }}
+            - "--launcher-volume-service"
             {{- end }}
             - "--launcher-iscsi-port-base={{ .Values.ports.iscsiBase }}"
             - "--launcher-nvme-port-base={{ .Values.ports.nvmeBase }}"

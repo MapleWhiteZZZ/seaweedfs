@@ -281,6 +281,10 @@ message FrontendTarget {
     // replica has a usable frontend; another replica's frontend is at most an extra path to the same target
     // (INV-AUTH-HOLDER-IDENTITY-001)
     string replica_id = 8;
+    // the replica runs with --write-through and --replication-ack sync-quorum or sync-all: a write is durable on the
+    // replicas it needs before it completes, so a host that goes on with the next primary, without a remount, loses
+    // nothing it was told is written
+    bool write_through = 9;
 }
 
 message HeartbeatAck {
@@ -429,6 +433,10 @@ message StatusResponse {
     // unhealthy_replicas lists the volume's replicas whose fresh
     // heartbeat carries an explicit unhealthy reason (#128 rule 6).
     repeated ReplicaUnhealthy unhealthy_replicas = 9;
+    // service is the volume's own address, which leads to whichever replica
+    // is its primary. Unset: it has none, and a host connects to the
+    // primary's frontend.
+    VolumeService service = 10;
 }
 
 message ReplicaUnhealthy {
@@ -744,4 +752,13 @@ message GetReplicaStoreResponse {
     // single-replica volume, whose local store is its only copy, and to the
     // line's primary of a replicated one.
     bool replicated = 4;
+}
+
+// VolumeService — an address of a volume that stays the same when its
+// primary changes. blockmaster --launcher-volume-service keeps one for each
+// volume whose primary reports a write-through frontend.
+message VolumeService {
+    // host:port. Empty while the master does not know it yet, for example
+    // right after its start: ask again, do not use the primary's own.
+    string addr = 1;
 }

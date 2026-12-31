@@ -87,6 +87,9 @@ type FrontendTargetFact struct {
 	NQN       string
 	LUN       uint32
 	NSID      uint32
+	// WriteThrough: a write is durable on the replicas it needs before it
+	// completes (blockvolume --write-through with a sync-* acknowledgement).
+	WriteThrough bool
 }
 
 // LocalRoleClaim is the raw role claim a server makes about

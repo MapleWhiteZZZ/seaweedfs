@@ -60,6 +60,7 @@ type flags struct {
 	launcherExternalISCSI                 bool
 	launcherExternalNVMe                  bool
 	launcherExternalStatus                bool
+	launcherVolumeService                 bool
 	launcherCHAPSecretName                string
 	launcherMasterTLSSecretPrefix         string
 	launcherCHAPUserKey                   string
@@ -136,6 +137,7 @@ func parseFlags(args []string) (flags, error) {
 	fs.BoolVar(&f.launcherExternalISCSI, "launcher-external-iscsi", false, "render generated iSCSI frontends on node addresses instead of loopback; requires --launcher-iscsi-chap-secret-name")
 	fs.BoolVar(&f.launcherExternalNVMe, "launcher-external-nvme", false, "render generated NVMe/TCP frontends on node addresses instead of loopback; unauthenticated and intended only for explicit Kubernetes NVMe/TCP gates")
 	fs.BoolVar(&f.launcherExternalStatus, "launcher-external-status", false, "render blockvolume status endpoints on node addresses instead of loopback; intended for explicit Kubernetes node-loss gates")
+	fs.BoolVar(&f.launcherVolumeService, "launcher-volume-service", false, "give each new replicated volume an address of its own, a Kubernetes Service that leads to whichever replica is its primary, and run its replicas with --write-through: a host that has the volume mounted goes on after a failover, without a remount. Requires --launcher-kubernetes-apply, --launcher-replication-ack sync-quorum or sync-all, --lifecycle-product-loop-interval, and frontends on node addresses (--launcher-external-nvme or --launcher-external-iscsi)")
 	fs.StringVar(&f.launcherMasterTLSSecretPrefix, "launcher-master-tls-secret-prefix", "", "generated blockvolume Deployments dial blockmaster with mutual TLS from the Secret <prefix>-<server id> (keys tls.crt, tls.key, ca.crt); needs blockmaster's own mutual TLS")
 	fs.StringVar(&f.launcherCHAPSecretName, "launcher-iscsi-chap-secret-name", "", "optional Kubernetes Secret name used by generated blockvolume Deployments for target-side iSCSI CHAP")
 	fs.StringVar(&f.launcherCHAPUserKey, "launcher-iscsi-chap-username-key", "chapUsername", "Kubernetes Secret key for generated blockvolume iSCSI CHAP username")
@@ -225,6 +227,9 @@ func parseFlags(args []string) (flags, error) {
 	if f.launcherExternalISCSI && f.launcherCHAPSecretName == "" {
 		return flags{}, fmt.Errorf("cannot enable --launcher-external-iscsi without --launcher-iscsi-chap-secret-name")
 	}
+	if f.launcherVolumeService && (!f.launcherKubernetesApply || f.launcherLoop <= 0 || f.lifecycleLoop <= 0 || f.launcherReplicationAck == "best-effort" || !f.launcherExternalNVMe && !f.launcherExternalISCSI) {
+		return flags{}, fmt.Errorf("--launcher-volume-service requires --launcher-kubernetes-apply, --launcher-loop-interval, --lifecycle-product-loop-interval, --launcher-replication-ack sync-quorum or sync-all, and --launcher-external-nvme or --launcher-external-iscsi")
+	}
 	if err := productLoopWithinFreshness(f.lifecycleLoop, f.freshnessWindow); err != nil {
 		return flags{}, err
 	}
@@ -308,6 +313,7 @@ func run(f flags) int {
 		FrontendPublicationRuntimeHTTP:   f.frontendPublicationRuntimeHTTP,
 		FrontendPublicationRuntimeListen: f.frontendPublicationRuntimeListen,
 		StrictJournalIsolation:           f.strictJournalIsolation,
+		VolumeServices:                   f.launcherVolumeService,
 		StatusListen:                     f.statusListen,
 	}
 	authn, serverOpts, err := f.auth.build()
@@ -442,6 +448,9 @@ func run(f flags) int {
 	}
 	if f.launcherLoop > 0 {
 		go runLifecycleLauncherLoop(h, f, f.launcherLoop)
+	}
+	if f.launcherVolumeService {
+		go newVolumeServices(h, f.launcherNamespace).run(f.launcherLoop)
 	}
 
 	sig := make(chan os.Signal, 1)
@@ -620,6 +629,7 @@ func runLifecycleLauncherTick(h *master.Host, f flags) error {
 			ExternalNVMe:                  f.launcherExternalNVMe,
 			ExternalStatus:                f.launcherExternalStatus,
 			MasterTLSSecretPrefix:         f.launcherMasterTLSSecretPrefix,
+			WriteThrough:                  f.launcherVolumeService,
 			NVMeMaxH2CDataLength:          uint32(f.launcherNVMeMaxH2CDataLength),
 			ISCSICHAP: launcher.CHAPSecretRef{
 				Name:        f.launcherCHAPSecretName,

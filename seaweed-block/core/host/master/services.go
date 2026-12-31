@@ -842,6 +842,7 @@ func (s *services) QueryVolumeStatus(ctx context.Context, req *control.StatusReq
 			return s.host.obs.Store().SlotFact(req.VolumeId, replicaID)
 		})
 		resp.UnhealthyReplicas = statusUnhealthyReplicas(s.host.obs, req.VolumeId, replicaIDs)
+		resp.Service = s.host.volumeService(req.VolumeId, line.ReplicaID, resp.Frontends)
 	}
 	if ev, ok := ctrl.LastUnsupported(req.VolumeId); ok {
 		resp.LastUnsupportedReason = ev.Reason
@@ -1216,6 +1217,8 @@ func frontendTargetsFromWire(in []*control.FrontendTarget) []authority.FrontendT
 			NQN:       ft.Nqn,
 			LUN:       ft.Lun,
 			NSID:      ft.Nsid,
+
+			WriteThrough: ft.WriteThrough,
 		})
 	}
 	return out
@@ -1235,6 +1238,8 @@ func frontendTargetsToWire(in []authority.FrontendTargetFact) []*control.Fronten
 			Nqn:       ft.NQN,
 			Lun:       ft.LUN,
 			Nsid:      ft.NSID,
+
+			WriteThrough: ft.WriteThrough,
 		})
 	}
 	return out
