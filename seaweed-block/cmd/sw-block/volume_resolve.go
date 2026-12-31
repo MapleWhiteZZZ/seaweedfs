@@ -16,6 +16,9 @@ func runOpsVolume(args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 && args[0] == "create" {
 		return runOpsVolumeCreate(args[1:], stdout, stderr)
 	}
+	if len(args) > 0 && args[0] == "expand" {
+		return runOpsVolumeExpand(args[1:], stdout, stderr)
+	}
 	const usage = "usage: sw-block ops volume resolve --master <addr> [--timeout 10s] <name>"
 	if len(args) == 0 || args[0] != "resolve" {
 		fmt.Fprintln(stderr, usage)
