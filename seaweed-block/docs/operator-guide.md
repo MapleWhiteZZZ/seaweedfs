@@ -538,6 +538,14 @@ target stopped can be reported successful
 so a successful flush there is not proof either. The default `best-effort` acknowledges a write with no replica, and a
 `best-effort` volume is not failed over automatically: blockmaster holds it, `sw-block ops failover` refuses it, and
 the volume waits for its primary to return.
+
+**If no write that the guest saw complete may be missing after a failover, run every replica of the volume with
+`--write-through`.** It needs `--replication-ack` `sync-quorum` or `sync-all`. A write then completes only once it is on
+the disks of the replicas that the mode needs, as after a flush. An NVMe/TCP or iSCSI host sees a disk without a write
+cache and sends it no flush, so there is no flush either that could be reported successful too early. The price: a write
+without a flush waits for those disks too. A guest that flushes after each write, as a database does with its log, waits
+for them already. Take the option away only while no host is connected: a connected host goes on without flushes.
+
 Under a writing guest a single fault can stop writes until an operator
 acts. The limits, as they show on a running system:
 
@@ -561,7 +569,8 @@ acts. The limits, as they show on a running system:
   The wipe-and-add-again repair of v1.1.3 and earlier is not a procedure for v1.1.4.
 - **A durability shortfall is retried by the guest's host, then fails.** When the replicas that must acknowledge a
   write or flush cannot (`sync-quorum`: a quorum; `sync-all`: every replica), the target answers it not ready (NVMe
-  Namespace Not Ready with DNR clear, iSCSI NOT READY). The host retries it for its retry budget (NVMe retries, the
+  Namespace Not Ready with DNR clear, iSCSI NOT READY); over NVMe/TCP it first waits for them, for up to
+  `--wal-hold-timeout` (25 s). The host retries it for its retry budget (NVMe retries, the
   SCSI command timeout), and the guest gets `EIO` only if the replicas do not acknowledge within that budget. Through
   v1.1.3 the write failed at once with `EIO`. With three replicas and `sync-quorum`, one replica left out as above
   plus one more fault loses the quorum; a single failover can already leave too few replicas, depending on timing.
@@ -780,6 +789,8 @@ Every command on the pages above, and the test that runs it.
 The holder cannot discover an initiator's I/O timeout. Set `blockvolume --host-io-timeout` (`host_io_timeout`) to match the hosts using the volume; the default is `30s`. If you raise or lower the hosts' `io_timeout`, change this setting to match. For hosts with different timeouts, use the shortest timeout.
 
 For NVMe/TCP, the per-command WAL-pressure hold limit, `--wal-hold-timeout`, defaults to `25s`. Startup refuses a non-positive hold or a hold that leaves less than five seconds before `--host-io-timeout`: `hold + 5s <= host_io_timeout`. Thus the default `25s` hold and `30s` host timeout are valid. For a `15s` host timeout, set the hold to at most `10s`. The five-second margin allows for network and queueing delay; it does not configure the host.
+
+Over NVMe/TCP the same limit holds for a write, discard or flush of a replicated volume (`sync-quorum`, `sync-all`) while too few replicas could acknowledge it. It goes on within 100 ms once they are healthy. After the limit, and over iSCSI at once, the target answers not ready, and the host tries again. Reads do not wait for replicas.
 
 For NVMe/TCP, a store append with enough space and no waiter proceeds without a queue ticket. Otherwise each store append waiting on WAL capacity keeps its FIFO position until that append returns; a new call cannot bypass a waiter even if reclaim has just made room. A command keeps its arrival cap across batches, and each batch rejoins admission by the original command arrival: an older command precedes younger waiters, while an append already admitted completes first. The ticket is released before read-modify-write reads and replica acknowledgement waits. Reclaimed WAL bytes or successful extent writes renew that command's five-second inactivity window; identical samples and flusher phase changes do not. At the hold cap or a five-second reclaim stall, NVMe returns retryable SC `0x82` (CRD2 when ACRE is negotiated). Permanent storage faults keep their original failure classification.
 
