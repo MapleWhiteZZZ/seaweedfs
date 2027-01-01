@@ -1,0 +1,188 @@
+# Process-level tests (cmd/blockvolume with build tags subprocess and
+# chunkstore_integration, linux) named as release evidence. CI runs them
+# against real blockmaster, blockvolume and sw-block binaries and the pinned
+# SeaweedFS release. Every name here must PASS: a skip, a failure or a test
+# that never ran fails the job (.github/scripts/required-tests-check.py).
+#
+# Not here, and why: the three headroom tests (TestHeadroom*), the power-loss
+# replay (TestPowerLossReplayChunkVolume, a dm-log-writes harness) and the
+# tests tagged systemd_integration need root, a loop or mapped device, or
+# systemd; the CI runners have none of these. They run as root outside CI,
+# and their counts are recorded there.
+#
+# after-merge: one of the nine longest. It runs on every push to master and on a
+# train PR; on another PR only when the PR may touch its code
+# (.github/block/scripts/after-merge-scope.sh at the root of the repository).
+
+# Known-zero acceptance, small shape in CI (KZ_RUN=1 KZ_SIZE=1G, user-space
+# client, no device); the 1 TiB run is lab only.
+TestKnownZeroAcceptance
+TestKnownZeroTargetReservesBeforeHarness
+
+# The procedure gate, delete and master loss.
+TestProcedurePlannedHandoffToAnotherHost
+TestProcedureSameHostRestartInsideTheLease
+TestProcedureSameHostCrashRestartInsideTheLease
+TestProcedureReturnAfterALapsedLease
+TestProcedureForcedMoveWithTheOldHostReturning
+TestProcedureRevokeWithoutACKThenForcedMove
+TestProcedureStartInsideTheBarrierWaitIsReGranted
+TestProcedureDeleteAVolume
+TestANewClustersRealHolderReportsLevel1AndIsGranted
+TestProcedureDeleteAfterASignalStop
+TestProcedureMasterKilledAfterMoveBeforeTargetStarts
+TestProcedureMasterUnreachableFencesBeforeForcedMove
+TestStandalonePlannedHandoffToTheSameHost
+TestStandaloneCleanMoveWithoutTheACKIsRefused
+
+# Failover and the fencing round.
+TestDoubleFailoverReadsBackEveryAckedWrite
+TestDoubleFailoverLegacyLeavesTheOldPrimaryDegraded
+# The replicated preview's fencing round runs and is reported on every job but
+# does not gate it (#920: a sync-quorum flush under shared-runner load); it
+# gates the nightly run on a quiet lab box.
+TestFencingRoundHealContinuesThePrimary  # nongating=#920
+TestFencingRoundSurvivorRejoins  # nongating=#920
+TestFencingRoundLegacyRejoinLeavesTheSurvivorDegraded  # nongating=#920 - gating when #920 closes
+TestG8B_L2PrimaryKill_ReassignsAuthorityToReplica  # nongating=#920
+TestG8B_L2PrimaryKill_NewPrimaryReadsAcknowledgedISCSIWrite  # nongating=#920
+TestG8C_L2OldPrimaryReturn_RemainsStaleAfterFailover  # nongating=#920
+TestG9A_L2SyncQuorumWriteFailsWhenReplicaDown
+TestISCSI_L2DurableRestartReconnect_PreservesData
+TestAVolumeThatServedBeforeItsFirstGateTickFailsOver
+
+# Many volumes on one host (F1_RUN=1).
+TestSnapshotLadderF1VolumesOneHost  # after-merge
+
+# Never-started delete.
+TestNeverAttachedRestoreTargetIsDeletable
+TestNeverStartedDeleteFencesALateStart
+TestNeverStartedDeleteRacesAStart
+TestNeverStartedLineIsDeletableWithoutARevoke  # after-merge
+TestNeverStartedLineDeleteFencesALateStart  # after-merge
+TestNeverStartedLineDeleteRacesAStart  # after-merge
+TestNeverStartedDeleteAfterAMasterRestart
+TestClaimedTargetAfterAMasterRestartIsNotNeverStarted
+
+# Snapshot ladders and cutover.
+TestSnapshotLadderA1OneBlockOneSnapshot
+TestSnapshotLadderA2IncrementalSnapshot
+TestSnapshotLadderA3WritesDuringASnapshot
+TestSnapshotLadderA4ContentReturnsToAnOldValue
+TestSnapshotLadderB1SnapshotQuery
+TestSnapshotLadderC1FullRestore
+TestSnapshotLadderC2IncrementalRestore
+TestSnapshotLadderC3RestoreThenWriteThenSnapshotIt
+# A first write after the holder reports its frontend ready can be answered
+# namespace-not-ready for longer than a host retries (#905, a v1.1 release
+# gate); it runs and is reported on every job until the fix removes this.
+TestSnapshotLadderC3KilledHydrating  # nongating=#905
+TestSnapshotLadderD1DeleteTheNewest
+TestSnapshotLadderD2DeleteAMiddleOne
+TestSnapshotLadderD3DeleteWhenContentRecurs
+TestSnapshotLadderD4DeleteAllButOneThenCollect
+TestSnapshotLadderE1CrashDuringASnapshot
+TestCutoverCreateFromSnapshot
+TestCutoverWriteSnapshotKillRestartRestore
+
+# CSI real-binary seams: dispatched to blockcsi.test in the same process job.
+# package=blockcsi is routing metadata; the required-test checker needs all names.
+TestBlockCSI_BinaryStartsAndServesIdentity # package=blockcsi
+TestG15a_BlockCSIControllerPublishUsesMasterFrontendFact # package=blockcsi
+TestG15c_BlockCSICreateVolumeWritesMasterLifecycleIntent # package=blockcsi
+
+# Typed delete stdout remains separate from HEAD diagnostics.
+TestDeleteNoRevokeKeepsTheTypedStdoutSeparate
+
+# Procedure ordering compares the UTC log instant including its fraction.
+TestProcedureLogTimesUseTheUTCInstant
+
+# Snapshot operation intent and publication receipts survive real holder kills.
+TestSnapshotOperationIntentAndPublicationCrashBoundaries
+TestSnapshotOperationKillReceiptRejectsOrdinaryExit
+
+# Two weed clusters side by side: a filer of one that reaches the other's master
+# is in its own filer group, so the other's single-filer census still passes.
+TestWeedClustersSideBySideKeepTheirOwnFilerCensus
+
+# Kubernetes state: a holder on a wiped state directory never comes up empty.
+TestRF1HolderOnAWipedStateDirectoryRefusesStoreLost
+TestRF3WipedPrimaryRefusesAndASurvivorServesItsData
+
+# Non-root mini startup and owned cleanup controls.
+TestMiniStartsWithoutRootAndNamesItsBinaries
+TestMiniOwnedGroupCleanupStopsDescendants
+TestMiniSettledCleanupDoesNotSignal
+TestMiniCleanupFailStopAndSettlement
+TestMiniContextAllowsChildShutdownGrace
+TestMiniLockProofRequiresContention
+
+# Named volumes of 1.2 and the other 1.2 process rows (51). Without these no end-to-end test of a named volume runs
+# on a pull request. Each passed on the release head, or on master after it, before it was listed.
+#
+# Not here, and why:
+#   TestBlock12Named_ShortSessionsAreCleanedThroughTheProcess: 752 s on a quiet machine, 84 percent of
+#     TEST_TIMEOUT; a loaded runner would cut it.
+#   TestBlock12Named_P24_FailedUploadResends, TestBlock12Named_P25_TheOnlyWallIsLocalSpace,
+#   TestBlock12Named_TheCostOfAClaimOnAFreshRoot, TestBlock12Named_AnHourlyVolumeSavesSoonAfterAKill (46 minutes):
+#     each needs a setting this job does not give and skips without
+#     it; a skip fails this job.
+
+# Acknowledged writes and restart.
+TestBlock12Named_KillWithWritesInFlight
+TestBlock12Named_GracefulStopCoversTheAcknowledgedWrite
+TestBlock12Named_AFinalCommitDelayedPastTheExitRacesTheRestart
+TestBlock12Named_AStopThatDoesNotCommitSaysProvedOrUnknown
+TestBlock12Named8c_HeldWriteLandsAfterTheRestart
+TestBlock12Named8c_HeldWriteLandsBeforeTheRestartWrite
+TestBlock12Named8c_OwnLandedWriteServes
+TestBlock12Named8c_RestartConditionServes
+TestBlock12Named8c_AbsentAtARestartWaits
+TestBlock12Named8c_LocalBehindRefuses
+TestBlock12Named8c_AnotherCopyOrDetachRefuses
+TestBlock12Named8c_StartLimitLeavesTheUnitFailed
+TestBlock12Named8c_UploadingSessionEndsAtTheRestart
+TestBlock12Named8c_TheNextCommitIsTheLocalCopyAtItsBarrier
+TestBlock12Named_QuietOpeningWritesNoRecordUntilAGuestWrite
+TestBlock12Named_QuietRestartOverAStaleSessionClosesItThenWritesNothing
+TestBlock12Named_QuietUnknownCommandWriteLanded
+TestBlock12Named_RestartsServeWithNoMaster
+TestBlock12NamedStart_ServesWithNoMaster
+TestBlock12Named_TheExitsOfAStart
+TestBlock12RestartBeforeAnyCutServesAtLevelOne
+TestBlock12UpgradedVolumeRestartsTwiceBeforeAnyCut
+TestBlock12Step1_KillNineRestartWaitsForTheMasterThenServes
+TestBlock12Step1_AnUnnamedHolderStopsAtItsLeasesEndWithTheMasterAway
+TestBlock12Step1_AnUnnamedHolderServesAgainOnlyUnderTheReturnedMaster
+TestBlock12Step1_StoreAwayAtRestartRecordAtVersion0WaitsForTheMaster
+TestBlock12Step1_StoreAwayAtRestartRecordAtVersion1WaitsForTheMaster
+# Fencing.
+TestBlock12AttackRule2_SettlerLossStopsGuestIO
+TestBlock12Attack_ForcedMoveOverLiveRecord
+TestBlock12Attack_SecondProcessSameHostSameRoot
+TestBlock12Attack_TwoIncarnationsOfOneCopy
+TestBlock12NamedAttack_SecondProcessAndSecondHostOverALiveRecord
+TestBlock12NamedAttack_TwoIncarnationsOfOneCopy
+TestBlock12LeaseForcedMoveFromALivePartitionedHolder
+TestBlock12NamedDetach_TheReplayOfAnOldTokenHasNoEffect
+TestBlock12Named_TheEntryBeforeTheOpeningIsAcceptedRefuses
+# Checkpoint (cut) and the store away.
+TestProcedureCrashDuringACut
+TestProcedureStoreDownDuringACut  # after-merge
+TestProcedureKillDuringPlainDetachThenCompleteHandoff
+TestBlock12Named_StoreAwayInACheckpointAndBack
+TestBlock12Named_P24_StoreAwayPastTheTimer  # after-merge
+TestBlock12Named_P24_HeldCutControl
+TestBlock12Named_TheTimerCutsWithNoMaster  # after-merge
+TestBlock12Named_StoreAwayAtRestartRefusesThenServes
+TestBlock12Named_StoreSyncRefusedThenRestored
+TestBlock12Named_StoreSyncRefusesAScheduledSnapshot  # after-merge
+# Restore and images.
+TestBlock12Named_TheRestoreOfAVolumeWhoseHolderIsGone
+TestBlock12Named_AVolumeStartedFromAnImageThroughTheProcess
+# Cleaning and maintenance.
+TestBlock12PassSchedule_AHundredStartsWithGarbage  # after-merge
+TestBlock12Named_MaintenanceRefusalsThroughTheProcess
+# Commands and the wire.
+TestBlock12NamedCommands_CreateAndDeleteAgainstTheStore
+TestBlock12Named_NVMeMalformedHeaderEndsOnlyItsConnection
