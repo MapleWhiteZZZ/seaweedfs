@@ -60,6 +60,12 @@ func ClassifyBackendError(ctx context.Context, err error) BackendErrorClass {
 	}
 }
 
+// RefusedForNow reports that err is a TransientRefusal with no permanent cause
+// beside it: the same command may succeed soon.
+func RefusedForNow(err error) bool {
+	return isTransientRefusal(err) && !hasPermanentBackendCause(err)
+}
+
 func isTransientRefusal(err error) bool {
 	var refusal TransientRefusal
 	return errors.As(err, &refusal)

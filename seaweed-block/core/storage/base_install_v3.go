@@ -135,6 +135,10 @@ type installHandleV3 struct {
 	s     *WALStore
 	id    [16]byte
 	epoch uint64 // the store's install epoch at this handle's begin
+	// image is the checkpoint at the begin, imageHeld whether the blocks were
+	// at it (HeldImage).
+	image     uint64
+	imageHeld bool
 	// completed is set once this handle's own MarkBaseComplete succeeded:
 	// the session's WAL lane may still be sending (the Sender sends BaseDone
 	// from its base lane), so install-lane applies stay admitted until the
@@ -256,6 +260,7 @@ func (s *WALStore) beginBaseInstallV3(baseLSN uint64, id [16]byte) (*installHand
 	if _, err := v.pub.publish(nil, nil, nil); err != nil {
 		return nil, err
 	}
+	v.w.cutHeldV3(baseLSN + 1)
 	v.liveInstallID = id
 	v.installEpoch++
 	v.installReopen = nil
@@ -266,7 +271,7 @@ func (s *WALStore) beginBaseInstallV3(baseLSN uint64, id [16]byte) (*installHand
 	if err := v.pub.invalidateMapProofV3(); err != nil { // an install transition (9.1)
 		return nil, err
 	}
-	return &installHandleV3{s: s, id: id, epoch: v.installEpoch}, nil
+	return &installHandleV3{s: s, id: id, epoch: v.installEpoch, image: d.CheckpointLSN, imageHeld: d.BaseState == BaseNone}, nil
 }
 
 // retireInstalledBaseV3 retires the BASE that the last install left, for a

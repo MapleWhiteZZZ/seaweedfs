@@ -131,6 +131,14 @@ type BatchWriteObserver interface {
 	ObserveBatch(ctx context.Context, startLBA uint32, lsns []uint64, blocks [][]byte) error
 }
 
+// WriteAdmitter is an optional WriteObserver extension. AdmitWrite refuses a
+// write that the observer could not acknowledge now. Under
+// WriteAckRequireObserverAck it is asked before a write command stores its
+// first block, so a write that is refused here leaves nothing in the log.
+type WriteAdmitter interface {
+	AdmitWrite() error
+}
+
 // errInvalidOffset is returned for negative byte offsets. Callers
 // should never produce these; both iSCSI and NVMe clamp LBA before
 // it reaches the backend. Kept as a distinct sentinel so the cause
@@ -151,6 +159,9 @@ type StorageBackend struct {
 	// discardUnit is the size of a chunk in bytes when the volume takes
 	// discards, else 0. Set before the first I/O.
 	discardUnit uint32
+	// writeThrough: a write is answered only once it is as durable as after a
+	// Sync. Set before the first I/O.
+	writeThrough bool
 	// testBeforeIOLock, test-only, runs in admit after the readiness check,
 	// right before the I/O lock (an arrival handshake for queued I/O).
 	testBeforeIOLock func()
@@ -679,11 +690,20 @@ func (b *StorageBackend) Sync(ctx context.Context) error {
 	defer iolatency.BackendExit(ctx)
 	latencyStart := time.Now()
 	defer func() { b.profile.syncLatency.Observe(time.Since(latencyStart)) }()
+	return b.syncHeld(ctx, b.syncOnce(ctx))
+}
+
+func (b *StorageBackend) syncOnce(ctx context.Context) error {
 	release, err := b.admitPrecopy(ctx, b.admit)
 	if err != nil {
 		return err
 	}
 	defer release()
+	return b.syncAdmitted(ctx)
+}
+
+// syncAdmitted is Sync past its doors, for an operation that was admitted.
+func (b *StorageBackend) syncAdmitted(ctx context.Context) error {
 	start := time.Now()
 	// T4b-5: if an observer is installed, delegate the FULL sync
 	// job — the observer (ReplicationVolume) owns both the local
@@ -863,6 +883,9 @@ func (b *StorageBackend) writeCommand(ctx context.Context, name string, offset i
 	defer cancel()
 	iolatency.BackendEnter(ctx)
 	defer iolatency.BackendExit(ctx)
+	if err := b.awaitReplicas(ctx); err != nil {
+		return 0, err
+	}
 	release, err := b.admitAfterAttach(ctx)
 	if err != nil {
 		log.Printf("durable: StorageBackend.%s gate-rejected offset=%d: %v", name, offset, err)
@@ -893,11 +916,16 @@ func (b *StorageBackend) writeCommand(ctx context.Context, name string, offset i
 	if n > 0 {
 		b.profile.recordBackendWrite(n, time.Since(start))
 	}
-	if err == nil {
+	if err == nil && b.writeThrough {
+		err = b.syncAdmitted(ctx) // its admission is this command's
+	} else if err == nil {
 		err = b.leaseRunsAtCompletion()
 	}
 	return n, err
 }
+
+// WriteThrough reports whether a write is durable once it is answered.
+func (b *StorageBackend) WriteThrough() bool { return b.writeThrough }
 
 // leaseRunsAtCompletion is asked after an admitted operation took effect and
 // before it is acknowledged: the host may have been suspended, or the operation
@@ -1017,12 +1045,15 @@ func (b *StorageBackend) readyCheck() error {
 // facets plus Healthy. Any drift → ErrStalePrimary.
 // INV-FRONTEND-002.{EPOCH,EV,REPLICA,HEALTHY}.
 func (b *StorageBackend) lineageCheck() error {
+	b.mu.Lock()
+	id := b.id // a held command looks while SetIdentity may run
+	b.mu.Unlock()
 	proj := b.view.Projection()
 	if !proj.Healthy ||
-		proj.VolumeID != b.id.VolumeID ||
-		proj.ReplicaID != b.id.ReplicaID ||
-		proj.Epoch != b.id.Epoch ||
-		proj.EndpointVersion != b.id.EndpointVersion {
+		proj.VolumeID != id.VolumeID ||
+		proj.ReplicaID != id.ReplicaID ||
+		proj.Epoch != id.Epoch ||
+		proj.EndpointVersion != id.EndpointVersion {
 		return frontend.ErrStalePrimary
 	}
 	return nil
@@ -1128,6 +1159,9 @@ func (b *StorageBackend) readBytes(ctx context.Context, offset int64, p []byte) 
 func (b *StorageBackend) writeBytes(ctx context.Context, offset int64, p []byte) (int, error) {
 	if offset < 0 {
 		return 0, errInvalidOffset
+	}
+	if err := b.writeRefusal(ctx); err != nil {
+		return 0, err
 	}
 	bs := int64(b.blockSize)
 	total := 0
