@@ -1,0 +1,125 @@
+package master
+
+// Measurement only, not part of the change: what a tick of the product loop costs with N healthy volumes.
+
+import (
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"runtime/pprof"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweed-block/core/authority"
+)
+
+type instantProber struct{ n int }
+
+func (p *instantProber) ProbePromotionCandidates(volumeID string, current authority.AuthorityBasis, candidates []authority.ReplicaCandidate) (PromotionProbeResult, error) {
+	p.n++
+	res := PromotionProbeResult{AckProfile: "sync-quorum", CurrentKnown: true, Current: PromotionCandidateEvidence{ReplicaID: current.ReplicaID, Ready: true, DurableLSN: uint64(p.n), LastDataEpoch: 1, TableValid: true, AckProfile: "sync-quorum"}}
+	for _, c := range candidates {
+		res.Candidates = append(res.Candidates, PromotionCandidateEvidence{ReplicaID: c.ReplicaID, Ready: true, DurableLSN: uint64(p.n), LastDataEpoch: 1, TableValid: true, AckProfile: "sync-quorum"})
+	}
+	return res, nil
+}
+
+func (p *instantProber) FencePromotionCandidates(string, authority.AuthorityBasis, []PromotionCandidateEvidence) (PromotionProbeResult, error) {
+	return PromotionProbeResult{}, fmt.Errorf("no fencing in an idle cluster")
+}
+
+type countingWriter struct{ n int64 }
+
+func (c *countingWriter) Write(b []byte) (int, error) { c.n += int64(len(b)); return len(b), nil }
+
+func cpu() time.Duration {
+	var u syscall.Rusage
+	_ = syscall.Getrusage(syscall.RUSAGE_SELF, &u)
+	return time.Duration(u.Utime.Nano() + u.Stime.Nano())
+}
+
+func TestZZIdleTick(t *testing.T) {
+	for _, n := range []int{30, 100, 300} {
+		h, err := New(Config{AuthorityStoreDir: t.TempDir(), LifecycleStoreDir: t.TempDir(), Listen: strings.Join([]string{"127.0.0.1", "0"}, ":"), ControllerConfig: authority.TopologyControllerConfig{ExpectedSlotsPerVolume: 3}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := &countingWriter{}
+		h.log = log.New(w, "", log.LstdFlags)
+		h.Start()
+		h.SetPromotionEvidenceProvider(&instantProber{})
+		ids := make([]string, n)
+		report := func() {
+			for s := 1; s <= 3; s++ {
+				o := authority.Observation{ServerID: fmt.Sprintf("node-%d", s), ObservedAt: time.Now().UTC(), Server: authority.ServerFact{Reachable: true, Eligible: true}}
+				for i, id := range ids {
+					o.Slots = append(o.Slots, authority.SlotFact{VolumeID: id, ReplicaID: fmt.Sprintf("r%d", s), DataAddr: fmt.Sprintf("10.0.0.%d:%d", s, 20000+2*i), CtrlAddr: fmt.Sprintf("10.0.0.%d:%d", s, 20001+2*i),
+						Reachable: true, ReadyForPrimary: true, Eligible: true, EvidenceScore: uint64(10 - s), Incarnation: "x"})
+				}
+				if err := ingestV11(h, o); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		for i := range ids {
+			ids[i] = fmt.Sprintf("pvc-%08d-0000-4000-8000-000000000000", i)
+			seedRF3PlacementForServers(t, h, ids[i], "node-1", "node-2", "node-3")
+		}
+		report()
+		for k := 0; k < 200; k++ {
+			if _, err := h.RunLifecycleProductTick(); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := h.Publisher().VolumeAuthorityLine(ids[n-1]); ok {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		for _, id := range ids {
+			establishVolume(t, h, id) // not creating any more: the gate decides it
+		}
+		report()
+		if _, err := h.RunLifecycleProductTick(); err != nil {
+			t.Fatal(err)
+		}
+		var f *os.File
+		if dir := os.Getenv("ZZPROF"); dir != "" {
+			f, _ = os.Create(fmt.Sprintf("%s/tick-%d.prof", dir, n))
+			_ = pprof.StartCPUProfile(f)
+		}
+		w.n = 0
+		zzLists.Store(0)
+		zzListNanos.Store(0)
+		start, c0, k := time.Now(), cpu(), 0
+		var probes int
+		for ; k < 5 || time.Since(start) < 3*time.Second; k++ {
+			r, err := h.RunLifecycleProductTick()
+			if err != nil {
+				t.Fatal(err)
+			}
+			probes += r.PromotionProbes
+		}
+		used, wall := cpu()-c0, time.Since(start)
+		if probes != n*k {
+			t.Errorf("%d volumes: %d probes in %d ticks; want each volume probed on each tick", n, probes, k)
+		}
+		lists, listed := zzLists.Load(), time.Duration(zzListNanos.Load())
+		if f != nil {
+			pprof.StopCPUProfile()
+			f.Close()
+		}
+		zzLists.Store(0)
+		snapStart, s0 := time.Now(), cpu()
+		for range 5 {
+			_ = h.ObservationSnapshot(time.Now())
+		}
+		t.Logf("%d volumes: level %d, one status snapshot %.2f ms CPU, %.2f ms by the clock, %.1f sets made", n, h.formatLevel(), (cpu()-s0).Seconds()*1000/5, time.Since(snapStart).Seconds()*1000/5, float64(zzLists.Load())/5)
+		t.Logf("%d volumes: %d ticks, %.2f ms CPU a tick, %.2f ms by the clock, %.1f sets made a tick in %.2f ms, %.1f probes a tick, %.0f bytes of log a tick", n, k, used.Seconds()*1000/float64(k), wall.Seconds()*1000/float64(k),
+			float64(lists)/float64(k), listed.Seconds()*1000/float64(k), float64(probes)/float64(k), float64(w.n)/float64(k))
+		closeTestMaster(t, h)
+	}
+	_ = io.Discard
+}
