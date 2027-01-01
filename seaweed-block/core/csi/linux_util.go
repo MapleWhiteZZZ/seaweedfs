@@ -72,7 +72,8 @@ func (r *realISCSIUtil) nodeISCSIAdm() []string {
 	node, nodeErr := os.Readlink(filepath.Join(proc, "1/ns/mnt"))
 	if ownErr == nil && nodeErr == nil && own != node {
 		for _, path := range []string{"/usr/sbin/iscsiadm", "/sbin/iscsiadm", "/usr/bin/iscsiadm"} {
-			if _, err := os.Stat(filepath.Join(proc, "1/root", path)); err == nil {
+			// Not Stat: it would follow an absolute link in the container's root.
+			if _, err := os.Lstat(filepath.Join(proc, "1/root", path)); err == nil {
 				return []string{"nsenter", "--target=1", "--mount", "--", path}
 			}
 		}

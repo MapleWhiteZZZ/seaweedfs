@@ -18,6 +18,7 @@ func TestThePluginUsesTheISCSIAdmOfTheNode(t *testing.T) {
 	for _, tc := range []struct{ name, own, node, has, want string }{
 		{"in a container", "mnt:[2]", "mnt:[1]", "/usr/sbin/iscsiadm", enter + "/usr/sbin/iscsiadm"},
 		{"in a container, a node with /sbin", "mnt:[2]", "mnt:[1]", "/sbin/iscsiadm", enter + "/sbin/iscsiadm"},
+		{"in a container, a node with a link", "mnt:[2]", "mnt:[1]", "/usr/sbin/iscsiadm", enter + "/usr/sbin/iscsiadm"},
 		{"in a container, a node without iscsiadm", "mnt:[2]", "mnt:[1]", "/usr/sbin/other", "iscsiadm"},
 		{"in a container that does not see the node's processes", "mnt:[2]", "mnt:[2]", "/usr/sbin/iscsiadm", "iscsiadm"},
 		{"the namespace of process 1 cannot be read", "mnt:[2]", "", "/usr/sbin/iscsiadm", "iscsiadm"},
@@ -40,7 +41,11 @@ func TestThePluginUsesTheISCSIAdmOfTheNode(t *testing.T) {
 			if err := os.MkdirAll(filepath.Dir(program), 0o755); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(program, nil, 0o755); err != nil {
+			if strings.HasSuffix(tc.name, "a link") {
+				if err := os.Symlink("/a/path/that/only/the/node/has", program); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.WriteFile(program, nil, 0o755); err != nil {
 				t.Fatal(err)
 			}
 			var said bytes.Buffer
