@@ -9,11 +9,13 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/seaweedfs/seaweed-block/core/nvmehost"
 )
 
 // connectedAs runs Connect of the production node server for nodeID against a
 // fake nvme binary and returns the identity it was given.
-func connectedAs(t *testing.T, nodeID string) nvmeHostIdentity {
+func connectedAs(t *testing.T, nodeID string) nvmehost.Identity {
 	t.Helper()
 	bin := t.TempDir()
 	args := filepath.Join(bin, "args")
@@ -39,21 +41,21 @@ func connectedAs(t *testing.T, nodeID string) nvmeHostIdentity {
 			t.Fatalf("nvme ran with %q", got)
 		}
 	}
-	return nvmeHostIdentity{nqn: got[10], id: got[12]}
+	return nvmehost.Identity{NQN: got[10], ID: got[12]}
 }
 
 func TestEachNodeConnectsWithItsOwnNVMeHostIdentity(t *testing.T) {
 	a := connectedAs(t, "node-a")
-	if !regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`).MatchString(a.id) {
-		t.Errorf("hostid %q is not a UUID", a.id)
+	if !regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`).MatchString(a.ID) {
+		t.Errorf("hostid %q is not a UUID", a.ID)
 	}
-	if a.nqn != "nqn.2014-08.org.nvmexpress:uuid:"+a.id {
-		t.Errorf("hostnqn %q does not carry hostid %q", a.nqn, a.id)
+	if a.NQN != "nqn.2014-08.org.nvmexpress:uuid:"+a.ID {
+		t.Errorf("hostnqn %q does not carry hostid %q", a.NQN, a.ID)
 	}
 	if again := connectedAs(t, "node-a"); again != a {
 		t.Errorf("after a restart the node is %v, before %v", again, a)
 	}
-	if b := connectedAs(t, "node-b"); b.nqn == a.nqn || b.id == a.id {
+	if b := connectedAs(t, "node-b"); b.NQN == a.NQN || b.ID == a.ID {
 		t.Errorf("two nodes share an identity: %v and %v", a, b)
 	}
 }
@@ -62,7 +64,7 @@ func TestEachNodeConnectsWithItsOwnNVMeHostIdentity(t *testing.T) {
 // another host to its volumes.
 func TestTheNVMeHostIdentityOfANodeIsFixed(t *testing.T) {
 	const id = "6c3a01c6-c1ea-8696-a737-755887b61f9e"
-	if got := nodeNVMeHostIdentity("node-a"); got.id != id {
-		t.Errorf("hostid of node-a = %s, want %s", got.id, id)
+	if got := nvmehost.OfNode("node-a"); got.ID != id {
+		t.Errorf("hostid of node-a = %s, want %s", got.ID, id)
 	}
 }

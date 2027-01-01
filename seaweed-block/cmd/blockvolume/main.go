@@ -1651,6 +1651,10 @@ func runVolume(f flags, exits *processExit) int {
 				if faults != nil {
 					faults.target.Store(target)
 				}
+				if gatesAttachment(f) {
+					target.GateNodes()
+					h.SetAttachmentGate(target)
+				}
 				nvmeTarget = target
 			}
 			err := useAttachRights(f, nvmeTarget, durableProv, status, faults)
@@ -2064,7 +2068,15 @@ func hostConfig(f flags, readyCh chan<- adapter.AssignmentInfo) volume.Config {
 		WorkspaceLease:        f.workspaceLease,
 		RF1Only:               rf1Only(f),
 		StorageIdentity:       ident,
+		GatesAttachment:       gatesAttachment(f),
 	}
+}
+
+// gatesAttachment: only the node that has the volume gets in. iSCSI has no such
+// gate, and with it beside NVMe/TCP the gate would say more than is true. A named
+// volume has no blockmaster, a workspace's is not attached by the CSI driver.
+func gatesAttachment(f flags) bool {
+	return f.nvmeListen != "" && f.nvmeTransport == "tcp" && f.iscsiListen == "" && f.namedVolume == "" && !f.workspaceLease
 }
 
 // epochTablePath is where the volume's epoch table lives, beside the floor

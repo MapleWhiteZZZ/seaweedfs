@@ -60,6 +60,9 @@ type SlotFact struct {
 	// UnhealthyReason is the slot's explicit unhealthy report (reported
 	// with Eligible=false); raw fact, empty when healthy.
 	UnhealthyReason string
+	// AttachmentInForce is the number of the node attachment that the slot's
+	// frontend goes by; raw fact, nil when the frontend does not go by it.
+	AttachmentInForce *uint64
 	// ObservedAt/ExpiresAt are store-owned per-slot freshness
 	// markers. They let one Kubernetes node run multiple
 	// blockvolume processes that each report a different slot

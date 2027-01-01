@@ -98,6 +98,11 @@ type Config struct {
 	// readiness is installed, and latched like a failed role admission.
 	RF1Only string
 
+	// GatesAttachment: this process's frontend lets only the node in that has
+	// the volume (SetAttachmentGate will be called). Said from the first
+	// heartbeat on, so that blockmaster waits for it.
+	GatesAttachment bool
+
 	// StorageIdentity identifies the file system of the durable root
 	// (machine id + st_dev + statfs f_fsid), reported in every heartbeat so the master can
 	// detect a durable root that shares the authority store's journal. Zero
@@ -319,6 +324,8 @@ type Host struct {
 	// namedBinding is a named host's ONE source of who serves the volume:
 	// the provider's record binding, read on every call (SetNamedBinding).
 	namedBinding atomic.Pointer[func() (frontend.Projection, bool)]
+	// attachment goes to the frontend's gate (attachment_gate.go).
+	attachment attachmentState
 	// loops is the number of master loops Start launched (0 for a named host).
 	loops int
 }
@@ -411,13 +418,14 @@ func New(cfg Config) (*Host, error) {
 	adpt := adapter.NewVolumeReplicaAdapter(execIface)
 
 	h := &Host{
-		cfg:      cfg,
-		log:      lg,
-		exec:     noopExec,
-		t1exec:   t1Exec,
-		adpt:     adpt,
-		realAdpt: adpt,
-		conn:     conn,
+		attachment: attachmentState{changed: make(chan struct{}, 1)},
+		cfg:        cfg,
+		log:        lg,
+		exec:       noopExec,
+		t1exec:     t1Exec,
+		adpt:       adpt,
+		realAdpt:   adpt,
+		conn:       conn,
 
 		heartbeatAnswered: make(chan struct{}),
 	}
@@ -1065,6 +1073,8 @@ func (h *Host) runHeartbeat(ctx context.Context) {
 			return
 		case <-tick.C:
 			send()
+		case <-h.attachment.changed:
+			send() // an attach waits for it
 		}
 	}
 }
@@ -1092,16 +1102,17 @@ func (h *Host) buildReport() *control.HeartbeatReport {
 		ReadsLevel:       ReadsFormatLevel,
 		Slots: []*control.HeartbeatSlot{
 			{
-				VolumeId:        h.cfg.VolumeID,
-				ReplicaId:       h.cfg.ReplicaID,
-				DataAddr:        h.cfg.DataAddr,
-				CtrlAddr:        h.cfg.CtrlAddr,
-				Frontends:       h.frontendTargetsSnapshot(),
-				Reachable:       true,
-				ReadyForPrimary: ready,
-				Eligible:        unhealthy == "", // an explicit unhealthy slot is ineligible
-				Incarnation:     h.incarnation,
-				UnhealthyReason: unhealthy,
+				VolumeId:          h.cfg.VolumeID,
+				ReplicaId:         h.cfg.ReplicaID,
+				DataAddr:          h.cfg.DataAddr,
+				CtrlAddr:          h.cfg.CtrlAddr,
+				Frontends:         h.frontendTargetsSnapshot(),
+				Reachable:         true,
+				ReadyForPrimary:   ready,
+				Eligible:          unhealthy == "", // an explicit unhealthy slot is ineligible
+				Incarnation:       h.incarnation,
+				UnhealthyReason:   unhealthy,
+				AttachmentInForce: h.attachmentInForce(),
 			},
 		},
 	}
@@ -1277,6 +1288,7 @@ func (h *Host) streamOnce(ctx context.Context) error {
 		}
 		h.log.Printf("blockvolume: assignment stream delivery process=%q server=%q volume=%q replica=%q epoch=%d ev=%d data=%q ctrl=%q",
 			h.cfg.ServerID, fact.ServerId, fact.VolumeId, fact.ReplicaId, fact.Epoch, fact.EndpointVersion, fact.DataAddr, fact.CtrlAddr)
+		h.noteAttachment(fact.GetAttachedNode()) // before the fact can make this replica the primary
 		h.applyFact(fact)
 	}
 }
