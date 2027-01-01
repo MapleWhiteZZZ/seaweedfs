@@ -260,6 +260,7 @@ func (l *ProbeLoop) run() {
 	ticker := time.NewTicker(l.cfg.Interval)
 	defer ticker.Stop()
 
+	var soon <-chan time.Time // set while a peer is in its retry window
 	for {
 		select {
 		case <-l.stopCh:
@@ -268,8 +269,27 @@ func (l *ProbeLoop) run() {
 			l.probe(l.peersFn())
 		case peers := <-l.asked:
 			l.probe(peers)
+		case <-soon:
+			l.probe(l.retryingPeers())
+		}
+		soon = nil
+		if len(l.retryingPeers()) > 0 {
+			soon = time.After(probeRetryPause)
 		}
 	}
+}
+
+// retryingPeers are the peers that the loop looks at every probeRetryPause;
+// the others keep the interval.
+func (l *ProbeLoop) retryingPeers() []*ReplicaPeer {
+	var out []*ReplicaPeer
+	now := time.Now()
+	for _, peer := range l.peersFn() {
+		if peer.retrying(now) {
+			out = append(out, peer)
+		}
+	}
+	return out
 }
 
 // probe runs one iteration of the loop: filter peers to degraded +

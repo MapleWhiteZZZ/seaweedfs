@@ -198,7 +198,17 @@ type ReplicaPeer struct {
 	probeNextEligible time.Time         // wall-clock; before this, ProbeIfDegraded returns false
 	probeFailureCount int               // consecutive failures (0 after success or initial); drives backoff doubling
 	probeInFlight     bool              // true while a probe attempt is dispatched and not yet recorded
+	probeRetriedAt    time.Time         // when retryProbe last ended the cooldown
+	probeRetryUntil   time.Time         // until then a failed probe pauses only probeRetryPause; zero after a success
 }
+
+// A replica that has just reported can take a second or two until it accepts
+// its primary's connection. For probeRetryWindow after retryProbe a failed probe
+// is repeated after probeRetryPause and does not count toward the backoff.
+const (
+	probeRetryPause  = time.Second
+	probeRetryWindow = 10 * time.Second
+)
 
 // ReplicaPeerStatus is a diagnostic snapshot of one peer tracked by a
 // primary-side ReplicationVolume. It is intentionally read-only and
@@ -408,7 +418,8 @@ func (p *ReplicaPeer) ProbeIfDegraded(now time.Time) bool {
 // successful ProbeIfDegraded. Releases the in-flight flag and advances
 // cooldown:
 //
-//   - success: probeFailureCount = 0; nextEligible = now + Base.
+//   - success: probeFailureCount = 0; nextEligible = now + Base; ends the retry window.
+//   - failure in the retry window (retryProbe): nextEligible = now + probeRetryPause.
 //   - failure: probeFailureCount++; nextEligible = now + min(Base * 2^(failureCount-1), Cap).
 //
 // Idempotent on a closed peer: if the peer was Closed during the
@@ -444,6 +455,11 @@ func (p *ReplicaPeer) OnProbeAttempt(now time.Time, success bool) {
 	if success {
 		p.probeFailureCount = 0
 		p.probeNextEligible = now.Add(p.cooldownCfg.Base)
+		p.probeRetryUntil = time.Time{}
+		return
+	}
+	if now.Before(p.probeRetryUntil) {
+		p.probeNextEligible = now.Add(probeRetryPause)
 		return
 	}
 	p.probeFailureCount++
@@ -463,6 +479,33 @@ func (p *ReplicaPeer) OnProbeAttempt(now time.Time, success bool) {
 		delay = p.cooldownCfg.Cap
 	}
 	p.probeNextEligible = now.Add(delay)
+}
+
+// retryProbe ends the cooldown that failed probes put on a degraded peer, and
+// forgets those failures, so that it can be probed now: the master has just
+// named it again. A peer with no failed probe is left to the interval, as a
+// probe that fails now would only put the next one off. It does so at most once
+// per cooldown base, so that a master that repeats an assignment does not turn
+// into probes. It reports whether it did. It opens the retry window.
+func (p *ReplicaPeer) retryProbe(now time.Time) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || p.state != ReplicaDegraded || p.probeFailureCount == 0 || now.Sub(p.probeRetriedAt) < p.cooldownCfg.Base {
+		return false
+	}
+	p.probeRetriedAt = now
+	p.probeRetryUntil = now.Add(probeRetryWindow)
+	p.probeFailureCount = 0
+	p.probeNextEligible = time.Time{}
+	return true
+}
+
+// retrying reports whether the peer is degraded and in its retry window: the
+// probe loop then looks at it again without waiting for its interval.
+func (p *ReplicaPeer) retrying(now time.Time) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return !p.closed && p.state == ReplicaDegraded && now.Before(p.probeRetryUntil)
 }
 
 // IsProbeInFlight reports whether a probe is currently dispatched

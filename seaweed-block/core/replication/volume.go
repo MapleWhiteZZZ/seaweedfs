@@ -826,8 +826,9 @@ func (v *ReplicationVolume) UpdateReplicaSet(generation uint64, targets []Replic
 	// Generation guard (three-way rule).
 	if generation > 0 && generation <= v.lastAppliedGeneration {
 		v.replayedGens.Add(1)
-		var learn []*ReplicaPeer
+		var learn, retry []*ReplicaPeer
 		if generation == v.lastAppliedGeneration {
+			retry = v.retryNamedPeersLocked(targets) // before the late peers are attached
 			var err error
 			if learn, err = v.attachLatePeersLocked(targets); err != nil {
 				v.mu.Unlock()
@@ -849,8 +850,12 @@ func (v *ReplicationVolume) UpdateReplicaSet(generation uint64, targets []Replic
 				v.volumeID, generation, v.lastAppliedGeneration,
 				formatIDSet(had), formatIDSet(got))
 		}
+		loop := v.probeLoop
 		v.mu.Unlock()
 		v.learnPeerStores(learn)
+		if loop != nil && len(retry) > 0 {
+			loop.ProbeNow(retry)
+		}
 		return nil
 	}
 
@@ -993,6 +998,22 @@ func (v *ReplicationVolume) attachPeerLocked(t ReplicaTarget) (*ReplicaPeer, err
 		v.onPeerAdded(peer)
 	}
 	return peer, nil
+}
+
+// retryNamedPeersLocked ends the probe backoff of the degraded peers among
+// the targets (retryProbe), and returns those for the probe loop to look at now. The master
+// sends the installed generation again when a replica reports after it was not
+// heard from: the probes that failed while it was away say nothing about it
+// any more. A probe decides what the peer may do, as before. Caller holds v.mu.
+func (v *ReplicationVolume) retryNamedPeersLocked(targets []ReplicaTarget) []*ReplicaPeer {
+	var retry []*ReplicaPeer
+	now := time.Now()
+	for _, t := range targets {
+		if peer := v.peers[t.ReplicaID]; peer != nil && peer.retryProbe(now) {
+			retry = append(retry, peer)
+		}
+	}
+	return retry
 }
 
 // attachLatePeersLocked attaches the targets that are not peers yet: the

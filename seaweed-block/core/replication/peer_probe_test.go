@@ -347,3 +347,57 @@ func TestDefaultProbeResultFn_Wires(t *testing.T) {
 		t.Errorf("nextEligibleAt = %v, want %v", got, want)
 	}
 }
+
+// retryProbe ends only a backoff that failed probes of a degraded peer built,
+// and an older or newer generation is not a repeat.
+func TestWhatARepeatedAssignmentLeavesAlone(t *testing.T) {
+	now := time.Now()
+	for _, c := range []struct {
+		name     string
+		state    ReplicaState
+		failures int
+		want     bool
+	}{
+		{"degraded after failed probes", ReplicaDegraded, 4, true},
+		{"degraded, not probed yet", ReplicaDegraded, 0, false},
+		{"healthy", ReplicaHealthy, 4, false},
+		{"catching up", ReplicaCatchingUp, 4, false},
+		{"needs a rebuild", ReplicaNeedsRebuild, 4, false},
+	} {
+		p := newPeerForProbeTest(t, "r1", c.state, time.Minute, time.Hour)
+		for range c.failures {
+			p.OnProbeAttempt(now, false)
+		}
+		until := p.ProbeNextEligibleAt()
+		if got := p.retryProbe(now); got != c.want {
+			t.Errorf("%s: retryProbe = %t, want %t", c.name, got, c.want)
+		}
+		if !c.want && !p.ProbeNextEligibleAt().Equal(until) {
+			t.Errorf("%s: the next probe moved", c.name)
+		}
+	}
+
+	// A probe that succeeds ends the retry window; the peer is retried again
+	// only a cooldown base after the last retry.
+	p := newPeerForProbeTest(t, "r1", ReplicaDegraded, time.Minute, time.Hour)
+	for range 4 {
+		p.OnProbeAttempt(now, false)
+	}
+	if !p.retryProbe(now) || !p.ProbeIfDegraded(now) {
+		t.Fatal("the backoff did not end")
+	}
+	p.OnProbeAttempt(now, true)
+	if p.retrying(now) {
+		t.Fatal("still in the retry window after a probe that succeeded")
+	}
+	p.OnProbeAttempt(now, false)
+	if got := p.ProbeNextEligibleAt(); !got.Equal(now.Add(time.Minute)) {
+		t.Fatalf("a failure after the success puts the next probe off by %v, want the base", got.Sub(now))
+	}
+	if p.retryProbe(now.Add(time.Minute - 1)) {
+		t.Fatal("retried twice within a cooldown base")
+	}
+	if !p.retryProbe(now.Add(time.Minute)) {
+		t.Fatal("not retried a cooldown base later")
+	}
+}
