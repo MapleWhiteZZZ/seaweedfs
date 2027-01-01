@@ -93,10 +93,15 @@ func TestAWriteAndAReadDoNotWaitForTheFsyncOfASync(t *testing.T) {
 	}
 }
 
-// A checkpoint that begins while the chunk layer publishes a map is made from
-// that map. The map before it is released with the next publication, and a
-// checkpoint made from it would be refused.
+// A checkpoint that begins while the chunk layer publishes a map, or just before
+// that, is made from that map. The map before it is released with the next
+// publication, and a checkpoint made from it would be refused.
 func TestACheckpointBesideAMapPublicationIsNotRefused(t *testing.T) {
+	t.Run("begins during it", func(t *testing.T) { checkpointBesideAMapPublication(t, false) })
+	t.Run("has looked for one just before it", func(t *testing.T) { checkpointBesideAMapPublication(t, true) })
+}
+
+func checkpointBesideAMapPublication(t *testing.T, looked bool) {
 	ctx, cancel := waits.Deadline(t, context.Background(), 30*time.Second)
 	defer cancel()
 	s, _ := newMappedCheckpointStoreV3(t)
@@ -112,20 +117,35 @@ func TestACheckpointBesideAMapPublicationIsNotRefused(t *testing.T) {
 	publishing, preparing := waits.NewGate(t), waits.NewGate(t)
 	holdSlotFsync(s, publishing)
 	published, checkpointed := make(chan error, 1), make(chan error, 1)
-	go func() {
-		v.syncMu.Lock()
-		defer v.syncMu.Unlock()
-		_, err := v.pub.publishMapV3(&s.mu, nil, layers, func(*descriptorV3) error { return nil })
-		published <- err
-	}()
-	if err := publishing.Arrived(ctx, "the fsync of the layer's publication"); err != nil {
-		t.Fatal(err)
+	publish := func() {
+		go func() {
+			v.syncMu.Lock()
+			defer v.syncMu.Unlock()
+			_, err := v.pub.publishMapV3(&s.mu, nil, layers, func(*descriptorV3) error { return nil })
+			published <- err
+		}()
+		if err := publishing.Arrived(ctx, "the fsync of the layer's publication"); err != nil {
+			t.Error(err)
+		}
+	}
+	if looked {
+		var first sync.Once
+		v.pub.trace = func(event string) {
+			if event == "settled" {
+				first.Do(publish)
+			}
+		}
+	} else {
+		publish()
 	}
 	v.ownedMap.testBeforeLiveSnapshot = preparing.Arrive
 	go func() {
 		_, err := s.publishCheckpointV3(1, false, v.recoverGen.Load())
 		checkpointed <- err
 	}()
+	if err := publishing.Arrived(ctx, "the fsync of the layer's publication"); err != nil {
+		t.Fatal(err)
+	}
 	if err := waits.Absent(ctx, "a checkpoint before that publication has ended", 100*time.Millisecond, func() bool { return len(checkpointed) > 0 }); err != nil {
 		t.Error(err)
 	}

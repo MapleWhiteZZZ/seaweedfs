@@ -76,6 +76,9 @@ type descriptorPublisherV3 struct {
 	// with WALStore.mu held, so one write waiting here would stop every read
 	// and write of the store until that fsync ends.
 	view atomic.Pointer[descriptorViewV3]
+	// mapInFlight says that a map is being published by one who has released
+	// WALStore.mu: it is set with that lock held, and cleared after showLocked.
+	mapInFlight atomic.Bool
 
 	io     descriptorIOV3
 	accept slotImplAcceptor
@@ -128,14 +131,24 @@ func (p *descriptorPublisherV3) note(event string) {
 	}
 }
 
-// settled waits for the publication in flight, if there is one. A map that is
-// prepared from the state before a publication may be refused after it, so a
-// checkpoint asks this first: before WALStore.mu, which that fsync must not
-// hold up (see view), and without the leader role, so a queued Sync does not
-// delay the preparation.
-func (p *descriptorPublisherV3) settled() {
-	p.descMu.Lock()
-	p.descMu.Unlock() //nolint:staticcheck // an empty critical section: waiting is the point
+// lockSettled waits for the publication in flight, if there is one, and takes
+// storeMu, WALStore.mu. A map that is prepared from the state before a
+// publication may be refused after it, so a checkpoint captures the map under
+// this. It waits without storeMu, which that fsync must not hold up (see view),
+// and without the leader role, so a queued Sync does not delay the preparation.
+// The next map waits for storeMu before its publication begins. One that got
+// storeMu first is waited for too; a Sync that did changes no map.
+func (p *descriptorPublisherV3) lockSettled(storeMu sync.Locker) {
+	for {
+		p.descMu.Lock()
+		p.descMu.Unlock() //nolint:staticcheck // an empty critical section: waiting is the point
+		p.note("settled")
+		storeMu.Lock()
+		if !p.mapInFlight.Load() {
+			return
+		}
+		storeMu.Unlock()
+	}
 }
 
 // current returns the authoritative descriptor. It takes no lock (see view).
@@ -184,6 +197,7 @@ func (p *descriptorPublisherV3) publishWithMapV3(storeMu sync.Locker, snap func(
 		}
 		p.descMu.Lock()
 		p.note("lock descMu")
+		p.mapInFlight.Store(prepared != nil)
 		storeMu.Unlock()
 		p.note("unlock WALStore.mu")
 	} else {
@@ -192,6 +206,7 @@ func (p *descriptorPublisherV3) publishWithMapV3(storeMu sync.Locker, snap func(
 	}
 	defer func() {
 		p.note("unlock descMu")
+		p.mapInFlight.Store(false)
 		p.descMu.Unlock()
 	}()
 	return p.publishLockedWithMapV3(mutate, prepared)

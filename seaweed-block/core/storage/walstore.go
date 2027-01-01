@@ -1053,9 +1053,10 @@ func (s *WALStore) syncWithPhases(phases *SyncPhaseStats) (uint64, error) {
 		phases.CompletionWaitNs += time.Since(at).Nanoseconds()
 	}
 	// A recovery or a reset since the capture refuses the acknowledgement, and
-	// so does an install that runs. Each of them holds s.mu from its first
-	// change to its last. It holds the leader role too, but a Sync that asked
-	// for that role here would wait for the fsync of the next batch.
+	// so does an install that runs. The first two hold s.mu from their first
+	// change to their last; an install holds it while it begins, and its state
+	// refuses until it has ended. Each holds the leader role too, but a Sync
+	// that asked for it here would wait for the fsync of the next batch.
 	if v.recoverGen.Load() != targetGen {
 		s.mu.Unlock()
 		return 0, errV3RecoveredMeanwhile
