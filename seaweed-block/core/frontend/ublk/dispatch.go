@@ -155,7 +155,7 @@ func (h handler) serve(ctx context.Context, r request, buf []byte) (result int32
 		return errno(syscall.EIO)
 	}
 	if r.flags&ioFlagFUA != 0 {
-		if err := h.backend.Sync(ctx); err != nil {
+		if err := frontend.SyncFUA(ctx, h.backend); err != nil {
 			return errno(syscall.EIO)
 		}
 	}

@@ -100,7 +100,7 @@ func (s protocolServer) serve(ctx context.Context, rw io.ReadWriter) error {
 			n, err := s.backend.Write(writeCtx, int64(offset), data)
 			cancel()
 			if err == nil && n == len(data) && command&nbdCmdFUA != 0 {
-				err = s.backend.Sync(ctx)
+				err = frontend.SyncFUA(ctx, s.backend)
 			}
 			if err != nil || n != len(data) {
 				if err := writeReply(rw, handle, syscall.EIO, nil); err != nil {
