@@ -343,17 +343,25 @@ func TestG15e_BlockmasterLauncherTickRemovesManifestAfterVolumeDelete(t *testing
 	if want := "volume pvc-a: " + noPVC + "\nvolume pvc-c: " + noPVC; said[want] != 20 {
 		t.Errorf("twenty passes say %v, want %q each time", said, want)
 	}
+	// Once all three have a file, pvc-a is deleted. Its file goes in a pass that
+	// has no manifests for pvc-c, whose own stays.
+	if err := runLifecycleLauncherTick(h, f); err != nil {
+		t.Fatal(err)
+	}
 	if err := stores.Placements.DeletePlacement("pvc-a"); err != nil {
 		t.Fatalf("delete placement: %v", err)
 	}
 	if err := stores.Volumes.DeleteVolume("pvc-a"); err != nil {
 		t.Fatalf("delete volume: %v", err)
 	}
-	if err := runLifecycleLauncherTick(h, f); err != nil {
+	if err := runLifecycleLauncherTick(h, named); fmt.Sprint(err) != "volume pvc-c: "+noPVC {
 		t.Fatalf("second launcher tick: %v", err)
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("manifest still exists after delete or stat err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "sw-blockvolume-pvc-c-r1.yaml")); err != nil {
+		t.Errorf("pvc-c has lost its manifest: %v", err)
 	}
 }
 

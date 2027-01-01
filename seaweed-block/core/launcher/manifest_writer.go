@@ -46,8 +46,9 @@ func WriteRenderedManifests(dir string, manifests []RenderedManifest) error {
 // SyncRenderedManifests makes dir contain exactly the rendered manifest set
 // managed by this launcher. It writes desired manifests first, then removes
 // stale *.yaml files, so a transient write failure does not erase the last
-// usable desired state.
-func SyncRenderedManifests(dir string, manifests []RenderedManifest) error {
+// usable desired state. The files of the volumes in missing, which manifests
+// could not be made for, are not stale.
+func SyncRenderedManifests(dir string, manifests []RenderedManifest, missing map[string]error) error {
 	if err := WriteRenderedManifests(dir, manifests); err != nil {
 		return err
 	}
@@ -63,7 +64,19 @@ func SyncRenderedManifests(dir string, manifests []RenderedManifest) error {
 		if entry.IsDir() || filepath.Ext(entry.Name()) != ".yaml" || desired[entry.Name()] {
 			continue
 		}
-		if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil && !os.IsNotExist(err) {
+		path := filepath.Join(dir, entry.Name())
+		if len(missing) > 0 {
+			raw, err := os.ReadFile(path)
+			if err != nil && !os.IsNotExist(err) {
+				return fmt.Errorf("launcher: read manifest %s: %w", entry.Name(), err)
+			}
+			// What is not a manifest names no volume, and goes as before.
+			identity, _ := DecodeRenderedDeploymentIdentity(RenderedManifest{Name: entry.Name(), YAML: raw})
+			if _, ok := missing[identity.Labels[LabelVolume]]; ok {
+				continue
+			}
+		}
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			return fmt.Errorf("launcher: remove stale manifest %s: %w", entry.Name(), err)
 		}
 	}
