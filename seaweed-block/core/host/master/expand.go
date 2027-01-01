@@ -221,13 +221,6 @@ func (h *Host) replicaStores(volumeID string) (primary string, stores map[string
 	return primary, stores
 }
 
-// wake makes volumeID's subscribers get its current assignment again.
-func (s *storeAttestations) wake(volumeID string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.notifyLocked(volumeID)
-}
-
 // refuseSmallStores marks the slots whose store is smaller than their volume:
 // the replica was away when the volume grew. It cannot be the primary until it
 // has grown too, or its hosts would see their disk shrink. A size that is not
