@@ -31,6 +31,7 @@ func connectedAs(t *testing.T, nodeID string) nvmeHostIdentity {
 	}
 	got := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
 	want := []string{"connect", "-t", "tcp", "-a", "10.0.0.1", "-s", "4420", "-n", nvmeSubsysNQN, "--hostnqn", "", "--hostid", ""}
+	want = append(want, "--ctrl-loss-tmo=180", "--reconnect-delay=2") // docs/operator-guide.md, "Host connect settings"
 	if len(got) != len(want) {
 		t.Fatalf("nvme ran with %q", got)
 	}
