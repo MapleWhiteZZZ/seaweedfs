@@ -175,6 +175,9 @@ Multi-node behavior:
 - CHAP enabled,
 - loopback publish-target rejection recorded in values.
 
+With volumes of three replicas, add `--blockmasters 3`: with one blockmaster, no volume gets another primary while
+blockmaster's node is down. See [several blockmasters](blockmaster-peers.md#on-kubernetes).
+
 Inspect the generated values:
 
 ```bash

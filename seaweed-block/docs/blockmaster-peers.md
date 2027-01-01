@@ -31,6 +31,24 @@ blockmaster --authority-store=/var/lib/sw-block/master/authority --lifecycle-sto
 - **Exit and restart.** A host that led and cannot reach most of the others exits. Run blockmaster under something
   that starts it again (systemd, Kubernetes).
 
+## On Kubernetes
+
+Name three of `blockNodes` in the values, or let `sw-block ops generate-helm-values --blockmasters 3` do it:
+
+```yaml
+blockmaster:
+  peers: [node-a, node-b, node-c]
+```
+
+The chart then runs blockmaster on each of them, and its Service leads to all three. `helm upgrade` replaces them one
+at a time.
+
+**A release that runs already** keeps its state when the first name is the node that has blockmaster's stores
+(`blockmaster.nodeSelector`); the chart refuses another order. Until all three run, for about half a minute, there is no
+blockmaster. The volumes serve on.
+
+Each node has its own `audit.log`, of the time when its blockmaster led.
+
 ## What happens when
 
 | | |

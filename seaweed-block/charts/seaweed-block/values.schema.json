@@ -36,6 +36,8 @@
           "additionalProperties": { "type": "string" }
         },
         "iscsiPortalPort": { "type": "integer", "minimum": 0, "maximum": 65535 },
+        "peers": { "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1 } },
+        "peerPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
         "failbackRuntimeRPC": { "type": "boolean" },
         "durableImpl": { "type": "string", "enum": ["walstore"] },
         "durableWALMultiBlockRecords": { "type": "boolean" },

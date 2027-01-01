@@ -1727,6 +1727,7 @@ type helmValuesBlockmaster struct {
 	// hostpath default is never inherited silently.
 	StateHostPath *string           `yaml:"stateHostPath,omitempty"`
 	NodeSelector  map[string]string `yaml:"nodeSelector,omitempty"`
+	Peers         []string          `yaml:"peers,omitempty"`
 }
 
 type helmValuesRestart struct {
@@ -1814,6 +1815,7 @@ func runOpsGenerateHelmValues(args []string, stdout, stderr io.Writer) int {
 		frontendIPMapRaw   string
 		frontendClass      string
 		timeout            time.Duration
+		blockmasters       int
 	)
 	fs.StringVar(&outPath, "out", "", "output Helm values.yaml path")
 	fs.StringVar(&outPath, "o", "", "output Helm values.yaml path")
@@ -1821,6 +1823,7 @@ func runOpsGenerateHelmValues(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&image, "image", "", "sw-block image reference (default: the image of the chart's own release)")
 	fs.StringVar(&csiImage, "csi-image", "", "sw-block CSI image reference (default: the image of the chart's own release)")
 	fs.IntVar(&replicationFactor, "replication-factor", 1, "storage class replication factor")
+	fs.IntVar(&blockmasters, "blockmasters", 1, "how many of the selected nodes run blockmaster, 1, 3 or 5: with 3, volumes still get another primary when the node of the one that decides is gone; for a release that runs already, see docs/blockmaster-peers.md")
 	fs.StringVar(&ackProfile, "ack-profile", "best-effort", "replication ACK profile: best-effort, sync-quorum, or sync-all")
 	fs.StringVar(&storageClass, "storageclass", "sw-block-dynamic", "StorageClass name")
 	fs.StringVar(&protocol, "protocol", "iscsi", "StorageClass frontend protocol: iscsi or nvme")
@@ -1925,6 +1928,11 @@ func runOpsGenerateHelmValues(args []string, stdout, stderr io.Writer) int {
 		return ops.VolumeStatusExitInvalid
 	}
 
+	if blockmasters != 1 && (blockmasters != 3 && blockmasters != 5 || blockmasters > len(selected) || restartPersistence != "hostpath") {
+		fmt.Fprintf(stderr, "sw-block ops generate-helm-values: --blockmasters=%d: want 1, 3 or 5, as many selected Ready nodes (selected=%d), and --restart-persistence=hostpath\n", blockmasters, len(selected))
+		return ops.VolumeStatusExitInvalid
+	}
+
 	multiNode := len(selected) > 1
 	externalISCSI := multiNode && protocol == "iscsi"
 	externalNVMe := protocol == "nvme" && (multiNode || nvmeTransport == "rdma")
@@ -1974,6 +1982,11 @@ func runOpsGenerateHelmValues(args []string, stdout, stderr io.Writer) int {
 		masterPath := path.Join(stateHostPath, "master")
 		values.Blockmaster = &helmValuesBlockmaster{StateHostPath: &masterPath, NodeSelector: map[string]string{"kubernetes.io/hostname": selected[0].Name}}
 		values.Restart.StateHostPath = path.Join(stateHostPath, "volumes")
+		for _, node := range selected[:blockmasters] {
+			if blockmasters > 1 {
+				values.Blockmaster.Peers = append(values.Blockmaster.Peers, node.Name)
+			}
+		}
 	} else {
 		ephemeral := ""
 		values.Blockmaster = &helmValuesBlockmaster{StateHostPath: &ephemeral}
@@ -2042,6 +2055,7 @@ func runOpsGenerateHelmValues(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "nvme_transport=%s\n", nvmeTransport)
 	fmt.Fprintf(stdout, "replication_factor=%d\n", replicationFactor)
 	fmt.Fprintf(stdout, "ack_profile=%s\n", ackProfile)
+	fmt.Fprintf(stdout, "blockmasters=%d\n", blockmasters)
 	if ackProfile != "best-effort" {
 		fmt.Fprintf(stdout, "warning=ack profile %s is for a new install: replicated volumes that already run best-effort stop serving under it\n", ackProfile)
 	}

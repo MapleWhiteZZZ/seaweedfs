@@ -80,6 +80,10 @@ Never start it on an older copy of the directory
 ([why](../../docs/volume-lifecycle.md#do-not)): for a volume that is in the copy
 it takes the replicas of that time for the right ones, and ends the others.
 
+With one blockmaster, no volume gets another primary while that node is down. With three nodes,
+`blockmaster.peers` runs it on all of them, and another one takes over:
+[Several blockmasters](../../docs/blockmaster-peers.md#on-kubernetes).
+
 Install into the namespace that holds the TLS Secrets:
 
 ```bash
