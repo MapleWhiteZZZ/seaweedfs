@@ -271,7 +271,7 @@ func parseFlagsWithOutput(args []string, readFile func(string) ([]byte, error), 
 	fs.DurationVar(&f.walHold.HostIOTimeout, "host-io-timeout", writePolicy.HostIOTimeout, "operator-declared host I/O timeout (host_io_timeout); set to match your hosts when changing io_timeout")
 	fs.StringVar(&f.logLevel, "log-level", "info", "log verbosity: info or debug; timestamps are UTC with microseconds")
 	fs.Int64Var(&f.memoryLimitMiB, "memory-limit-mib", 4*storage.DefaultCutPayloadMemoryBudget/(1<<20), "process Go soft memory limit in MiB; unset: 90% of the effective cgroup v2 memory.max, or 256 MiB without a limit or when it cannot be derived (one WARN says why); 0 preserves GOMEMLIMIT; explicit GOMEMLIMIT is preserved unless this flag is set")
-	fs.StringVar(&f.masterAddr, "master", "", "master gRPC address (required)")
+	fs.StringVar(&f.masterAddr, "master", "", "master gRPC address (required); with blockmaster --peers, those of all its hosts with commas between them")
 	fs.StringVar(&f.serverID, "server-id", "", "this server identity (required)")
 	fs.StringVar(&f.masterTLS.Cert, "master-tls-cert", "", "this node's certificate (PEM) for mutual TLS to blockmaster; its CN must equal --server-id")
 	fs.StringVar(&f.masterTLS.Key, "master-tls-key", "", "the key of --master-tls-cert (PEM)")

@@ -46,7 +46,7 @@ func parseFlags(args []string) (flags, error) {
 	var f flags
 	fs := flag.NewFlagSet("blockcsi", flag.ContinueOnError)
 	fs.StringVar(&f.endpoint, "endpoint", "unix:///var/lib/kubelet/plugins/block.csi.seaweedfs.com/csi.sock", "CSI endpoint, e.g. unix:///path/csi.sock or tcp://127.0.0.1:0")
-	fs.StringVar(&f.masterAddr, "master", "", "blockmaster gRPC address for read-only publish-target lookup")
+	fs.StringVar(&f.masterAddr, "master", "", "blockmaster gRPC address for read-only publish-target lookup; with blockmaster --peers, those of all its hosts with commas between them")
 	fs.StringVar(&f.masterTLS.Cert, "master-tls-cert", "", "certificate presented to blockmaster (mutual TLS; with --master-tls-key and --master-ca)")
 	fs.StringVar(&f.masterTLS.Key, "master-tls-key", "", "key of --master-tls-cert")
 	fs.StringVar(&f.masterTLS.CA, "master-ca", "", "CA that blockmaster's certificate must verify against")

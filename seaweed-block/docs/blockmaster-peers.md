@@ -24,7 +24,9 @@ blockmaster --authority-store=/var/lib/sw-block-master/authority --lifecycle-sto
   stores refuses to start.
 - **Each host finds itself in the list** by its addresses; `--peer-self` names it when that is not clear.
 - **Each host listens at `--listen`.** One that does not run blockmaster passes the connections on, so a client can
-  use the address of any host, or one that leads to all of them, such as a Kubernetes Service.
+  use the address of any host, or one that leads to all of them, such as a Kubernetes Service. Without such an
+  address give `--master` of `blockvolume`, `blockcsi` and `sw-block` all three:
+  `--master=192.0.2.1:9333,192.0.2.2:9333,192.0.2.3:9333`. They use the first that answers.
 - **Certificates.** The peers use `--tls-cert`. A volume host has a certificate of the same CA, so a peer is known
   by a name: the first DNS name in the certificate of each must be in the certificates of the others. The one
   certificate on all hosts will do.

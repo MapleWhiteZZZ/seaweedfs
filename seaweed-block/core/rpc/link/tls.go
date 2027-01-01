@@ -4,7 +4,9 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"net"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
@@ -12,6 +14,8 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/keepalive"
+	"google.golang.org/grpc/resolver"
+	"google.golang.org/grpc/resolver/manual"
 )
 
 // TLSFiles names one side's files for a mutual-TLS link to or from
@@ -238,7 +242,24 @@ func ConnectionAge(age time.Duration) grpc.ServerOption {
 // DialMaster opens a lazy connection to blockmaster: mutual TLS when tls is
 // non-nil (ClientCredentials), plaintext otherwise (development mode); opts
 // follow. SeaweedFS links use DialSeaweedFS: they are not master links.
+//
+// target can be the addresses of several blockmasters with commas between them
+// (blockmaster --peers). Each of them leads to the one that runs: the link uses
+// the first that answers.
 func DialMaster(target string, tls grpc.DialOption, opts ...grpc.DialOption) (*grpc.ClientConn, error) {
+	if strings.Contains(target, ",") {
+		list := manual.NewBuilderWithScheme("blockmasters")
+		var state resolver.State
+		for _, addr := range strings.Split(target, ",") {
+			if _, _, err := net.SplitHostPort(addr); err != nil {
+				return nil, answer.LocalConfiguration(fmt.Errorf("blockmaster address %q in %q: %w", addr, target, err))
+			}
+			// Each certificate is checked against the address it was dialed at.
+			state.Addresses = append(state.Addresses, resolver.Address{Addr: addr, ServerName: addr})
+		}
+		list.InitialState(state)
+		target, opts = "blockmasters:///"+target, append(opts[:len(opts):len(opts)], grpc.WithResolvers(list))
+	}
 	if tls == nil {
 		return Dial(target, opts...)
 	}
