@@ -1,0 +1,101 @@
+# Alerts on the metrics of Seaweed Block (docs/operator-guide.md, "Metrics"): a
+# rule file of Prometheus. The chart installs it with
+# metrics.prometheusRule.enabled; elsewhere name it in rule_files.
+groups:
+  - name: seaweed-block
+    rules:
+      - alert: SeaweedBlockMasterMissing
+        expr: absent(swblock_master_info)
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: No blockmaster answers a scrape
+          description: Volumes go on, but a primary that fails now is not replaced.
+      - alert: SeaweedBlockVolumeNotServed
+        expr: swblock_master_volume_primary_ready == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: Volume {{ $labels.volume }} has no primary that is ready
+          description: Its hosts wait. cluster.status in sw-block shell names the reason.
+      - alert: SeaweedBlockWritesNotAcknowledged
+        expr: swblock_volume_replicas_in_sync < swblock_volume_replicas_required
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: Volume {{ $labels.volume }} acknowledges no flush
+          description: Only {{ $value }} of its replicas can confirm one. swblock_replica_state tells the state of the others.
+      - alert: SeaweedBlockRequestsStuck
+        expr: min_over_time(swblock_io_in_progress[2m]) > 0 and rate(swblock_io_duration_seconds_count[2m]) == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: Volume {{ $labels.volume }} has a {{ $labels.op }} in progress and completes none
+          description: Its disk or a replica does not answer.
+      - alert: SeaweedBlockLogStuck
+        expr: swblock_wal_reclaim_degraded == 1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: The log of volume {{ $labels.volume }} is full and frees no space
+          description: Its writes are refused. The disk of this replica is too slow or does not answer.
+      - alert: SeaweedBlockIOErrors
+        expr: increase(swblock_io_errors_total{class="permanent"}[5m]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: Volume {{ $labels.volume }} answered a {{ $labels.op }} with an error that its guest sees
+          description: Look for a failing disk in the log of blockvolume.
+      - alert: SeaweedBlockReplicaMissing
+        expr: swblock_master_volume_replicas_ready < swblock_master_volume_replicas_desired
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: Volume {{ $labels.volume }} has {{ $value }} replicas that are ready, and should have more
+          description: One is down, catches up or waits for a rebuild. The next failure can stop the volume.
+      - alert: SeaweedBlockServerSilent
+        expr: time() - swblock_master_server_last_heartbeat_timestamp_seconds > 60 and on(server) swblock_master_server_replicas > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: Server {{ $labels.server }} has not reported for {{ $value | humanizeDuration }}
+          description: The server, its network or all its volumes are down.
+      - alert: SeaweedBlockPrimaryKeepsMoving
+        expr: increase(swblock_master_assignments_total{cause="failover"}[1h]) > 2
+        labels:
+          severity: warning
+        annotations:
+          summary: The primary of volume {{ $labels.volume }} was replaced {{ $value | humanize }} times in an hour
+          description: Each time its hosts wait for some seconds.
+      - alert: SeaweedBlockFlushSlow
+        # 0.1 s suits SSDs. Set it by what your disks and network do.
+        expr: histogram_quantile(0.99, sum by (volume, le) (rate(swblock_io_duration_seconds_bucket{op="flush"}[5m]))) > 0.1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: 1 of 100 flushes of volume {{ $labels.volume }} takes {{ $value | humanizeDuration }} or longer
+          description: A database on it waits that long for a commit.
+      - alert: SeaweedBlockDiskAlmostFull
+        expr: min by (server) (swblock_disk_free_bytes / swblock_disk_size_bytes) < 0.1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: The disk with the volumes of server {{ $labels.server }} has {{ $value | humanizePercentage }} free
+          description: When it is full, writes to all volumes on the server fail.
+      - alert: SeaweedBlockDiskOvercommitted
+        expr: sum by (server) (swblock_disk_growth_bytes) > min by (server) (swblock_disk_free_bytes)
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: The volumes on server {{ $labels.server }} can still grow by {{ $value | humanize1024 }}B, more than its disk has free
+          description: They are sparse and take more space as their guests write. Move a volume away or enlarge the disk before it is full.
