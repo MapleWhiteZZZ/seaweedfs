@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/lifecycle"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
@@ -40,13 +41,15 @@ type nodeAttachments struct {
 	dir  string // "": memory only
 	last uint64
 	vols map[string]nodeAttachment
+	// changed[volume] is closed (and dropped) when the volume's record changes.
+	changed map[string]chan struct{}
 }
 
 // errAttachedElsewhere refuses an attach while another node has the volume.
 var errAttachedElsewhere = errors.New("the volume is attached to another node")
 
 func loadNodeAttachments(dir string) (*nodeAttachments, error) {
-	a := &nodeAttachments{dir: dir, vols: map[string]nodeAttachment{}}
+	a := &nodeAttachments{dir: dir, vols: map[string]nodeAttachment{}, changed: map[string]chan struct{}{}}
 	if dir == "" {
 		return a, nil
 	}
@@ -102,7 +105,43 @@ func (a *nodeAttachments) setLocked(volume, node string) error {
 		return err
 	}
 	a.last, a.vols[volume] = next.Number, next
+	a.notifyLocked(volume)
 	return nil
+}
+
+// watch returns a channel closed at the next change of the volume's record.
+func (a *nodeAttachments) watch(volume string) <-chan struct{} {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	ch, ok := a.changed[volume]
+	if !ok {
+		ch = make(chan struct{})
+		a.changed[volume] = ch
+	}
+	return ch
+}
+
+func (a *nodeAttachments) notifyLocked(volume string) {
+	if ch, ok := a.changed[volume]; ok {
+		close(ch)
+		delete(a.changed, volume)
+	}
+}
+
+func (a *nodeAttachments) get(volume string) (nodeAttachment, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	r, ok := a.vols[volume]
+	return r, ok
+}
+
+// wire is the volume's record as an assignment carries it, nil without one.
+func (a *nodeAttachments) wire(volume string) *control.NodeAttachment {
+	r, ok := a.get(volume)
+	if !ok {
+		return nil
+	}
+	return &control.NodeAttachment{NodeId: r.Node, Number: r.Number}
 }
 
 // forget drops the record of a deleted volume.
@@ -116,6 +155,7 @@ func (a *nodeAttachments) forget(volume string) error {
 		return err
 	}
 	delete(a.vols, volume)
+	a.notifyLocked(volume)
 	return nil
 }
 
@@ -142,26 +182,71 @@ func (a *nodeAttachments) storeLocked(last uint64, volume string, r *nodeAttachm
 	return lifecycle.WriteRecordFile(a.dir, nodeAttachmentFile, b)
 }
 
-// AttachVolume records the node that may use the volume.
+// attachWait bounds how long an attach waits for the primary. The CSI attacher
+// gives a call 15 s by default, and calls again.
+const attachWait = 10 * time.Second
+
+// attachPoll is how often the wait looks at the primary's last heartbeat.
+const attachPoll = 50 * time.Millisecond
+
+// AttachVolume records the node that may use the volume, and answers once the
+// primary goes by the record: from then on no write of a node before can reach
+// the volume. Only the attach waits, never the detach: a volume whose primary is
+// gone can still be detached from a node that is taken down.
 func (s *services) AttachVolume(ctx context.Context, req *control.AttachVolumeRequest) (*control.AttachVolumeResponse, error) {
 	volume, node := req.GetVolumeId(), req.GetNodeId()
 	if volume == "" || node == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume_id and node_id are required")
 	}
+	if err := s.recordAttach(volume, node); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, attachWait)
+	defer cancel()
+	tick := time.NewTicker(attachPoll)
+	defer tick.Stop()
+	for {
+		r, _ := s.host.nodes.get(volume)
+		if r.Node != node {
+			return nil, status.Errorf(codes.Aborted, "volume %q was detached from node %q during the attach", volume, node)
+		}
+		if s.attachmentInForce(volume, r.Number) {
+			return &control.AttachVolumeResponse{}, nil
+		}
+		select {
+		case <-tick.C:
+		case <-ctx.Done():
+			return nil, status.Errorf(codes.Unavailable, "volume %q: its primary has not confirmed yet that only node %q gets in", volume, node)
+		}
+	}
+}
+
+// attachmentInForce: the frontend of the volume's primary goes by record number,
+// or does not go by any.
+func (s *services) attachmentInForce(volume string, number uint64) bool {
+	line, ok := s.host.Publisher().VolumeAuthorityLine(volume)
+	if !ok || !line.Assigned {
+		return false
+	}
+	_, slot, ok := s.host.holderSlotFact(volume, line.ReplicaID, line.Epoch)
+	return ok && (slot.AttachmentInForce == nil || *slot.AttachmentInForce == number)
+}
+
+func (s *services) recordAttach(volume, node string) error {
 	// A delete forgets the record under the same lock.
 	s.host.workspaceMu.Lock()
 	defer s.host.workspaceMu.Unlock()
 	if line, ok := s.host.Publisher().VolumeAuthorityLine(volume); !ok || !line.Assigned {
-		return nil, status.Errorf(codes.NotFound, "volume %q has no primary", volume)
+		return status.Errorf(codes.NotFound, "volume %q has no primary", volume)
 	}
 	err := s.host.nodes.attach(volume, node)
 	if errors.Is(err, errAttachedElsewhere) {
-		return nil, status.Error(codes.FailedPrecondition, err.Error())
+		return status.Error(codes.FailedPrecondition, err.Error())
 	}
 	if err != nil {
-		return nil, status.Errorf(codes.Unavailable, "attach volume %q to node %q: %v", volume, node, err)
+		return status.Errorf(codes.Unavailable, "attach volume %q to node %q: %v", volume, node, err)
 	}
-	return &control.AttachVolumeResponse{}, nil
+	return nil
 }
 
 // DetachVolume takes the volume from the node.

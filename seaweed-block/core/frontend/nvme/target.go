@@ -112,6 +112,9 @@ type Target struct {
 	// rights, if set, lets only the host in that an attach named; set before
 	// Start, its state guarded by ctrlMu.
 	rights *hostRights
+	// nodes, if set, lets only the node in that has the volume; set before
+	// Start, its state guarded by ctrlMu.
+	nodes *nodeGate
 
 	stats targetStats
 }
@@ -211,8 +214,8 @@ func (t *Target) releaseAdminController(ctrl *adminController) {
 const loginWait = frontend.WriteCommandBudget + time.Second
 
 // enterAdmin makes s the admin queue of a new controller, or returns nil and the
-// status of the refusal: its host does not have the right (hostRights), or the
-// target is busy: another host is connected, or the sessions of this host's
+// status of the refusal: its host does not have the right (hostRights), its node
+// does not have the volume (nodeGate), or the target is busy: another host is connected, or the sessions of this host's
 // login before have not ended in time. The same host is the same name and
 // identifier; its new login ends the old one.
 func (t *Target) enterAdmin(ctx context.Context, s *Session, cd *ConnectData) (*adminController, uint16) {
@@ -261,6 +264,11 @@ func (t *Target) tryEnterAdmin(ctx context.Context, s *Session, cd *ConnectData)
 	}
 	if refused := t.rights.refuse(cd); refused != 0 {
 		return nil, nil, refused
+	}
+	if !t.nodes.admits(cd.HostNQN, cd.HostID) {
+		// No Do Not Retry: the word of blockmaster that lets it in may be on
+		// its way.
+		return nil, nil, MakeStatusField(SCTCommandSpecific, SCConnectInvalidHost, false)
 	}
 	for _, old := range t.ctrls {
 		return nil, old, 0

@@ -855,7 +855,9 @@ type LifecycleServiceClient interface {
 	RetireHost(ctx context.Context, in *RetireHostRequest, opts ...grpc.CallOption) (*RetireHostResponse, error)
 	// AttachVolume records the one node (of the CSI driver, not a server id)
 	// that may use the volume. Refused (FAILED_PRECONDITION) while another
-	// node has it. For the node that has it, nothing changes.
+	// node has it. For the node that has it, nothing changes. It answers once
+	// the primary's frontend goes by the record (attachment_in_force), or
+	// UNAVAILABLE, and the call can be made again.
 	AttachVolume(ctx context.Context, in *AttachVolumeRequest, opts ...grpc.CallOption) (*AttachVolumeResponse, error)
 	// DetachVolume takes the volume from the node. A node that does not have
 	// it is answered OK and changes nothing, so a late or repeated call never
@@ -1054,7 +1056,9 @@ type LifecycleServiceServer interface {
 	RetireHost(context.Context, *RetireHostRequest) (*RetireHostResponse, error)
 	// AttachVolume records the one node (of the CSI driver, not a server id)
 	// that may use the volume. Refused (FAILED_PRECONDITION) while another
-	// node has it. For the node that has it, nothing changes.
+	// node has it. For the node that has it, nothing changes. It answers once
+	// the primary's frontend goes by the record (attachment_in_force), or
+	// UNAVAILABLE, and the call can be made again.
 	AttachVolume(context.Context, *AttachVolumeRequest) (*AttachVolumeResponse, error)
 	// DetachVolume takes the volume from the node. A node that does not have
 	// it is answered OK and changes nothing, so a late or repeated call never

@@ -58,6 +58,9 @@ type HeartbeatSlot struct {
 	EvidenceScore   uint64
 	Incarnation     string
 	UnhealthyReason string
+	// AttachmentInForce is the number of the node attachment that the slot's
+	// frontend goes by; raw fact, nil when the frontend does not go by it.
+	AttachmentInForce *uint64
 	// LocalRoleClaim is the V2 "I think I am" role flag, mapped
 	// one-to-one into the V3 Observation shape without
 	// reinterpretation. Two servers each sending LocalRolePrimary
@@ -85,19 +88,20 @@ func HeartbeatToObservation(msg HeartbeatMessage) (Observation, error) {
 	for _, s := range msg.Slots {
 		frontends := append([]FrontendTargetFact(nil), s.Frontends...)
 		slots = append(slots, SlotFact{
-			VolumeID:        s.VolumeID,
-			ReplicaID:       s.ReplicaID,
-			DataAddr:        s.DataAddr,
-			CtrlAddr:        s.CtrlAddr,
-			Frontends:       frontends,
-			Reachable:       s.Reachable,
-			ReadyForPrimary: s.ReadyForPrimary,
-			Eligible:        s.Eligible,
-			Withdrawn:       s.Withdrawn,
-			EvidenceScore:   s.EvidenceScore,
-			Incarnation:     s.Incarnation,
-			UnhealthyReason: s.UnhealthyReason,
-			LocalRoleClaim:  s.LocalRoleClaim,
+			VolumeID:          s.VolumeID,
+			ReplicaID:         s.ReplicaID,
+			DataAddr:          s.DataAddr,
+			CtrlAddr:          s.CtrlAddr,
+			Frontends:         frontends,
+			Reachable:         s.Reachable,
+			ReadyForPrimary:   s.ReadyForPrimary,
+			Eligible:          s.Eligible,
+			Withdrawn:         s.Withdrawn,
+			EvidenceScore:     s.EvidenceScore,
+			Incarnation:       s.Incarnation,
+			UnhealthyReason:   s.UnhealthyReason,
+			AttachmentInForce: s.AttachmentInForce,
+			LocalRoleClaim:    s.LocalRoleClaim,
 		})
 	}
 

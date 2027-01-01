@@ -756,12 +756,21 @@ func (s *services) SubscribeAssignments(req *control.SubscribeRequest, stream co
 	if s.host.attest != nil {
 		storesChanged = s.host.attest.watch(req.VolumeId)
 	}
+	// So does a change of the node that has the volume.
+	nodeChanged := s.host.nodes.watch(req.VolumeId)
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-storesChanged:
 			storesChanged = s.host.attest.watch(req.VolumeId)
+			if current != nil {
+				if err := stream.Send(current()); err != nil {
+					return err
+				}
+			}
+		case <-nodeChanged:
+			nodeChanged = s.host.nodes.watch(req.VolumeId)
 			if current != nil {
 				if err := stream.Send(current()); err != nil {
 					return err
@@ -1178,19 +1187,20 @@ func heartbeatFromWire(r *control.HeartbeatReport) authority.HeartbeatMessage {
 	slots := make([]authority.HeartbeatSlot, 0, len(r.Slots))
 	for _, s := range r.Slots {
 		slots = append(slots, authority.HeartbeatSlot{
-			VolumeID:        s.VolumeId,
-			ReplicaID:       s.ReplicaId,
-			DataAddr:        s.DataAddr,
-			CtrlAddr:        s.CtrlAddr,
-			Frontends:       frontendTargetsFromWire(s.Frontends),
-			Reachable:       s.Reachable,
-			ReadyForPrimary: s.ReadyForPrimary,
-			Eligible:        s.Eligible,
-			Withdrawn:       s.Withdrawn,
-			EvidenceScore:   s.EvidenceScore,
-			Incarnation:     s.Incarnation,
-			UnhealthyReason: s.UnhealthyReason,
-			LocalRoleClaim:  authority.LocalRoleClaim(s.LocalRoleClaim),
+			VolumeID:          s.VolumeId,
+			ReplicaID:         s.ReplicaId,
+			DataAddr:          s.DataAddr,
+			CtrlAddr:          s.CtrlAddr,
+			Frontends:         frontendTargetsFromWire(s.Frontends),
+			Reachable:         s.Reachable,
+			ReadyForPrimary:   s.ReadyForPrimary,
+			Eligible:          s.Eligible,
+			Withdrawn:         s.Withdrawn,
+			EvidenceScore:     s.EvidenceScore,
+			Incarnation:       s.Incarnation,
+			UnhealthyReason:   s.UnhealthyReason,
+			AttachmentInForce: s.AttachmentInForce,
+			LocalRoleClaim:    authority.LocalRoleClaim(s.LocalRoleClaim),
 		})
 	}
 	return authority.HeartbeatMessage{
@@ -1319,6 +1329,7 @@ func (s *services) assignmentFact(info adapter.AssignmentInfo) *control.Assignme
 		LineIncarnation:    info.Incarnation,
 		AckProfile:         s.host.lineAckProfile(),
 		FormatLevel:        s.host.formatLevel(),
+		AttachedNode:       s.host.nodes.wire(info.VolumeID),
 	}
 	if info.Primary.StoreID != ([16]byte{}) {
 		id := info.Primary.StoreID
