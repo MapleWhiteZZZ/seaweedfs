@@ -240,6 +240,8 @@ core/frontend/nvmerdma/target.go	providerBackend.Sync	context.WithTimeout	1	per-
 core/frontend/ublk/device_linux.go	openWhenPresent	time.Now().Add	1	per-call	NONE: no model row maps this file yet	one ublk device open wait
 core/frontend/ublk/lifecycle.go	settleQueues	time.NewTimer	1	per-call	NONE: no model row maps this file yet	one bounded wait
 core/frontend/write_budget.go	WithWriteBudget	context.WithDeadline	1	per-call	NONE: no model row maps this file yet	one guest write command's budget
+core/frontend/write_through.go	Refusals.Take	context.WithTimeout	1	availability-contract	NONE: not-a-safety-bound: it only keeps a host out of a volume whose writes do not complete; a flush that ends later is a flush all the same	a new connection to a volume with --write-through: 2 s for a flush to get through; then it is closed and the host tries again
+core/frontend/write_through.go	Refusals.Take	time.After	1	control-timer	NONE: not-a-safety-bound: the pause between two of these flushes	100 ms, twice as long each time, within the 2 s
 core/host/master/format_gate.go	Host.failUncertainFormatFinalize	time.AfterFunc	1	availability-contract	FormatGate.Finalize	one-second fail-stop fallback independent of a blocked diagnostic sink
 core/host/master/host.go	New	http.Server.ReadHeaderTimeout	1	per-call	NONE: no model row maps this file yet	one HTTP request or connection
 core/host/master/host.go	New	http.Server.ReadTimeout	1	per-call	NONE: no model row maps this file yet	one HTTP request or connection

@@ -538,6 +538,29 @@ target stopped can be reported successful
 so a successful flush there is not proof either. The default `best-effort` acknowledges a write with no replica, and a
 `best-effort` volume is not failed over automatically: blockmaster holds it, `sw-block ops failover` refuses it, and
 the volume waits for its primary to return.
+
+**If no write that the guest saw complete may be missing after a failover, run every replica of the volume with
+`--write-through`.** It needs `--replication-ack` `sync-quorum` or `sync-all`. A write then completes only once it is on
+the disks of the replicas that the mode needs, as after a flush. An NVMe/TCP or iSCSI host sees a disk without a write
+cache and sends it no flush, so there is no flush either that could be reported successful too early. The price: a write
+without a flush waits for those disks too. A guest that flushes after each write, as a database does with its log, waits
+for them already. Take the option away only while no host is connected: a connected host goes on without flushes.
+
+**With `--write-through` a guest can also stay attached over a failover.** A replica that does not serve the volume ends
+the NVMe/TCP or iSCSI connection of its host and takes none: one that is not the primary, and a primary that has refused
+every write for 2 seconds, because it is cut off or too few replicas are there. The host holds the guest's I/O,
+connects again and sends the I/O again; an answer would have been an I/O error in the guest. It goes on at the new
+primary if the address that it connects to leads there, such as a virtual IP address that you move there, and at the same
+primary when the replicas are back; until then reads wait as well. blockvolume moves no address, and the address of one
+replica does not follow the primary. Without the option, or without such an address, recover the guest as after a crash.
+
+How long the host holds the I/O is its own setting; after that time the guest gets I/O errors. Set it to the longest
+outage that the guest shall wait out, and not below the time of a failover. For the disk of a virtual machine a day
+(86400) or -1, without an end, is a good value: `--ctrl-loss-tmo` of `nvme connect` (default 600 s),
+`node.session.timeo.replacement_timeout` of iSCSI (default 120 s; set it before the login). Over iSCSI, set the command
+timeout of the disk higher as well (`/sys/block/<disk>/device/timeout`, default 30 s, 300 is a good value): a command
+that is older than six times that is given up at its next refusal.
+
 Under a writing guest a single fault can stop writes until an operator
 acts. The limits, as they show on a running system:
 
@@ -561,8 +584,9 @@ acts. The limits, as they show on a running system:
   The wipe-and-add-again repair of v1.1.3 and earlier is not a procedure for v1.1.4.
 - **A durability shortfall is retried by the guest's host, then fails.** When the replicas that must acknowledge a
   write or flush cannot (`sync-quorum`: a quorum; `sync-all`: every replica), the target answers it not ready (NVMe
-  Namespace Not Ready with DNR clear, iSCSI NOT READY). The host retries it for its retry budget (NVMe retries, the
-  SCSI command timeout), and the guest gets `EIO` only if the replicas do not acknowledge within that budget. Through
+  Namespace Not Ready with DNR clear, iSCSI BUSY). The host retries it for its retry budget (NVMe retries, the
+  SCSI command timeout), and the guest gets `EIO` only if the replicas do not acknowledge within that budget (with
+  `--write-through` the guest waits for as long as its host holds the I/O, see above). Through
   v1.1.3 the write failed at once with `EIO`. With three replicas and `sync-quorum`, one replica left out as above
   plus one more fault loses the quorum; a single failover can already leave too few replicas, depending on timing.
 - **`sync-all` refuses every write while a replica that the primary counts is down.** A replica that was already down
@@ -572,7 +596,7 @@ acts. The limits, as they show on a running system:
   while it misses writes. `sync-quorum` waits for a majority. For what a
   failover can lose, see the [known issue](releases/replicated-volumes-preview.md#known-issue-up-to-v12x-a-failover-could-lose-flushed-writes).
 - **No path failover in the guest.** A guest on one target has no replica path to switch to. When an NVMe/TCP target
-  returns a stale-primary completion, it sets Do Not Retry. No path failover in a standalone setup or any
+  returns a stale-primary completion, it sets Do Not Retry (`--write-through`: it ends the connection, see above). No path failover in a standalone setup or any
   Kubernetes install: Stage 2 mounted failover (iSCSI ALUA/dm-multipath) is
   withdrawn for replicated volumes in v1.1.4, and the chart refuses it with a replication factor above 1
   ([v1.1.4 notes](releases/v1.1.4.md)). Do not configure host multipath across a volume's replica targets.

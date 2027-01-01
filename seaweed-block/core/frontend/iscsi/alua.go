@@ -1,6 +1,10 @@
 package iscsi
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+
+	"github.com/seaweedfs/seaweed-block/core/frontend"
+)
 
 // ALUAState is the SPC asymmetric logical unit access state exposed to OS
 // initiators. It is protocol reporting only; authority remains outside iSCSI.
@@ -44,8 +48,12 @@ func (h *SCSIHandler) aluaDataReject(op string) *SCSIResult {
 	if h.alua == nil {
 		return nil
 	}
+	return rejectUnlessActive(h.alua.ALUAState(), op)
+}
+
+func rejectUnlessActive(state ALUAState, op string) *SCSIResult {
 	ascq := ASCQTargetPortStandby
-	switch h.alua.ALUAState() {
+	switch state {
 	case ALUAActiveOptimized, ALUAActiveNonOptimized:
 		return nil
 	case ALUAUnavailable:
@@ -76,6 +84,12 @@ func (h *SCSIHandler) reportTargetPortGroups(cdb [16]byte) SCSIResult {
 	if h.alua == nil {
 		return illegalRequest(ASCInvalidOpcode, 0x00, "REPORT TARGET PORT GROUPS requires ALUA provider")
 	}
+	state := h.alua.ALUAState()
+	if r := rejectUnlessActive(state, "its state"); r != nil && frontend.WritesThrough(h.backend) {
+		// An initiator that reads this fails the guest's I/O by itself from then
+		// on, also at the next primary. So its connection ends (notServed).
+		return *r
+	}
 	allocLen := binary.BigEndian.Uint32(cdb[6:10])
 	data := make([]byte, 16)
 
@@ -95,7 +109,7 @@ func (h *SCSIHandler) reportTargetPortGroups(cdb [16]byte) SCSIResult {
 	//   data[12:14] : obsolete
 	//   data[14:16] : Relative Target Port Identifier
 	binary.BigEndian.PutUint32(data[0:4], 12)
-	data[4] = uint8(h.alua.ALUAState()) & 0x0f
+	data[4] = uint8(state) & 0x0f
 	// Support flags, one per ALUAState: T_SUP (bit 7) | U_SUP (bit 3) |
 	// S_SUP (bit 2) | AN_SUP (bit 1) | AO_SUP (bit 0).
 	data[5] = 0x8f

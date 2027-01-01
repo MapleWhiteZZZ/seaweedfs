@@ -71,6 +71,13 @@ type SCSIResult struct {
 	ASCQ     uint8
 	// Reason is diagnostic only; carried forward to SCSIError.
 	Reason string
+
+	refused bool // BUSY for lack of replicas, not of room: see frontend.Refusals
+}
+
+// notServed reports whether r says that this replica does not serve the volume.
+func (r SCSIResult) notServed() bool {
+	return r.Status == StatusCheckCondition && r.SenseKey == SenseNotReady
 }
 
 // AsError returns a non-nil *SCSIError iff r.Status != Good.
@@ -676,18 +683,18 @@ const (
 
 // buildModePages returns the requested pages. With changeable set it
 // returns the changeable-values mask instead: no parameter can be
-// changed (MODE SELECT applies nothing and refuses clearing WCE), so
+// changed (MODE SELECT applies nothing and refuses changing WCE), so
 // the page headers and lengths are preserved, and the parameter bytes
 // are zero.
 func (h *SCSIHandler) buildModePages(pageCode uint8, changeable bool) []byte {
 	var pages [][]byte
 	switch pageCode {
 	case 0x08: // Caching
-		pages = [][]byte{modePage08()}
+		pages = [][]byte{h.modePage08()}
 	case 0x0a: // Control
 		pages = [][]byte{modePage0A()}
 	case 0x3f: // All pages
-		pages = [][]byte{modePage08(), modePage0A()}
+		pages = [][]byte{h.modePage08(), modePage0A()}
 	default:
 		return nil
 	}
@@ -705,12 +712,16 @@ func (h *SCSIHandler) buildModePages(pageCode uint8, changeable bool) []byte {
 // completed write may still be buffered. SYNCHRONIZE_CACHE requests a
 // backend sync, and FUA writes keep their separate sync path. The cache
 // cannot be switched off: modeSelect refuses a page that clears WCE, as
-// NVMe Set Features refuses to disable the volatile write cache.
-func modePage08() []byte {
+// NVMe Set Features refuses to disable the volatile write cache. A volume
+// that answers a write only once it is durable has WCE=0, and it cannot be
+// switched on.
+func (h *SCSIHandler) modePage08() []byte {
 	page := make([]byte, 20)
 	page[0] = 0x08 // page code
 	page[1] = 18   // page length (20 - 2)
-	page[2] = 0x04 // WCE=1, RCD=0
+	if !frontend.WritesThrough(h.backend) {
+		page[2] = 0x04 // WCE=1, RCD=0
+	}
 	return page
 }
 
@@ -731,7 +742,7 @@ func modePage0A() []byte {
 // empty list returns GOOD. An unreadable list (shorter than the CDB
 // says, or a block descriptor or page running past it) returns
 // PARAMETER LIST LENGTH ERROR, because it may hold a Caching page; a
-// Caching page in subpage format, without a WCE byte, or with WCE cleared
+// Caching page in subpage format, without a WCE byte, or with WCE changed
 // returns INVALID FIELD IN PARAMETER LIST; any other list returns GOOD.
 func (h *SCSIHandler) modeSelect(cdb [16]byte, dataOut []byte) SCSIResult {
 	if cdb[1]&0x01 != 0 { // SP: no page can be saved
@@ -779,9 +790,9 @@ func (h *SCSIHandler) modeSelect(cdb [16]byte, dataOut []byte) SCSIResult {
 		if end > len(params) {
 			return unreadable("page runs past it")
 		}
-		if code == 0x08 && (subpageFormat || pageLen < 1 || params[off+2]&0x04 == 0) {
+		if code == 0x08 && (subpageFormat || pageLen < 1 || params[off+2]&0x04 != h.modePage08()[2]) {
 			return illegalRequest(ASCInvalidFieldInParamList, 0x00,
-				"MODE_SELECT requires a Caching page in page format with WCE set")
+				"MODE_SELECT requires a Caching page in page format with WCE as it is")
 		}
 		off = end
 	}
@@ -832,11 +843,13 @@ func absentLUN(cdb [16]byte) SCSIResult {
 // mapBackendError only maps the shared retry class to SCSI status/sense.
 func mapBackendError(ctx context.Context, err error, op string) SCSIResult {
 	result := SCSIResult{Status: StatusCheckCondition, SenseKey: SenseNotReady, ASC: ASCNotReady, Reason: "backend error on " + op + ": " + err.Error()}
-	switch frontend.ClassifyBackendError(ctx, err) {
-	case frontend.BackendErrorBusy:
-		return SCSIResult{Status: StatusBusy, Reason: result.Reason}
-	case frontend.BackendErrorNotReady:
-		result.ASCQ = 0x01 // LOGICAL UNIT IS IN PROCESS OF BECOMING READY (T10 ASC list).
+	switch class := frontend.ClassifyBackendError(ctx, err); class {
+	case frontend.BackendErrorBusy, frontend.BackendErrorNotReady:
+		// A transient refusal is BUSY and not NOT READY, which the initiator inside
+		// QEMU gives its guest as an I/O error. Linux waits after either, but NOT
+		// READY also uses up the command's retries: if the connection is lost after
+		// that, the command fails.
+		return SCSIResult{Status: StatusBusy, Reason: result.Reason, refused: class == frontend.BackendErrorNotReady}
 	case frontend.BackendErrorStale:
 		result.ASC, result.ASCQ = ASCStaleLineage, ASCQStaleLineage
 	case frontend.BackendErrorClosed:

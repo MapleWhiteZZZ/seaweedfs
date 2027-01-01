@@ -171,6 +171,7 @@ type flags struct {
 	// default. sync-quorum / sync-all opt into foreground write ACK
 	// gating through the durable WriteObserver seam.
 	replicationAck string
+	writeThrough   bool
 	version        bool
 
 	// memoryLimitFallback says why the default soft memory limit is in
@@ -371,6 +372,13 @@ func parseFlagsWithOutput(args []string, readFile func(string) ([]byte, error), 
 	fs.StringVar(&f.replicationAck, "replication-ack", "best-effort",
 		"replication acknowledgement profile: \"best-effort\" (default), \"sync-quorum\", or \"sync-all\". "+
 			"sync-* modes fail foreground writes when required replica acknowledgement is unavailable.")
+	fs.BoolVar(&f.writeThrough, "write-through", false,
+		"complete a write only once it is on the disks of the replicas that --replication-ack needs, as after a Flush. "+
+			"Use it if a host has to go on with the volume when the primary's machine fails: no write that it saw complete is missing at the next primary. "+
+			"The price: a write without a Flush waits for those disks too. "+
+			"An NVMe/TCP or iSCSI host sees a disk without a volatile write cache. Give it to every replica of the volume. "+
+			"A replica that is not the primary, or whose writes do not complete, ends the connection of such a host and takes none: the host keeps the guest's I/O, connects again and finds the new primary. "+
+			"Requires --durable-root and --replication-ack sync-quorum or sync-all")
 	fs.BoolVar(&f.version, "version", false, "print build provenance and exit")
 	fs.StringVar(&f.volumeLockDirTestOnly, volumeLockDirTestOnlyFlag, "", "")
 	fs.SetOutput(output)
@@ -476,6 +484,9 @@ func parseFlagsWithOutput(args []string, readFile func(string) ([]byte, error), 
 	}
 	if f.durableImpl == "walstore-chunk" && !f.workspaceLease && f.namedVolume == "" { // a named volume has no lease
 		return f, fmt.Errorf("--workspace-lease is required for walstore-chunk: without a master lease two writers can acknowledge I/O and an old holder can lose acknowledged writes after a forced move; restart with --workspace-lease")
+	}
+	if f.writeThrough && (f.durableRoot == "" || f.replicationAck == "best-effort") {
+		return f, errors.New("--write-through requires --durable-root and --replication-ack sync-quorum or sync-all: best-effort completes a write that no other replica has")
 	}
 	if f.durableWALMultiBlockRecords {
 		if f.durableRoot == "" {
@@ -911,6 +922,7 @@ func runVolume(f flags, exits *processExit) int {
 		var dp *durable.DurableProvider
 		cfg := durable.ProviderConfig{
 			WALHold:                       f.walHold,
+			WriteThrough:                  f.writeThrough,
 			RecoveryProgress:              h.ReportRecoveryProgress,
 			AuthorityWait:                 h.ReportAuthorityWait,
 			Impl:                          durable.ImplName(f.durableImpl),

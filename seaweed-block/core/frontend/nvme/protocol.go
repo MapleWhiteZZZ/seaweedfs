@@ -404,3 +404,6 @@ func MakeStatusField(sct, sc uint8, dnr bool) uint16 {
 	}
 	return w
 }
+
+// statusCodeType is the SCT of a status field that MakeStatusField packed.
+func statusCodeType(status uint16) uint8 { return uint8(status>>9) & 0x07 }
