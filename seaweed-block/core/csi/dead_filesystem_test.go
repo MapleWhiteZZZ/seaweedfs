@@ -399,8 +399,21 @@ func TestPodsWithoutALivePathAreDeletedWhenTheyWaited(t *testing.T) {
 	refuse(target("a", "pv"), staging, start.Add(1000*time.Second))
 	look(1020)
 	look(1030, "a")
+	// The path is back, but the filesystem had stopped before.
+	again = nil
+	d.lstat = func(string) error { return syscall.EIO }
+	look(2000, "a")
+	refused.published(target("a", "pv"))
+	refused.refused(target("a", "pv"), staging, start.Add(3000*time.Second), nil)
+	look(3030, "a")
+	d.lstat = func(string) error { return nil }
+	look(4000)
+	if len(refused.pods) != 0 {
+		t.Errorf("kept %v on a filesystem that works", refused.pods)
+	}
+	refuse(target("a", "pv"), staging, start)
 	d.Refused = nil
-	look(2000)
+	look(5000)
 }
 
 // Publishing notes a pod that it refuses for the paths, but not one whose mount
@@ -451,5 +464,10 @@ func TestNodePublishNotesThePodsItRefusesForTheirPaths(t *testing.T) {
 	mm.mounted[path] = true
 	if publish() {
 		t.Error("a pod that has its mount is noted")
+	}
+	delete(mm.mounted, path)
+	mm.isMountedErrs = map[string]error{staging: syscall.EIO}
+	if !publish() {
+		t.Error("a pod whose volume has a filesystem that stopped is not noted")
 	}
 }

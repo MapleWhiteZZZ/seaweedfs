@@ -96,7 +96,7 @@ func (d *DeadFilesystemPods) look(ctx context.Context, now time.Time) error {
 		return err
 	}
 	dead, on, staged, used := podsOnDeadFilesystems(string(raw), lstat, d.ext4.stopped)
-	noPath := d.Refused.onMounts(ctx, staged, used, now)
+	noPath := d.Refused.onMounts(ctx, dead, staged, used, now)
 	for uid, device := range noPath {
 		on[uid] = device
 	}
@@ -162,7 +162,7 @@ type RefusedPublishes struct {
 type refusedPublish struct {
 	staging string
 	since   time.Time
-	again   func(context.Context) error // what refused it, asked again
+	again   func(context.Context) error // what refused it, asked again; nil when its filesystem had stopped
 }
 
 // A path that is only away for a restart of its target is back within this.
@@ -191,9 +191,10 @@ func (r *RefusedPublishes) published(target string) {
 
 // onMounts returns, by pod UID, the devices of the pods that have waited for a
 // while and would be refused now too: kubelet asks only every two minutes in
-// the end. While another pod has the mount, the deletion of this one would not
-// end it. It forgets those whose volume is no longer staged.
-func (r *RefusedPublishes) onMounts(ctx context.Context, staged map[string]string, used map[string]bool, now time.Time) map[string]string {
+// the end. A path that is back does not help a filesystem that has stopped.
+// While another pod has the mount, the deletion of this one would not end it.
+// It forgets those whose volume is no longer staged.
+func (r *RefusedPublishes) onMounts(ctx context.Context, dead, staged map[string]string, used map[string]bool, now time.Time) map[string]string {
 	if r == nil {
 		return nil
 	}
@@ -205,7 +206,7 @@ func (r *RefusedPublishes) onMounts(ctx context.Context, staged map[string]strin
 		device, ok := staged[stagingOf(pod.staging)]
 		switch {
 		case ok && (used[device] || now.Sub(pod.since) < refusedPublishPause):
-		case !ok || pod.again(ctx) == nil:
+		case !ok || dead[device] == "" && (pod.again == nil || pod.again(ctx) == nil):
 			r.published(target)
 		default:
 			on[podUID(target)] = device
