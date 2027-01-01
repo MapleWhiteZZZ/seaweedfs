@@ -47,7 +47,9 @@ type ISCSIUtil interface {
 }
 
 type NVMeUtil interface {
-	Connect(ctx context.Context, transport FrontendTransport, addr, nqn string) error
+	// Connect gives up on an address that is away sooner when the volume is
+	// replicated.
+	Connect(ctx context.Context, transport FrontendTransport, addr, nqn string, replicated bool) error
 	Disconnect(ctx context.Context, nqn string) error
 	DisconnectPath(ctx context.Context, controller string) error
 	GetDeviceByNQN(ctx context.Context, nqn string) (string, error)
@@ -634,7 +636,7 @@ func (s *NodeServer) stageNVMe(ctx context.Context, req *csipb.NodeStageVolumeRe
 			if !pathConnected {
 				attemptedPaths[pathAddr] = struct{}{}
 				connectStarted = true
-				if err := s.nvmeUtil.Connect(ctx, nvmeTransport, pathAddr, nqn); err != nil {
+				if err := s.nvmeUtil.Connect(ctx, nvmeTransport, pathAddr, nqn, !singleReplicaVolume(replicationFactor)); err != nil {
 					return nil, status.Errorf(codes.Internal, "nvme connect: %v", err)
 				}
 			}
@@ -647,7 +649,7 @@ func (s *NodeServer) stageNVMe(ctx context.Context, req *csipb.NodeStageVolumeRe
 		if !pathConnected {
 			attemptedPaths[addr] = struct{}{}
 			connectStarted = true
-			if err := s.nvmeUtil.Connect(ctx, nvmeTransport, addr, nqn); err != nil {
+			if err := s.nvmeUtil.Connect(ctx, nvmeTransport, addr, nqn, !singleReplicaVolume(replicationFactor)); err != nil {
 				return nil, status.Errorf(codes.Internal, "nvme connect: %v", err)
 			}
 		}
@@ -907,6 +909,7 @@ func (s *NodeServer) reconcileMountedNVMePaths(ctx context.Context, req *csipb.N
 		return mountedNVMeReconcileOutcome{}, status.Errorf(codes.FailedPrecondition, "NVMe multipath requires at least two portals, got %d", len(addrs))
 	}
 
+	const replicated = false // neither caller comes here with a replicated volume
 	connectAllPaths := multipathRequested || len(addrs) > 1
 	// The native multipath mode is read ONCE in this pass, and both the
 	// refusal of several portals and the choice of branch below rest on that
@@ -944,7 +947,7 @@ func (s *NodeServer) reconcileMountedNVMePaths(ctx context.Context, req *csipb.N
 			if pathConnected {
 				continue
 			}
-			if err := s.nvmeUtil.Connect(ctx, nvmeTransport, pathAddr, nqn); err != nil {
+			if err := s.nvmeUtil.Connect(ctx, nvmeTransport, pathAddr, nqn, replicated); err != nil {
 				return mountedNVMeReconcileOutcome{}, status.Errorf(codes.Internal, "nvme reconnect path: %v", err)
 			}
 			outcome.connectedNewPath = true
@@ -963,7 +966,7 @@ func (s *NodeServer) reconcileMountedNVMePaths(ctx context.Context, req *csipb.N
 			return mountedNVMeReconcileOutcome{}, status.Errorf(codes.Internal, "check nvme path connect: %v", err)
 		}
 		if !pathConnected {
-			if err := s.nvmeUtil.Connect(ctx, nvmeTransport, addr, nqn); err != nil {
+			if err := s.nvmeUtil.Connect(ctx, nvmeTransport, addr, nqn, replicated); err != nil {
 				return mountedNVMeReconcileOutcome{}, status.Errorf(codes.Internal, "nvme reconnect: %v", err)
 			}
 			outcome.connectedNewPath = true
@@ -1284,7 +1287,16 @@ func (s *NodeServer) NodePublishVolume(ctx context.Context, req *csipb.NodePubli
 		if err := s.checkMountedReplicatedPaths(ctx, volumeID, stagingPath, rf); err != nil {
 			// Not a pod that runs: kubelet asks for its mount too, after its own restart.
 			if mounted, mountErr := s.mountUtil.IsMounted(ctx, targetPath); mountErr == nil && !mounted {
-				s.refused.refused(targetPath, stagingPath, time.Now())
+				s.refused.refused(targetPath, stagingPath, time.Now(), func(ctx context.Context) error {
+					ctx, cancel := context.WithTimeout(ctx, refusedPublishCheckTimeout)
+					defer cancel()
+					unlock, err := s.volumeOps.lock(ctx, volumeID)
+					if err != nil {
+						return nil // not known while another operation works on the volume
+					}
+					defer unlock()
+					return s.checkMountedReplicatedPaths(ctx, volumeID, stagingPath, rf)
+				})
 			}
 			return nil, err
 		}

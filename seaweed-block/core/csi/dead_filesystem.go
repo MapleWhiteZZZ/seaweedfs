@@ -51,7 +51,8 @@ const maxPodDeletionPause = 5 * time.Minute
 type NodePod struct {
 	Namespace, Name, UID string
 	// Replaced: a controller makes a new pod when this one is gone. A bare
-	// pod would be lost, and kubelet makes a static pod again itself.
+	// pod would be lost, and kubelet makes a static pod again itself. A Job
+	// counts the deletion as a failure, and may end with it.
 	Replaced bool
 	Ending   bool
 }
@@ -94,8 +95,8 @@ func (d *DeadFilesystemPods) look(ctx context.Context, now time.Time) error {
 	if err != nil {
 		return err
 	}
-	dead, on, staged := podsOnDeadFilesystems(string(raw), lstat, d.ext4.stopped)
-	noPath := d.Refused.onMounts(staged, now)
+	dead, on, staged, used := podsOnDeadFilesystems(string(raw), lstat, d.ext4.stopped)
+	noPath := d.Refused.onMounts(ctx, staged, used, now)
 	for uid, device := range noPath {
 		on[uid] = device
 	}
@@ -132,7 +133,7 @@ func (d *DeadFilesystemPods) look(ctx context.Context, now time.Time) error {
 		case !pod.Replaced:
 			if !d.told[pod.UID] {
 				d.told[pod.UID] = true
-				d.Logger.Printf("DeadFilesystemPods: pod %s/%s: %s; no controller would replace the pod: delete it and create it again", pod.Namespace, pod.Name, why)
+				d.Logger.Printf("DeadFilesystemPods: pod %s/%s: %s; no controller is sure to replace the pod: delete it, or the Job that has it, and create it again", pod.Namespace, pod.Name, why)
 			}
 		default:
 			if err := d.Pods.Delete(ctx, pod); err != nil {
@@ -161,12 +162,16 @@ type RefusedPublishes struct {
 type refusedPublish struct {
 	staging string
 	since   time.Time
+	again   func(context.Context) error // what refused it, asked again
 }
 
 // A path that is only away for a restart of its target is back within this.
 const refusedPublishPause = 30 * time.Second
 
-func (r *RefusedPublishes) refused(target, staging string, now time.Time) {
+// For one look at the paths before a deletion, the wait for the volume's lock included.
+const refusedPublishCheckTimeout = 10 * time.Second
+
+func (r *RefusedPublishes) refused(target, staging string, now time.Time, again func(context.Context) error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if _, ok := r.pods[target]; ok {
@@ -175,7 +180,7 @@ func (r *RefusedPublishes) refused(target, staging string, now time.Time) {
 	if r.pods == nil {
 		r.pods = map[string]refusedPublish{}
 	}
-	r.pods[target] = refusedPublish{staging: staging, since: now}
+	r.pods[target] = refusedPublish{staging: staging, since: now, again: again}
 }
 
 func (r *RefusedPublishes) published(target string) {
@@ -185,18 +190,24 @@ func (r *RefusedPublishes) published(target string) {
 }
 
 // onMounts returns, by pod UID, the devices of the pods that have waited for a
-// while. It forgets those whose volume is no longer staged.
-func (r *RefusedPublishes) onMounts(staged map[string]string, now time.Time) map[string]string {
+// while and would be refused now too: kubelet asks only every two minutes in
+// the end. While another pod has the mount, the deletion of this one would not
+// end it. It forgets those whose volume is no longer staged.
+func (r *RefusedPublishes) onMounts(ctx context.Context, staged map[string]string, used map[string]bool, now time.Time) map[string]string {
 	if r == nil {
 		return nil
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	pods := maps.Clone(r.pods)
+	r.mu.Unlock()
 	on := map[string]string{}
-	for target, pod := range r.pods {
-		if device, ok := staged[pod.staging]; !ok {
-			delete(r.pods, target)
-		} else if now.Sub(pod.since) >= refusedPublishPause {
+	for target, pod := range pods {
+		device, ok := staged[stagingOf(pod.staging)]
+		switch {
+		case ok && (used[device] || now.Sub(pod.since) < refusedPublishPause):
+		case !ok || pod.again(ctx) == nil:
+			r.published(target)
+		default:
 			on[podUID(target)] = device
 		}
 	}
@@ -210,6 +221,15 @@ func (r *RefusedPublishes) gone(uid string) {
 	maps.DeleteFunc(r.pods, func(target string, _ refusedPublish) bool { return podUID(target) == uid })
 }
 
+// stagingOf is a staging path without kubelet's directory, which can be a link:
+// the mount table has the path behind it.
+func stagingOf(mount string) string {
+	if _, volume, ok := strings.Cut(mount, "/plugins/kubernetes.io/csi/"); ok {
+		return volume
+	}
+	return mount
+}
+
 // podUID returns "" for a path that is not of a pod's volume.
 func podUID(mount string) string {
 	before, _, ok := strings.Cut(mount, "/volumes/kubernetes.io~csi/")
@@ -220,14 +240,15 @@ func podUID(mount string) string {
 }
 
 // podsOnDeadFilesystems returns, per device number, why the filesystem of a
-// volume of this driver is dead, per pod UID the dead one that it has mounted,
-// and per staging path the device of each, dead or not. Kubelet mounts a volume at
+// volume of this driver is dead, and per pod UID the dead one that it has
+// mounted. Dead or not, staged has the device per stagingOf, and used those that
+// a pod has mounted. Kubelet mounts a volume at
 // plugins/kubernetes.io/csi/<driver>/<hash>/globalmount and binds that to
 // pods/<uid>/volumes/kubernetes.io~csi/<pv>/mount.
-func podsOnDeadFilesystems(mountinfo string, lstat func(string) error, diskSays func(device, filesystem string) string) (dead, on, staged map[string]string) {
+func podsOnDeadFilesystems(mountinfo string, lstat func(string) error, diskSays func(device, filesystem string) string) (dead, on, staged map[string]string, used map[string]bool) {
 	type mount struct{ device, point string }
 	var mounts []mount
-	dead, on, staged = map[string]string{}, map[string]string{}, map[string]string{}
+	dead, on, staged, used = map[string]string{}, map[string]string{}, map[string]string{}, map[string]bool{}
 	for _, line := range strings.Split(mountinfo, "\n") {
 		f := strings.Fields(line)
 		sep := slices.Index(f, "-")
@@ -239,7 +260,7 @@ func podsOnDeadFilesystems(mountinfo string, lstat func(string) error, diskSays 
 		if !strings.Contains(m.point, "/plugins/kubernetes.io/csi/"+DriverName+"/") {
 			continue
 		}
-		staged[m.point] = m.device
+		staged[stagingOf(m.point)] = m.device
 		why := deadFilesystem(m.point, strings.Split(f[5], ","), strings.Split(f[sep+3], ","), lstat)
 		if says := diskSays(m.device, f[sep+1]); why == "" {
 			why = says
@@ -249,11 +270,14 @@ func podsOnDeadFilesystems(mountinfo string, lstat func(string) error, diskSays 
 		}
 	}
 	for _, m := range mounts {
-		if uid := podUID(m.point); uid != "" && dead[m.device] != "" {
-			on[uid] = m.device
+		if uid := podUID(m.point); uid != "" {
+			used[m.device] = true
+			if dead[m.device] != "" {
+				on[uid] = m.device
+			}
 		}
 	}
-	return dead, on, staged
+	return dead, on, staged, used
 }
 
 // deadFilesystem says why the filesystem mounted at point has stopped for

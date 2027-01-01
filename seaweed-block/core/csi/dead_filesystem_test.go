@@ -54,7 +54,7 @@ func TestPodsOnDeadFilesystems(t *testing.T) {
 		[4]string{"xfs-disk", "8:144", "rw,relatime", "xfs /dev/sdi rw"},
 	) + deadFilesystemMountinfo("/var/lib/kubelet/plugins/kubernetes.io/csi/other.example.com/", testPodsDir,
 		[4]string{"other", "9:0", "rw", "ext4 /dev/x ro"}) + "short line\n"
-	dead, got, staged := podsOnDeadFilesystems(info, func(path string) error {
+	dead, got, staged, used := podsOnDeadFilesystems(info, func(path string) error {
 		switch {
 		case strings.Contains(path, "/xfs-down/"):
 			return &os.PathError{Op: "lstat", Path: path, Err: syscall.EIO}
@@ -73,8 +73,8 @@ func TestPodsOnDeadFilesystems(t *testing.T) {
 		t.Fatalf("pods %v, want %v", uids, want)
 	}
 	if got["uid-xfs-down"] != "8:16" || dead["8:16"] == "" || len(dead) != len(want) ||
-		staged[testStagingDir+"xfs/globalmount"] != "8:0" || len(staged) != 10 {
-		t.Fatalf("dead %v, pods on them %v, staged %v", dead, got, staged)
+		staged[DriverName+"/xfs/globalmount"] != "8:0" || len(staged) != 10 || !used["8:0"] || used["259:1"] {
+		t.Fatalf("dead %v, pods on them %v, staged %v, used %v", dead, got, staged, used)
 	}
 }
 
@@ -187,6 +187,7 @@ func TestDeadFilesystemPodsAreDeletedWhenAControllerReplacesThem(t *testing.T) {
 		pod("healthy", owned), pod("dead", owned), pod("dead-ending", owned+`,"deletionTimestamp":"2026-01-01T00:00:00Z"`),
 		pod("dead-bare", ""), pod("dead-owned-not-controlled", `,"ownerReferences":[{"kind":"Thing"}]`),
 		pod("dead-static", `,"ownerReferences":[{"kind":"Node","controller":true}]`),
+		pod("dead-job", `,"ownerReferences":[{"kind":"Job","controller":true}]`),
 	}, ",")}
 	srv := httptest.NewServer(k)
 	defer srv.Close()
@@ -213,7 +214,7 @@ func TestDeadFilesystemPodsAreDeletedWhenAControllerReplacesThem(t *testing.T) {
 	if err := look(); err != nil || len(k.requests) != 0 {
 		t.Fatalf("with no dead filesystem: %v, requests %v", err, k.requests)
 	}
-	write("ro", "dead", "dead-ending", "dead-bare", "dead-owned-not-controlled", "dead-static")
+	write("ro", "dead", "dead-ending", "dead-bare", "dead-owned-not-controlled", "dead-static", "dead-job")
 	token = "two" // kubelet renewed it
 	if err := look(); err != nil {
 		t.Fatal(err)
@@ -333,7 +334,8 @@ func (f *fakeNodePods) Delete(_ context.Context, pod NodePod) error {
 // stopped or not. Not one that got its mount meanwhile.
 func TestPodsWithoutALivePathAreDeletedWhenTheyWaited(t *testing.T) {
 	info := filepath.Join(t.TempDir(), "mountinfo")
-	if err := os.WriteFile(info, []byte("100 22 8:16 / "+testStagingDir+"v/globalmount rw - xfs /dev/sdb rw\n"), 0o600); err != nil {
+	table := "100 22 8:16 / " + testStagingDir + "v/globalmount rw - xfs /dev/sdb rw\n"
+	if err := os.WriteFile(info, []byte(table), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	target := func(uid, pv string) string { return testPodsDir + uid + "/volumes/kubernetes.io~csi/" + pv + "/mount" }
@@ -351,14 +353,20 @@ func TestPodsWithoutALivePathAreDeletedWhenTheyWaited(t *testing.T) {
 			t.Fatalf("after %d s: deleted %v, want %v", seconds, pods.deleted, want)
 		}
 	}
-	refused.refused(target("a", "pv"), staging, start)
-	refused.refused(target("b", "pv"), staging, start)
-	refused.refused(target("other", "pv"), staging, start) // not on the node any more
-	refused.refused(target("b", "pv-2"), testStagingDir+"unstaged/globalmount", start)
-	refused.refused("/mnt", staging, start)
+	var again error
+	refuse := func(target, staging string, at time.Time) {
+		refused.refused(target, staging, at, func(context.Context) error { return again })
+	}
+	again = errors.New("no live path")
+	// Kubelet's directory can be a link.
+	refuse(target("a", "pv"), "/link"+staging[strings.Index(staging, "/plugins/"):], start)
+	refuse(target("b", "pv"), staging, start)
+	refuse(target("other", "pv"), staging, start) // not on the node any more
+	refuse(target("b", "pv-2"), testStagingDir+"unstaged/globalmount", start)
+	refuse("/mnt", staging, start)
 	look(20)
 	refused.published(target("b", "pv"))
-	refused.refused(target("a", "pv"), staging, start.Add(25*time.Second)) // asked again: the wait goes on
+	refuse(target("a", "pv"), staging, start.Add(25*time.Second)) // asked again: the wait goes on
 	look(30, "a")
 	if !strings.Contains(buf.String(), "deleted pod /a: its volume is mounted on this node without exactly one live path") {
 		t.Errorf("the log does not say why:\n%s", buf.String())
@@ -371,8 +379,28 @@ func TestPodsWithoutALivePathAreDeletedWhenTheyWaited(t *testing.T) {
 	look(50)
 	look(62, "a")
 	look(101)
-	d.Refused = nil
+	// The last pod has the mount still: the deletion of the next would not end it.
+	old := "101 22 8:16 / " + target("old", "pv") + " rw - xfs /dev/sdb rw\n"
+	if err := os.WriteFile(info, []byte(table+old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	look(300)
+	if err := os.WriteFile(info, []byte(table), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	look(310, "a")
+	// The path is back, and kubelet has not asked again yet.
+	again = nil
 	look(1000)
+	if len(refused.pods) != 0 {
+		t.Errorf("kept %v with a path that is back", refused.pods)
+	}
+	again = errors.New("no live path")
+	refuse(target("a", "pv"), staging, start.Add(1000*time.Second))
+	look(1020)
+	look(1030, "a")
+	d.Refused = nil
+	look(2000)
 }
 
 // Publishing notes a pod that it refuses for the paths, but not one whose mount
@@ -398,6 +426,24 @@ func TestNodePublishNotesThePodsItRefusesForTheirPaths(t *testing.T) {
 	}
 	if !publish() {
 		t.Error("a pod that got no mount is not noted")
+	}
+	again := ns.RefusedPublishes().pods[path].again
+	if again(context.Background()) == nil {
+		t.Error("asked again without a path: not refused")
+	}
+	unlock, err := ns.volumeOps.lock(context.Background(), "v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := again(ended); err != nil {
+		t.Errorf("asked again during another operation on the volume: %v, want nothing that says refused", err)
+	}
+	unlock()
+	mi.loggedIn[target+"@127.0.0.1:3260"] = true
+	if err := again(context.Background()); err != nil {
+		t.Errorf("asked again with the path back: %v", err)
 	}
 	if publish("127.0.0.1:3260") {
 		t.Error("a pod that got its mount is still noted")
