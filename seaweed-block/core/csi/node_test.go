@@ -107,6 +107,7 @@ type mockMountUtil struct {
 	bindMountErr      error
 	unmountErr        error
 	isMountedErr      error
+	isMountedErrs     map[string]error // by target
 	mounted           map[string]bool
 	deviceMounts      map[string][]string // device -> where it is already mounted
 	deviceMountsErr   error
@@ -313,7 +314,7 @@ func (m *mockMountUtil) IsMounted(_ context.Context, target string) (bool, error
 	if m.isMountedErr != nil {
 		return false, m.isMountedErr
 	}
-	return m.mounted[target], nil
+	return m.mounted[target], m.isMountedErrs[target]
 }
 
 func newTestNode(mi *mockISCSIUtil, mm *mockMountUtil) *NodeServer {
