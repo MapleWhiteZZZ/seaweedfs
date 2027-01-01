@@ -1,0 +1,180 @@
+package storage
+
+import (
+	"fmt"
+	"math/rand"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func envInt(k string, d int) int {
+	if v, err := strconv.Atoi(os.Getenv(k)); err == nil {
+		return v
+	}
+	return d
+}
+
+// diskWrites is the count of writes that the disk DISK has completed.
+func diskWrites() int {
+	b, _ := os.ReadFile("/sys/block/" + os.Getenv("DISK") + "/stat")
+	if f := strings.Fields(string(b)); len(f) > 4 {
+		n, _ := strconv.Atoi(f[4])
+		return n
+	}
+	return 0
+}
+
+type lats struct {
+	mu sync.Mutex
+	d  []time.Duration
+}
+
+func (l *lats) add(d time.Duration) { l.mu.Lock(); l.d = append(l.d, d); l.mu.Unlock() }
+func (l *lats) pct(p float64) time.Duration {
+	if len(l.d) == 0 {
+		return 0
+	}
+	sort.Slice(l.d, func(i, j int) bool { return l.d[i] < l.d[j] })
+	return l.d[min(int(p*float64(len(l.d))), len(l.d)-1)].Round(time.Microsecond)
+}
+
+// SYNCERS clients write and Sync in a loop; with MIX=1 one plain writer and
+// one reader do an operation each PACEUS.
+func TestZZMeasure(t *testing.T) {
+	dir := os.Getenv("MDIR")
+	if dir == "" {
+		dir = t.TempDir()
+	}
+	path := filepath.Join(dir, fmt.Sprintf("m%d.bin", time.Now().UnixNano()))
+	blocks := uint32(envInt("BLOCKS", 16384))
+	s, err := CreateWALStoreWithOptions(path, blocks, 4096, WALStoreOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(path)
+	defer s.Close()
+	var slot, extent, mapf atomic.Int64
+	delay := time.Duration(envInt("DELAYUS", 0)) * time.Microsecond
+	wrap := func(n *atomic.Int64, f func() error) func() error {
+		return func() error { n.Add(1); time.Sleep(delay); return f() }
+	}
+	buf := func(r *rand.Rand) []byte { b := make([]byte, 4096); r.Read(b); return b }
+	warm := rand.New(rand.NewSource(1))
+	for i := uint32(0); i < blocks; i++ {
+		if _, err := s.Write(i, buf(warm)); err != nil {
+			t.Fatal(err)
+		}
+		if i%256 == 255 {
+			if _, err := s.Sync(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	s.v3.pub.descMu.Lock()
+	s.fileSyncMu.Lock()
+	s.v3.pub.io.fsync = wrap(&slot, s.v3.pub.io.fsync)
+	s.syncExtentFile = wrap(&extent, s.syncExtentFile)
+	s.fileSyncMu.Unlock()
+	s.v3.pub.descMu.Unlock()
+	s.v3.ownedMap.mu.Lock()
+	s.v3.ownedMap.syncFile = wrap(&mapf, s.v3.ownedMap.syncFile)
+	s.v3.ownedMap.mu.Unlock()
+
+	n, secs := envInt("SYNCERS", 8), envInt("SECS", 3)
+	pace := time.Duration(envInt("PACEUS", 500)) * time.Microsecond
+	var syncl, syncOnly, writeIn, plain, reads lats
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	loop := func(seed int64, f func(r *rand.Rand)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r := rand.New(rand.NewSource(seed))
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				f(r)
+			}
+		}()
+	}
+	disk := diskWrites()
+	batches, flushes := s.committer.SyncCount(), s.flusher.FlushCount()
+	started := time.Now()
+	think := time.Duration(envInt("THINKUS", 0)) * time.Microsecond
+	for i := 0; i < n; i++ {
+		loop(int64(i+10), func(r *rand.Rand) {
+			b := buf(r)
+			at := time.Now()
+			if _, err := s.Write(uint32(r.Intn(int(blocks))), b); err != nil {
+				t.Error(err)
+			}
+			mid := time.Now()
+			if _, err := s.Sync(); err != nil {
+				t.Error(err)
+			}
+			syncl.add(time.Since(at))
+			writeIn.add(mid.Sub(at))
+			syncOnly.add(time.Since(mid))
+			if think > 0 {
+				time.Sleep(time.Duration(r.Int63n(int64(2 * think))))
+			}
+		})
+	}
+	if os.Getenv("MIX") == "1" {
+		loop(100, func(r *rand.Rand) {
+			b := buf(r)
+			at := time.Now()
+			if _, err := s.Write(uint32(r.Intn(int(blocks))), b); err != nil {
+				t.Error(err)
+			}
+			plain.add(time.Since(at))
+			time.Sleep(pace)
+		})
+		loop(101, func(r *rand.Rand) {
+			at := time.Now()
+			if _, err := s.Read(uint32(r.Intn(int(blocks)))); err != nil {
+				t.Error(err)
+			}
+			reads.add(time.Since(at))
+			time.Sleep(pace)
+		})
+	}
+	if d := envInt("DUMP", 0); d > 0 {
+		for i := 0; i < d; i++ {
+			time.Sleep(137 * time.Millisecond)
+			b := make([]byte, 1<<20)
+			for _, g := range strings.Split(string(b[:runtime.Stack(b, true)]), "\n\n") {
+				if strings.Contains(g, "runWithStartSignal") {
+					var fs []string
+					for _, l := range strings.Split(g, "\n") {
+						if !strings.HasPrefix(l, "\t") {
+							l, _, _ = strings.Cut(strings.TrimPrefix(l, "github.com/seaweedfs/seaweed-block/core/storage."), "(0x")
+							fs = append(fs, l)
+						}
+					}
+					fmt.Println("DUMP", strings.Join(fs[:min(7, len(fs))], " < "))
+				}
+			}
+		}
+	}
+	time.Sleep(time.Duration(secs) * time.Second)
+	close(stop)
+	wg.Wait()
+	el := time.Since(started).Seconds()
+	iops := float64(diskWrites()-disk) / el
+	b := s.committer.SyncCount() - batches
+	fmt.Printf("RES %s iops=%.0f syncers=%d mix=%s ops=%d per3s=%.0f p50=%v p90=%v p99=%v write50=%v sync50=%v batches=%d ops/batch=%.2f slot=%d extent=%d map=%d cycles=%d plain n=%d p50=%v p99=%v read n=%d p50=%v p99=%v\n",
+		os.Getenv("WHICH"), iops, n, os.Getenv("MIX"), len(syncl.d), float64(len(syncl.d))*3/el, syncl.pct(.5), syncl.pct(.9), syncl.pct(.99), writeIn.pct(.5), syncOnly.pct(.5), b, float64(len(syncl.d))/float64(max(b, 1)),
+		slot.Load(), extent.Load(), mapf.Load(), s.flusher.FlushCount()-flushes, len(plain.d), plain.pct(.5), plain.pct(.99), len(reads.d), reads.pct(.5), reads.pct(.99))
+}
