@@ -44,6 +44,7 @@ type flags struct {
 	launcherManifestDir                   string
 	launcherNamespace                     string
 	launcherImage                         string
+	launcherPriorityClass                 string
 	launcherMasterAddr                    string
 	launcherDurableRoot                   string
 	launcherDurableImpl                   string
@@ -51,6 +52,7 @@ type flags struct {
 	launcherWALRecoveryTestDisableFlusher bool
 	launcherStateHostPath                 string
 	launcherReplicationAck                string
+	iscsiPortalListen                     string
 	launcherISCSIPortBase                 int
 	launcherNVMePortBase                  int
 	launcherNVMeMaxH2CDataLength          uint
@@ -120,6 +122,7 @@ func parseFlags(args []string) (flags, error) {
 	fs.StringVar(&f.launcherManifestDir, "launcher-manifest-dir", "", "optional G15d output directory for rendered blockvolume workload manifests")
 	fs.StringVar(&f.launcherNamespace, "launcher-namespace", "kube-system", "G15d rendered blockvolume manifest namespace")
 	fs.StringVar(&f.launcherImage, "launcher-image", "sw-block:local", "G15d rendered blockvolume container image")
+	fs.StringVar(&f.launcherPriorityClass, "launcher-priority-class", "system-node-critical", "priority class of the pods of new blockvolumes; empty sets none")
 	fs.StringVar(&f.launcherMasterAddr, "launcher-master-addr", "", "G15d master address used in rendered blockvolume args; defaults to listener address after bind")
 	fs.StringVar(&f.launcherDurableRoot, "launcher-durable-root", "/var/lib/sw-block", "G15d rendered blockvolume durable root base")
 	fs.StringVar(&f.launcherDurableImpl, "launcher-durable-impl", "walstore", "G15d rendered blockvolume durable implementation: walstore (the only one; the removed experimental engines are refused)")
@@ -127,6 +130,7 @@ func parseFlags(args []string) (flags, error) {
 	fs.BoolVar(&f.launcherWALRecoveryTestDisableFlusher, "launcher-durable-wal-recovery-test-disable-flusher", false, "test-only G15d render opt-in for blockvolume --durable-wal-recovery-test-disable-flusher; default false")
 	fs.StringVar(&f.launcherStateHostPath, "launcher-state-hostpath", "", "optional hostPath base mounted at the blockvolume durable root; empty keeps generated blockvolume state on throwaway emptyDir")
 	fs.StringVar(&f.launcherReplicationAck, "launcher-replication-ack", "best-effort", "G15d rendered blockvolume replication ACK profile: best-effort, sync-quorum, or sync-all")
+	fs.StringVar(&f.iscsiPortalListen, "iscsi-portal-listen", "", "one iSCSI address for every volume, for example 0.0.0.0:3259 (generated targets take 3260 and up): it answers each login with the address of the volume's current primary, so an initiator keeps this address through a failover; it asks for no secret, the volume's own target does; empty = off")
 	fs.IntVar(&f.launcherISCSIPortBase, "launcher-iscsi-port-base", 3260, "G15d iSCSI port base for generated blockvolume workloads")
 	fs.IntVar(&f.launcherNVMePortBase, "launcher-nvme-port-base", 4420, "G15d NVMe/TCP port base for generated blockvolume workloads")
 	fs.UintVar(&f.launcherNVMeMaxH2CDataLength, "launcher-nvme-max-h2c-data-length", 0, "G15d NVMe/TCP MaxH2CDataLength passed to generated blockvolume workloads. 0 preserves target default")
@@ -425,6 +429,16 @@ func run(f flags) int {
 		}
 	}
 
+	if f.iscsiPortalListen != "" {
+		portal, err := serveISCSIPortal(h, f.iscsiPortalListen)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "blockmaster: --iscsi-portal-listen:", err)
+			_ = h.Close(context.Background())
+			return 1
+		}
+		defer portal.Close()
+	}
+
 	if f.printReadyLine {
 		_ = json.NewEncoder(os.Stdout).Encode(readyLine{
 			Component: "blockmaster",
@@ -607,6 +621,7 @@ func runLifecycleLauncherTick(h *master.Host, f flags) error {
 		manifests, err := launcher.RenderBlockVolumeDeployments(plan, launcher.K8sRenderConfig{
 			Namespace:                     f.launcherNamespace,
 			Image:                         f.launcherImage,
+			PriorityClassName:             f.launcherPriorityClass,
 			MasterAddr:                    masterAddr,
 			DurableRootBase:               f.launcherDurableRoot,
 			DurableImpl:                   f.launcherDurableImpl,
@@ -638,14 +653,13 @@ func runLifecycleLauncherTick(h *master.Host, f flags) error {
 		}
 	}
 	if f.launcherKubernetesApply {
-		client, err := launcher.NewInClusterDeploymentClient()
+		client, err := newDeploymentClient()
 		if err != nil {
 			return err
 		}
 		namespaces, renderedByNamespace := renderedManifestsByNamespace(rendered, f.launcherNamespace)
 		for _, namespace := range namespaces {
-			desired := renderedByNamespace[namespace]
-			existing, err := client.ListBlockVolumeDeployments(context.Background(), namespace)
+			desired, existing, err := launcherWork(h, client, namespace, renderedByNamespace[namespace])
 			if err != nil {
 				return err
 			}
@@ -658,7 +672,9 @@ func runLifecycleLauncherTick(h *master.Host, f flags) error {
 			if err != nil {
 				return err
 			}
-			fmt.Fprintf(os.Stderr, "blockmaster: launcher kubernetes reconcile namespace=%s applied=%d deleted=%d skipped=%d\n", namespace, reconcileResult.Applied, reconcileResult.Deleted, reconcileResult.Skipped)
+			if reconcileResult.Applied+reconcileResult.Deleted > 0 {
+				fmt.Fprintf(os.Stderr, "blockmaster: launcher kubernetes reconcile namespace=%s applied=%d deleted=%d skipped=%d\n", namespace, reconcileResult.Applied, reconcileResult.Deleted, reconcileResult.Skipped)
+			}
 		}
 	}
 	return nil

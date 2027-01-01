@@ -1046,36 +1046,28 @@ func (s *WALStore) syncWithPhases(phases *SyncPhaseStats) (uint64, error) {
 		phases.GroupCommitNs += time.Since(at).Nanoseconds()
 	}
 	s.syncs.Add(1)
-	{
-
-		v := s.v3
-		if h := v.testSyncBeforeCompletion; h != nil {
-			h()
-		}
-		// The completion is validated against the recovery generation under
-		// the leader role: a recovery since the capture refuses the ack.
-		if phases != nil {
-			at = time.Now()
-		}
-		v.syncMu.Lock()
-		if phases != nil {
-			phases.CompletionWaitNs += time.Since(at).Nanoseconds()
-		}
-		defer v.syncMu.Unlock()
-		if v.recoverGen.Load() != targetGen {
-			return 0, errV3RecoveredMeanwhile
-		}
-		if v.pub.current().BaseState == BaseInstalling {
-			return 0, ErrBaseInstalling // an install began meanwhile
-		}
+	v := s.v3
+	if h := v.testSyncBeforeCompletion; h != nil {
+		h()
 	}
-
 	if phases != nil {
 		at = time.Now()
 	}
 	s.mu.Lock()
 	if phases != nil {
-		phases.StoreWaitNs += time.Since(at).Nanoseconds()
+		phases.CompletionWaitNs += time.Since(at).Nanoseconds()
+	}
+	// A recovery or a reset since the capture refuses the acknowledgement, and
+	// so does an install that runs. Each of them holds s.mu from its first
+	// change to its last. It holds the leader role too, but a Sync that asked
+	// for that role here would wait for the fsync of the next batch.
+	if v.recoverGen.Load() != targetGen {
+		s.mu.Unlock()
+		return 0, errV3RecoveredMeanwhile
+	}
+	if v.pub.current().BaseState == BaseInstalling {
+		s.mu.Unlock()
+		return 0, ErrBaseInstalling // an install began meanwhile
 	}
 	// A fault latched while this Sync waited (another caller's fsync or
 	// append, or a flusher fsync) refuses it: nothing is acknowledged.
@@ -1298,9 +1290,38 @@ func (s *WALStore) noteChunkMutation(lba, lsn uint64) {
 }
 
 func (s *WALStore) ApplyEntry(lba uint32, data []byte, lsn uint64) error {
+	return s.awaitRoomV3(func() error { return s.applyEntryV3(lba, data, lsn, false) }, nil)
+}
 
-	return s.applyEntryV3(lba, data, lsn, false)
+// replicatedRoomWait bounds the wait of a primary's entry for room in the log.
+// The primary gives a write to a replica up after as long.
+const replicatedRoomWait = 3 * time.Second
 
+// awaitRoomV3 runs apply, the append of one entry of the primary, again while
+// the log is full: the flusher makes room, as it does for a guest write.
+// syncLog, if any, makes the log durable first. No lock is held in between.
+func (s *WALStore) awaitRoomV3(apply, syncLog func() error) error {
+	err := apply()
+	if !errors.Is(err, errWALFull) {
+		return err
+	}
+	if syncLog != nil {
+		if err := syncLog(); err != nil {
+			return fmt.Errorf("storage: sync of a full log: %w", err)
+		}
+	}
+	late := time.NewTimer(replicatedRoomWait)
+	defer late.Stop()
+	for errors.Is(err, errWALFull) {
+		s.flusher.NotifyUrgent()
+		select {
+		case <-late.C:
+			return err
+		case <-time.After(2 * time.Millisecond):
+		}
+		err = apply()
+	}
+	return err
 }
 
 // RecoveryMode reports walstore's recovery sub-mode. walstore's

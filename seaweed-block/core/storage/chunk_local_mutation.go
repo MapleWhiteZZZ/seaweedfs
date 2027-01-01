@@ -56,8 +56,11 @@ func (s *WALStore) publishChunksLocal(chunks []uint64, all bool) error {
 	}
 	s.lifecycleMu.RLock()
 	defer s.lifecycleMu.RUnlock()
-	s.mu.Lock()
 	v := s.v3
+	if v == nil {
+		return ErrChunkCoverageUnavailable
+	}
+	s.lockAfterCheckpointV3()
 	if s.closed {
 		s.mu.Unlock()
 		return errors.New("storage: local coverage mutation after Close")
@@ -66,7 +69,7 @@ func (s *WALStore) publishChunksLocal(chunks []uint64, all bool) error {
 		s.mu.Unlock()
 		return err
 	}
-	if v == nil || v.ownedMap == nil || !v.coverageRecovered {
+	if v.ownedMap == nil || !v.coverageRecovered {
 		s.mu.Unlock()
 		return ErrChunkCoverageUnavailable
 	}

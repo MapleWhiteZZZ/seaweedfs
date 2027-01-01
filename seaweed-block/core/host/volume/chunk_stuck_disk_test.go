@@ -20,14 +20,15 @@ import (
 	"github.com/seaweedfs/seaweed-block/internal/testutil/waits"
 )
 
-// The disk does not answer, and the store keeps its lock meanwhile. /status needs
-// that lock and hangs. The question for the door and a save do not: the door is
-// told, the save comes to its sync, and a second one hears that it is busy.
+// The disk does not answer. In a write of the guest the store keeps its lock
+// meanwhile: /status needs that lock and hangs. The question for the door and a
+// save do not: the door is told, the save comes to its sync, and a second one
+// hears that it is busy.
 func TestRightsCallsWhileTheDiskHangs(t *testing.T) {
 	for what, hang := range map[string]func(ws *storage.WALStore, write func(), g *waits.Gate){
 		"in a sync of the flusher": func(ws *storage.WALStore, write func(), g *waits.Gate) {
-			// Only a checkpoint is published under the store's lock. The
-			// committer's and the idle flusher's publications are not.
+			// The publication of a checkpoint. The store's lock is free
+			// meanwhile, so /status is answered.
 			ws.WrapSyncForTest(func(sync func() error) error {
 				stack := make([]byte, 64<<10)
 				if strings.Contains(string(stack[:runtime.Stack(stack, false)]), ".publishCheckpointV3(") {
@@ -125,7 +126,9 @@ func TestRightsCallsWhileTheDiskHangs(t *testing.T) {
 				t.Fatal(err)
 			}
 			status := call(http.MethodGet, "/status?volume=v1", "")
-			if err := waits.Absent(ctx, "an answer of /status", 200*time.Millisecond, func() bool { return len(status) > 0 }); err != nil {
+			if what == "in a sync of the flusher" {
+				soon("/status beside a checkpoint", status)
+			} else if err := waits.Absent(ctx, "an answer of /status", 200*time.Millisecond, func() bool { return len(status) > 0 }); err != nil {
 				t.Fatalf("setup: the store's lock is free, so this shows nothing: %v", err)
 			}
 			if d := door(); d != nvme.DoorOpen {
@@ -145,7 +148,9 @@ func TestRightsCallsWhileTheDiskHangs(t *testing.T) {
 			if w := soon("the save, when the disk is back", first); w.Code != http.StatusOK || door() != nvme.DoorSaved {
 				t.Errorf("the save, when the disk is back: %d %s", w.Code, w.Body)
 			}
-			soon("/status, when the disk is back", status)
+			if what != "in a sync of the flusher" {
+				soon("/status, when the disk is back", status)
+			}
 		})
 	}
 }

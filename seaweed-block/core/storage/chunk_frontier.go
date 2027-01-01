@@ -111,7 +111,7 @@ func (s *WALStore) seedChunkFrontierV3Locked(lsn uint64, t *seedTimes) (err erro
 	s.lifecycleMu.RLock()
 	defer s.lifecycleMu.RUnlock()
 	t.locked = time.Now()
-	s.mu.Lock()
+	s.lockAfterCheckpointV3()
 	if err := s.seedRefusalLocked(lsn); err != nil {
 		s.mu.Unlock()
 		return err

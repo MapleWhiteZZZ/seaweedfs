@@ -538,6 +538,14 @@ target stopped can be reported successful
 so a successful flush there is not proof either. The default `best-effort` acknowledges a write with no replica, and a
 `best-effort` volume is not failed over automatically: blockmaster holds it, `sw-block ops failover` refuses it, and
 the volume waits for its primary to return.
+
+**If no write that the guest saw complete may be missing after a failover, run every replica of the volume with
+`--write-through`.** It needs `--replication-ack` `sync-quorum` or `sync-all`. A write then completes only once it is on
+the disks of the replicas that the mode needs, as after a flush. An NVMe/TCP or iSCSI host sees a disk without a write
+cache and sends it no flush, so there is no flush either that could be reported successful too early. The price: a write
+without a flush waits for those disks too. A guest that flushes after each write, as a database does with its log, waits
+for them already. Take the option away only while no host is connected: a connected host goes on without flushes.
+
 Under a writing guest a single fault can stop writes until an operator
 acts. The limits, as they show on a running system:
 
@@ -561,7 +569,7 @@ acts. The limits, as they show on a running system:
   The wipe-and-add-again repair of v1.1.3 and earlier is not a procedure for v1.1.4.
 - **A durability shortfall is retried by the guest's host, then fails.** When the replicas that must acknowledge a
   write or flush cannot (`sync-quorum`: a quorum; `sync-all`: every replica), the target answers it not ready (NVMe
-  Namespace Not Ready with DNR clear, iSCSI NOT READY). The host retries it for its retry budget (NVMe retries, the
+  Namespace Not Ready with DNR clear, iSCSI BUSY). The host retries it for its retry budget (NVMe retries, the
   SCSI command timeout), and the guest gets `EIO` only if the replicas do not acknowledge within that budget. Through
   v1.1.3 the write failed at once with `EIO`. With three replicas and `sync-quorum`, one replica left out as above
   plus one more fault loses the quorum; a single failover can already leave too few replicas, depending on timing.
@@ -675,7 +683,7 @@ longer than `--ctrl-loss-tmo` less those 50 s can fail guest I/O. Raise `--ctrl-
 through longer outages; I/O waits that long.
 
 **After a failover the guest must connect to the new primary.** These options retry the configured address; they
-never redirect it. A standalone volume's NVMe/TCP target binds loopback only (`--nvme-listen`; a non-loopback bind
+never redirect it (over iSCSI, the [portal](#iscsi-portal) does). A standalone volume's NVMe/TCP target binds loopback only (`--nvme-listen`; a non-loopback bind
 needs `--allow-external-nvme-bind`, unauthenticated, for test gates only), so a guest reaches only the target on its
 own host. Each replica's target reports itself optimized only while it is the healthy primary, but no guest is
 connected to the other replicas' targets. A replicated `sync-quorum` volume gets its new primary on another host
@@ -691,6 +699,27 @@ and the kernel defaults, and then (NVMe/TCP only) a pod whose holder does not co
 off or unreachable (derived as above): its reads and writes block (processes in uninterruptible sleep, probes that
 touch the volume time out), then fail. Recovery is by recreating the pod, which stages the volume again on the
 current primary ([operations](operations-v1.md)). The CSI node passing the settings above is planned for a later release.
+
+### iSCSI portal
+
+`blockmaster --iscsi-portal-listen 0.0.0.0:3259` opens one iSCSI address for every volume, so that an initiator needs no
+new address after a failover. Configure the initiator with this address instead of the one of a replica. The portal
+answers its login with "target moved temporarily" and the address of the volume's primary, and the initiator logs in
+there: no I/O passes through blockmaster. When that session ends, the initiator logs in at the portal again and is sent
+to the primary of that time. open-iscsi and libiscsi (QEMU's `iscsi://`) do so without a setting. The Helm chart opens it
+with `blockmaster.iscsiPortalPort`.
+- Take a port that no target on that host uses. The targets that the launcher generates take 3260 and up on each node.
+- The volume id has to be what follows the last colon of the target name, as in every name that blockmaster renders.
+- The targets have to listen on addresses that the initiators and blockmaster reach.
+- While a volume has no primary, or the primary takes no connection from blockmaster, the login gets "service
+  unavailable" and the initiator comes again.
+- The portal asks for no secret: whoever reaches it and knows the name of a volume learns the address of its primary.
+  The target there asks for CHAP. Discovery is not served.
+- While blockmaster is down no login is sent on. Open sessions stay.
+- Set `node.session.timeo.replacement_timeout` of open-iscsi to more than a failover takes, and keep multipathd off these
+  disks: it lowers that timeout to its `fast_io_fail_tmo` (5 s by default) for each disk that it takes, and the programs
+  get I/O errors 5 s into a failover. Put a `device` with vendor `SeaweedF` and product `BlockVol` in the `blacklist` of
+  its configuration. `/sys/class/iscsi_session/session*/recovery_tmo` shows the timeout in use.
 
 ## A volume waiting for blockmaster
 
