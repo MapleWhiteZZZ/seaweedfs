@@ -191,7 +191,8 @@ func (r *RefusedPublishes) published(target string) {
 
 // onMounts returns, by pod UID, the devices of the pods that have waited for a
 // while and would be refused now too: kubelet asks only every two minutes in
-// the end. A path that is back does not help a filesystem that has stopped.
+// the end. For a filesystem that has stopped there is nothing to wait for: a path
+// that is back does not help it.
 // While another pod has the mount, the deletion of this one would not end it.
 // It forgets those whose volume is no longer staged.
 func (r *RefusedPublishes) onMounts(ctx context.Context, dead, staged map[string]string, used map[string]bool, now time.Time) map[string]string {
@@ -205,7 +206,7 @@ func (r *RefusedPublishes) onMounts(ctx context.Context, dead, staged map[string
 	for target, pod := range pods {
 		device, ok := staged[stagingOf(pod.staging)]
 		switch {
-		case ok && (used[device] || now.Sub(pod.since) < refusedPublishPause):
+		case ok && (used[device] || dead[device] == "" && now.Sub(pod.since) < refusedPublishPause):
 		case !ok || dead[device] == "" && (pod.again == nil || pod.again(ctx) == nil):
 			r.published(target)
 		default:

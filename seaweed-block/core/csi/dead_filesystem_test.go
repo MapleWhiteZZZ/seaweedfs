@@ -405,7 +405,7 @@ func TestPodsWithoutALivePathAreDeletedWhenTheyWaited(t *testing.T) {
 	look(2000, "a")
 	refused.published(target("a", "pv"))
 	refused.refused(target("a", "pv"), staging, start.Add(3000*time.Second), nil)
-	look(3030, "a")
+	look(3001, "a") // nothing to wait for
 	d.lstat = func(string) error { return nil }
 	look(4000)
 	if len(refused.pods) != 0 {
