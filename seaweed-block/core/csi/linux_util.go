@@ -2,6 +2,7 @@ package csi
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -10,12 +11,14 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -48,13 +51,52 @@ func NewDefaultNodeServerWithState(nodeID, iqnPrefix, nqnPrefix, stateDir string
 	})
 }
 
-type realISCSIUtil struct{}
+type realISCSIUtil struct {
+	procRoot string    // "" is /proc
+	said     sync.Once // that the node has no iscsiadm
+}
 
-func (r *realISCSIUtil) Discovery(ctx context.Context, portal string) error {
-	cmd := exec.CommandContext(ctx, "iscsiadm", "-m", "discovery", "-t", "sendtargets", "-p", portal)
+// iscsiadm is an iscsiadm command: the node's own iscsiadm, when the plugin
+// runs in a container and the node has one. iscsiadm hands iscsid C structures
+// that differ between versions, and the iscsid that runs is the node's: with an
+// iscsiadm of another version a login can fail or hang.
+func (r *realISCSIUtil) iscsiadm(ctx context.Context, args ...string) *exec.Cmd {
+	argv := append(r.nodeISCSIAdm(), args...)
+	return exec.CommandContext(ctx, argv[0], argv[1:]...)
+}
+
+func (r *realISCSIUtil) nodeISCSIAdm() []string {
+	proc := cmp.Or(r.procRoot, "/proc")
+	// With hostPID, process 1 is the node's, in the node's mount namespace.
+	own, ownErr := os.Readlink(filepath.Join(proc, "self/ns/mnt"))
+	node, nodeErr := os.Readlink(filepath.Join(proc, "1/ns/mnt"))
+	if ownErr == nil && nodeErr == nil && own != node {
+		for _, path := range []string{"/usr/sbin/iscsiadm", "/sbin/iscsiadm", "/usr/bin/iscsiadm"} {
+			// Lstat: a link to an absolute path leads elsewhere from here.
+			if _, err := os.Lstat(filepath.Join(proc, "1/root", path)); err == nil {
+				return []string{"nsenter", "--target=1", "--mount", "--", path}
+			}
+		}
+		r.said.Do(func() {
+			log.Print("blockcsi: the node has no iscsiadm; the one of this image can fail to log in when the node's iscsid is of another version")
+		})
+	}
+	return []string{"iscsiadm"}
+}
+
+func (r *realISCSIUtil) Discovery(ctx context.Context, iqn, portal string) error {
+	cmd := r.iscsiadm(ctx, "-m", "discovery", "-t", "sendtargets", "-p", portal)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("iscsiadm discovery: %s: %w", string(out), err)
+	}
+	// A node that boots logs in to every "automatic" target it has a record of.
+	// The pod of this volume may run on another node by then. Set here, so that
+	// no stage that fails before its login leaves such a record.
+	cmd = r.iscsiadm(ctx, "-m", "node", "-T", iqn, "-p", portal, "--op=update", "-n", "node.startup", "-v", "manual")
+	out, err = cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("iscsiadm set node.startup: %s: %w", string(out), err)
 	}
 	return nil
 }
@@ -69,7 +111,7 @@ func (r *realISCSIUtil) ConfigureCHAP(ctx context.Context, iqn, portal string, a
 		{key: "node.session.auth.password", value: auth.Secret},
 	}
 	for _, update := range updates {
-		cmd := exec.CommandContext(ctx, "iscsiadm", "-m", "node", "-T", iqn, "-p", portal, "--op=update", "-n", update.key, "-v", update.value)
+		cmd := r.iscsiadm(ctx, "-m", "node", "-T", iqn, "-p", portal, "--op=update", "-n", update.key, "-v", update.value)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			return fmt.Errorf("iscsiadm configure CHAP %s: %s: %w", update.key, string(out), err)
@@ -79,7 +121,7 @@ func (r *realISCSIUtil) ConfigureCHAP(ctx context.Context, iqn, portal string, a
 }
 
 func (r *realISCSIUtil) Login(ctx context.Context, iqn, portal string) error {
-	cmd := exec.CommandContext(ctx, "iscsiadm", "-m", "node", "-T", iqn, "-p", portal, "--login")
+	cmd := r.iscsiadm(ctx, "-m", "node", "-T", iqn, "-p", portal, "--login")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("iscsiadm login: %s: %w", string(out), err)
@@ -88,7 +130,16 @@ func (r *realISCSIUtil) Login(ctx context.Context, iqn, portal string) error {
 }
 
 func (r *realISCSIUtil) Logout(ctx context.Context, iqn string) error {
-	cmd := exec.CommandContext(ctx, "iscsiadm", "-m", "node", "-T", iqn, "--logout")
+	return r.iscsiLogout(ctx, "-T", iqn)
+}
+
+func (r *realISCSIUtil) LogoutPortal(ctx context.Context, iqn, portal string) error {
+	return r.iscsiLogout(ctx, "-T", iqn, "-p", portal)
+}
+
+func (r *realISCSIUtil) iscsiLogout(ctx context.Context, sessions ...string) error {
+	args := append([]string{"-m", "node"}, sessions...)
+	cmd := r.iscsiadm(ctx, append(args, "--logout")...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		if strings.Contains(string(out), "No matching sessions") {
@@ -273,7 +324,7 @@ func multipathLineContainsDevice(line, dev string) bool {
 }
 
 func (r *realISCSIUtil) IsLoggedIn(ctx context.Context, iqn, portal string) (bool, error) {
-	cmd := exec.CommandContext(ctx, "iscsiadm", "-m", "session")
+	cmd := r.iscsiadm(ctx, "-m", "session")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		outStr := string(out)
@@ -289,7 +340,7 @@ func (r *realISCSIUtil) IsLoggedIn(ctx context.Context, iqn, portal string) (boo
 }
 
 func (r *realISCSIUtil) SessionPortals(ctx context.Context, iqn string) ([]string, error) {
-	cmd := exec.CommandContext(ctx, "iscsiadm", "-m", "session", "-P", "1")
+	cmd := r.iscsiadm(ctx, "-m", "session", "-P", "1")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		outStr := string(out)
@@ -372,7 +423,7 @@ func iscsiPortalHostPortForByPath(portal string) string {
 }
 
 func (r *realISCSIUtil) RescanDevice(ctx context.Context, iqn string) error {
-	cmd := exec.CommandContext(ctx, "iscsiadm", "-m", "node", "-T", iqn, "--rescan")
+	cmd := r.iscsiadm(ctx, "-m", "node", "-T", iqn, "--rescan")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("iscsiadm rescan: %s: %w", string(out), err)
@@ -965,30 +1016,43 @@ func readHead(device string, size int) ([]byte, error) {
 // lstat. Its mount point is looked for under the name it has in its directory,
 // and is reported as mounted, with the error.
 func mountedAt(mountinfoPath, target string) (bool, error) {
-	resolved, resolveErr := filepath.EvalSymlinks(target)
+	resolved, resolveErr := resolveMountPoint(target)
 	if errors.Is(resolveErr, os.ErrNotExist) {
 		return false, nil
 	}
-	if resolveErr != nil {
-		resolveErr = fmt.Errorf("resolve %s: %w", target, resolveErr)
-		clean := filepath.Clean(target) // Dir of "x/" is "x"
-		dir, err := filepath.EvalSymlinks(filepath.Dir(clean))
-		if err != nil {
-			return false, resolveErr
-		}
-		resolved = filepath.Join(dir, filepath.Base(clean))
+	if resolved == "" {
+		return false, resolveErr
 	}
 	mountinfo, err := os.ReadFile(mountinfoPath)
 	if err != nil {
 		return false, fmt.Errorf("read %s: %w", mountinfoPath, err)
 	}
-	resolved = filepath.Clean(resolved)
 	for _, line := range strings.Split(string(mountinfo), "\n") {
 		if f := strings.Fields(line); len(f) > 4 && unescapeMountinfo(f[4]) == resolved {
 			return true, resolveErr
 		}
 	}
 	return false, resolveErr
+}
+
+// resolveMountPoint resolves target as mountinfo names it. The root of a
+// filesystem that has shut down cannot be resolved: its path then comes from
+// its directory, together with the error. The path is "" when that fails too.
+func resolveMountPoint(target string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(target)
+	if err == nil {
+		return filepath.Clean(resolved), nil
+	}
+	err = fmt.Errorf("resolve %s: %w", target, err)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	clean := filepath.Clean(target) // Dir of "x/" is "x"
+	dir, dirErr := filepath.EvalSymlinks(filepath.Dir(clean))
+	if dirErr != nil {
+		return "", err
+	}
+	return filepath.Join(dir, filepath.Base(clean)), err
 }
 
 // unescapeMountinfo decodes the octal escapes (\040 space, \011 tab, \012

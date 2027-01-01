@@ -318,7 +318,7 @@ func (h *SCSIHandler) doWrite(ctx context.Context, lba uint64, transferLen uint3
 	}
 	writeCtx, trace := frontend.BeginDurabilityRequest(ctx, h.backend, kind)
 	_, err := h.backend.Write(writeCtx, int64(lba)*int64(h.blockSize), dataOut[:expectedBytes])
-	if err == nil && fua {
+	if err == nil && fua && !frontend.WritesThrough(h.backend) {
 		if err = h.backend.Sync(writeCtx); err != nil {
 			trace.Finish(true)
 			log.Printf("iscsi: SCSI WRITE FUA backend.Sync FAILED lba=%d: %v", lba, err)
@@ -422,8 +422,8 @@ func (h *SCSIHandler) inquiry(cdb [16]byte) SCSIResult {
 }
 
 // Batch 10.5 / P6: INQUIRY VPD. Approved pages: 0x00 (supported list),
-// 0x80 (unit serial number), 0x83 (device identification). VPD 0xB0 / 0xB2
-// are explicitly NOT implemented
+// 0x80 (unit serial number), 0x83 (device identification), 0xB0 (block
+// limits). VPD 0xB2 is explicitly NOT implemented
 // and NOT advertised (port plan §3.3 N3 — advertised list must
 // match implemented set or kernel logs errors on every probe).
 func (h *SCSIHandler) inquiryVPD(pageCode uint8, allocLen uint16) SCSIResult {
@@ -432,7 +432,7 @@ func (h *SCSIHandler) inquiryVPD(pageCode uint8, allocLen uint16) SCSIResult {
 		// Peripheral device type + page code + 2-byte page length
 		// + one byte per supported page. List is EXACT match to
 		// the pages the switch below actually implements.
-		pages := []byte{0x00, 0x80, 0x83}
+		pages := []byte{0x00, 0x80, 0x83, 0xB0}
 		data := make([]byte, 4+len(pages))
 		data[0] = 0x00
 		data[1] = 0x00
@@ -469,6 +469,19 @@ func (h *SCSIHandler) inquiryVPD(pageCode uint8, allocLen uint16) SCSIResult {
 
 	case 0x83: // Device Identification
 		return h.inquiryVPD83(allocLen)
+
+	case 0xB0: // Block Limits
+		// Only the longest transfer of one command is named (SBC-3 6.6.4); every
+		// other limit is 0, not reported. The session refuses a longer WRITE, and
+		// QEMU sends the hole of an image as WRITEs of 16 MiB unless it is told.
+		data := make([]byte, 64)
+		data[1] = 0xB0
+		binary.BigEndian.PutUint16(data[2:4], uint16(len(data)-4))
+		binary.BigEndian.PutUint32(data[8:12], MaxDataSegmentLength/h.blockSize)
+		if int(allocLen) < len(data) {
+			data = data[:allocLen]
+		}
+		return SCSIResult{Status: StatusGood, Data: data}
 
 	default:
 		return illegalRequest(ASCInvalidFieldInCDB, 0x00,
@@ -592,7 +605,7 @@ func (h *SCSIHandler) readCapacity10() SCSIResult {
 // UNMAP / VPD 0xB2 (port plan §3.2 skip list). Advertising
 // LBPME=1 would tell the initiator "logical block provisioning
 // management enabled" while the backing discovery surfaces
-// (VPD 0xB0/0xB2) + operations (UNMAP) are absent. V2 sets
+// (VPD 0xB2) + operations (UNMAP) are absent. V2 sets
 // LBPME=1 because V2 also implements UNMAP + VPD 0xB2; the
 // "V2 parity" wording in an earlier draft was wrong — what V2
 // parity-demands is that advertised ≡ implemented. For T2
@@ -676,18 +689,18 @@ const (
 
 // buildModePages returns the requested pages. With changeable set it
 // returns the changeable-values mask instead: no parameter can be
-// changed (MODE SELECT applies nothing and refuses clearing WCE), so
+// changed (MODE SELECT applies nothing and refuses changing WCE), so
 // the page headers and lengths are preserved, and the parameter bytes
 // are zero.
 func (h *SCSIHandler) buildModePages(pageCode uint8, changeable bool) []byte {
 	var pages [][]byte
 	switch pageCode {
 	case 0x08: // Caching
-		pages = [][]byte{modePage08()}
+		pages = [][]byte{h.modePage08()}
 	case 0x0a: // Control
 		pages = [][]byte{modePage0A()}
 	case 0x3f: // All pages
-		pages = [][]byte{modePage08(), modePage0A()}
+		pages = [][]byte{h.modePage08(), modePage0A()}
 	default:
 		return nil
 	}
@@ -705,12 +718,16 @@ func (h *SCSIHandler) buildModePages(pageCode uint8, changeable bool) []byte {
 // completed write may still be buffered. SYNCHRONIZE_CACHE requests a
 // backend sync, and FUA writes keep their separate sync path. The cache
 // cannot be switched off: modeSelect refuses a page that clears WCE, as
-// NVMe Set Features refuses to disable the volatile write cache.
-func modePage08() []byte {
+// NVMe Set Features refuses to disable the volatile write cache. A volume
+// that answers a write only once it is durable has WCE=0, and it cannot be
+// switched on.
+func (h *SCSIHandler) modePage08() []byte {
 	page := make([]byte, 20)
 	page[0] = 0x08 // page code
 	page[1] = 18   // page length (20 - 2)
-	page[2] = 0x04 // WCE=1, RCD=0
+	if !frontend.WritesThrough(h.backend) {
+		page[2] = 0x04 // WCE=1, RCD=0
+	}
 	return page
 }
 
@@ -731,7 +748,7 @@ func modePage0A() []byte {
 // empty list returns GOOD. An unreadable list (shorter than the CDB
 // says, or a block descriptor or page running past it) returns
 // PARAMETER LIST LENGTH ERROR, because it may hold a Caching page; a
-// Caching page in subpage format, without a WCE byte, or with WCE cleared
+// Caching page in subpage format, without a WCE byte, or with WCE changed
 // returns INVALID FIELD IN PARAMETER LIST; any other list returns GOOD.
 func (h *SCSIHandler) modeSelect(cdb [16]byte, dataOut []byte) SCSIResult {
 	if cdb[1]&0x01 != 0 { // SP: no page can be saved
@@ -779,9 +796,9 @@ func (h *SCSIHandler) modeSelect(cdb [16]byte, dataOut []byte) SCSIResult {
 		if end > len(params) {
 			return unreadable("page runs past it")
 		}
-		if code == 0x08 && (subpageFormat || pageLen < 1 || params[off+2]&0x04 == 0) {
+		if code == 0x08 && (subpageFormat || pageLen < 1 || params[off+2]&0x04 != h.modePage08()[2]) {
 			return illegalRequest(ASCInvalidFieldInParamList, 0x00,
-				"MODE_SELECT requires a Caching page in page format with WCE set")
+				"MODE_SELECT requires a Caching page in page format with WCE as it is")
 		}
 		off = end
 	}
@@ -833,10 +850,12 @@ func absentLUN(cdb [16]byte) SCSIResult {
 func mapBackendError(ctx context.Context, err error, op string) SCSIResult {
 	result := SCSIResult{Status: StatusCheckCondition, SenseKey: SenseNotReady, ASC: ASCNotReady, Reason: "backend error on " + op + ": " + err.Error()}
 	switch frontend.ClassifyBackendError(ctx, err) {
-	case frontend.BackendErrorBusy:
+	case frontend.BackendErrorBusy, frontend.BackendErrorNotReady:
+		// A transient refusal is BUSY and not NOT READY, which the initiator inside
+		// QEMU gives its guest as an I/O error. Linux waits after either, but NOT
+		// READY also uses up the command's retries: if the connection is lost after
+		// that, the command fails.
 		return SCSIResult{Status: StatusBusy, Reason: result.Reason}
-	case frontend.BackendErrorNotReady:
-		result.ASCQ = 0x01 // LOGICAL UNIT IS IN PROCESS OF BECOMING READY (T10 ASC list).
 	case frontend.BackendErrorStale:
 		result.ASC, result.ASCQ = ASCStaleLineage, ASCQStaleLineage
 	case frontend.BackendErrorClosed:

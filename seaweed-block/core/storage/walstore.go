@@ -64,6 +64,9 @@ type WALStore struct {
 	path string
 	fd   *os.File
 	sb   *superblock
+	// volumeBytes is sb.VolumeSize for a reader without the store's locks:
+	// Grow raises both, sb's under mu and installMu.
+	volumeBytes atomic.Uint64
 
 	dm        *dirtyMap
 	committer *GroupCommitter
@@ -109,7 +112,7 @@ type WALStore struct {
 	closed    bool
 	nextLSN   uint64 // next LSN to assign to a write
 	syncedLSN uint64 // highest LSN durably present in extent OR WAL after fsync
-	walTail   uint64 // exposed S boundary (oldest retained LSN)
+	walTail   uint64 // floor of the S boundary (AdvanceWALTail)
 	walHead   uint64 // exposed H boundary (newest written LSN)
 
 	// extentBase is the absolute file offset where the extent region
@@ -123,10 +126,10 @@ type WALStore struct {
 	checkpointLSN uint64
 
 	// recoveryRetentionLSNs is the operator-tunable retention window
-	// past checkpointLSN: the recovery scan accepts fromLSN as long
-	// as fromLSN > checkpointLSN - recoveryRetentionLSNs. Zero means
-	// strict checkpoint-driven recycle. Operator sets via
-	// blockvolume's --wal-retention-lsns flag at store construction.
+	// below checkpointLSN: the checkpoint moves the retained tail to
+	// checkpointLSN - recoveryRetentionLSNs at most (reclaimThroughV3),
+	// so a reopened store still holds the entries above. Operator sets
+	// via blockvolume's --wal-retention-lsns flag at store construction.
 	// Stored in-memory only — NOT persisted to the superblock; on
 	// restart the daemon re-applies the flag.
 	//
@@ -293,11 +296,11 @@ func openInitializedV3(path string, f *os.File, sb *superblock, metadata BlockMe
 		extentBase:     sb.WALOffset + sb.WALSize,
 		nextLSN:        sb.WALCheckpointLSN + 1,
 		syncedLSN:      sb.WALCheckpointLSN,
-		walTail:        retainedLSNFromCheckpoint(sb.WALCheckpointLSN),
 		walHead:        sb.WALCheckpointLSN,
 		checkpointLSN:  sb.WALCheckpointLSN,
 	}
 
+	s.volumeBytes.Store(sb.VolumeSize)
 	if s.nextLSN < 1 {
 		s.nextLSN = 1
 	}
@@ -367,13 +370,6 @@ func (s *WALStore) walUsedFraction() float64 {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.walPressureRLocked()
-}
-
-func retainedLSNFromCheckpoint(checkpointLSN uint64) uint64 {
-	if checkpointLSN == 0 {
-		return 0
-	}
-	return checkpointLSN + 1
 }
 
 func (s *WALStore) writeExtentIfCurrent(lba, expectedLSN uint64, data []byte) (bool, error) {
@@ -635,7 +631,7 @@ func (s *WALStore) writeCaptured(ctx context.Context, deadline time.Time, lba ui
 	if err := s.stickyIOFault(); err != nil {
 		return 0, err
 	}
-	if uint64(lba) >= uint64(s.sb.VolumeSize/uint64(s.sb.BlockSize)) {
+	if lba >= s.NumBlocks() {
 		return 0, fmt.Errorf("storage: LBA %d out of range", lba)
 	}
 	if len(data) != int(s.sb.BlockSize) {
@@ -746,7 +742,7 @@ func (s *WALStore) WriteBatchContext(ctx context.Context, startLBA uint32, block
 	if len(blocks) == 0 {
 		return nil, nil
 	}
-	maxLBA := uint32(s.sb.VolumeSize / uint64(s.sb.BlockSize))
+	maxLBA := s.NumBlocks()
 	if uint64(startLBA)+uint64(len(blocks)) > uint64(maxLBA) {
 		return nil, fmt.Errorf("storage: batch [%d,%d) out of range (max %d)", startLBA, uint64(startLBA)+uint64(len(blocks)), maxLBA)
 	}
@@ -831,7 +827,7 @@ func (s *WALStore) ReadContext(ctx context.Context, lba uint32) (data []byte, er
 	if err := ctx.Err(); err != nil {
 		return nil, hydrationPending(err)
 	}
-	maxLBA := uint32(s.sb.VolumeSize / uint64(s.sb.BlockSize))
+	maxLBA := s.NumBlocks()
 	if lba >= maxLBA {
 		return nil, fmt.Errorf("storage: LBA %d out of range", lba)
 	}
@@ -971,6 +967,54 @@ func (s *WALStore) readExtentBlock(lba uint32) ([]byte, error) {
 	return data, nil
 }
 
+// ReadRun implements RunReader: one read of the extent for the blocks from lba
+// on, up to the first one whose newest write is still in the log only. With a
+// chunk layer attached a block may be absent from the extent: each is read
+// alone then, and so is a single block.
+func (s *WALStore) ReadRun(ctx context.Context, lba uint32, p []byte) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, hydrationPending(err)
+	}
+	s.mu.RLock()
+	closed := s.closed
+	s.mu.RUnlock()
+	if closed || s.chunk.Load() != nil {
+		return 0, nil // Read has the answer
+	}
+	bs, locks := uint64(s.sb.BlockSize), uint64(len(s.extentMu))
+	first, n := uint64(lba), uint64(0)
+	for limit := min(uint64(len(p))/bs, locks); n < limit && first+n < s.sb.VolumeSize/bs; n++ {
+		if _, _, _, _, dirty := s.dm.get(first + n); dirty {
+			break
+		}
+	}
+	if n < 2 {
+		return 0, nil
+	}
+	// In the order of the locks, not of the blocks, as landZeroRun takes them.
+	for i := range locks {
+		if (i+locks-first%locks)%locks < n {
+			s.extentMu[i].RLock()
+			defer s.extentMu[i].RUnlock()
+		}
+	}
+	p = p[:n*bs]
+	if _, err := s.fd.ReadAt(p, int64(s.extentBase+first*bs)); err != nil {
+		return 0, fmt.Errorf("storage: extent read LBA %d, %d blocks: %w", lba, n, err)
+	}
+	if s.metadata != nil {
+		for i := uint64(0); i < n; i++ {
+			if err := s.metadata.VerifyExtent(uint32(first+i), p[i*bs:(i+1)*bs]); err != nil {
+				return 0, err
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil { // as ReadContext: a late read is no success
+		return 0, hydrationPending(err)
+	}
+	return int(n), nil
+}
+
 // Sync forces all in-flight writes to durable storage and returns the
 // stable frontier (the highest LSN that is now durable).
 //
@@ -1046,36 +1090,29 @@ func (s *WALStore) syncWithPhases(phases *SyncPhaseStats) (uint64, error) {
 		phases.GroupCommitNs += time.Since(at).Nanoseconds()
 	}
 	s.syncs.Add(1)
-	{
-
-		v := s.v3
-		if h := v.testSyncBeforeCompletion; h != nil {
-			h()
-		}
-		// The completion is validated against the recovery generation under
-		// the leader role: a recovery since the capture refuses the ack.
-		if phases != nil {
-			at = time.Now()
-		}
-		v.syncMu.Lock()
-		if phases != nil {
-			phases.CompletionWaitNs += time.Since(at).Nanoseconds()
-		}
-		defer v.syncMu.Unlock()
-		if v.recoverGen.Load() != targetGen {
-			return 0, errV3RecoveredMeanwhile
-		}
-		if v.pub.current().BaseState == BaseInstalling {
-			return 0, ErrBaseInstalling // an install began meanwhile
-		}
+	v := s.v3
+	if h := v.testSyncBeforeCompletion; h != nil {
+		h()
 	}
-
 	if phases != nil {
 		at = time.Now()
 	}
 	s.mu.Lock()
 	if phases != nil {
-		phases.StoreWaitNs += time.Since(at).Nanoseconds()
+		phases.CompletionWaitNs += time.Since(at).Nanoseconds()
+	}
+	// A recovery or a reset since the capture refuses the acknowledgement:
+	// each holds s.mu from its first change to its last. So does an install
+	// that runs: it begins under s.mu, and BaseInstalling stays until it is
+	// complete. They hold the leader role too, but a Sync that asked for that
+	// role here would wait for the fsync of the next batch.
+	if v.recoverGen.Load() != targetGen {
+		s.mu.Unlock()
+		return 0, errV3RecoveredMeanwhile
+	}
+	if v.pub.current().BaseState == BaseInstalling {
+		s.mu.Unlock()
+		return 0, ErrBaseInstalling // an install began meanwhile
 	}
 	// A fault latched while this Sync waited (another caller's fsync or
 	// append, or a flusher fsync) refuses it: nothing is acknowledged.
@@ -1097,7 +1134,19 @@ func (s *WALStore) syncWithPhases(phases *SyncPhaseStats) (uint64, error) {
 func (s *WALStore) Boundaries() (R, S, H uint64) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.syncedLSN, s.walTail, s.walHead
+	return s.syncedLSN, s.heldFromRLocked(), s.walHead
+}
+
+// heldFromRLocked is S, the first LSN that the log still holds: the next LSN if
+// it holds none, 0 in a store that never had one. Caller holds s.mu.
+func (s *WALStore) heldFromRLocked() uint64 {
+	switch {
+	case s.nextLSN <= 1:
+		return 0
+	case s.v3 == nil || s.v3.w == nil:
+		return max(s.walTail, s.nextLSN)
+	}
+	return max(s.walTail, s.v3.w.heldFromV3(s.nextLSN))
 }
 
 // NextLSN returns the LSN that the next Write will receive.
@@ -1109,7 +1158,7 @@ func (s *WALStore) NextLSN() uint64 {
 
 // NumBlocks returns the addressable block count.
 func (s *WALStore) NumBlocks() uint32 {
-	return uint32(s.sb.VolumeSize / uint64(s.sb.BlockSize))
+	return uint32(s.volumeBytes.Load() / uint64(s.sb.BlockSize))
 }
 
 // BlockSize returns the IO unit size in bytes.
@@ -1125,10 +1174,9 @@ func (s *WALStore) ChunkBlocks() uint64 {
 	return s.v3.ownedMap.chunkBlocks
 }
 
-// SetRecoveryRetentionLSNs configures the WAL retention window past
-// checkpointLSN. After this is set, the recovery scan accepts
-// fromLSN > checkpointLSN - retentionLSNs. Zero (the default)
-// preserves strict checkpoint-driven recycle.
+// SetRecoveryRetentionLSNs configures the WAL retention window below
+// checkpointLSN: the entries that the checkpoint does not release, so
+// that a reopened store can serve them. Zero is the default.
 //
 // Operator-tunable via blockvolume's --wal-retention-lsns flag.
 // In-memory only; not persisted (re-applied on restart from CLI).
@@ -1298,9 +1346,38 @@ func (s *WALStore) noteChunkMutation(lba, lsn uint64) {
 }
 
 func (s *WALStore) ApplyEntry(lba uint32, data []byte, lsn uint64) error {
+	return s.awaitRoomV3(func() error { return s.applyEntryV3(lba, data, lsn, false) }, nil)
+}
 
-	return s.applyEntryV3(lba, data, lsn, false)
+// replicatedRoomWait bounds the wait of a primary's entry for room in the log.
+// The primary gives a write to a replica up after as long.
+const replicatedRoomWait = 3 * time.Second
 
+// awaitRoomV3 runs apply, the append of one entry of the primary, again while
+// the log is full: the flusher makes room, as it does for a guest write.
+// syncLog, if any, makes the log durable first. No lock is held in between.
+func (s *WALStore) awaitRoomV3(apply, syncLog func() error) error {
+	err := apply()
+	if !errors.Is(err, errWALFull) {
+		return err
+	}
+	if syncLog != nil {
+		if err := syncLog(); err != nil {
+			return fmt.Errorf("storage: sync of a full log: %w", err)
+		}
+	}
+	late := time.NewTimer(replicatedRoomWait)
+	defer late.Stop()
+	for errors.Is(err, errWALFull) {
+		s.flusher.NotifyUrgent()
+		select {
+		case <-late.C:
+			return err
+		case <-time.After(2 * time.Millisecond):
+		}
+		err = apply()
+	}
+	return err
 }
 
 // RecoveryMode reports walstore's recovery sub-mode. walstore's

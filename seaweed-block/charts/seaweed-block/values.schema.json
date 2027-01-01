@@ -35,6 +35,7 @@
           "type": "object",
           "additionalProperties": { "type": "string" }
         },
+        "iscsiPortalPort": { "type": "integer", "minimum": 0, "maximum": 65535 },
         "failbackRuntimeRPC": { "type": "boolean" },
         "durableImpl": { "type": "string", "enum": ["walstore"] },
         "durableWALMultiBlockRecords": { "type": "boolean" },
@@ -96,6 +97,7 @@
       "properties": {
         "launcherDurableImplFlag": { "type": "boolean" },
         "launcherReplicationAckFlag": { "type": "boolean" },
+        "launcherPriorityClassFlag": { "type": "boolean" },
         "launcherRejectLoopbackFlag": { "type": "boolean" }
       }
     },

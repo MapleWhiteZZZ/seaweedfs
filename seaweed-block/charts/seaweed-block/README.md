@@ -71,6 +71,15 @@ blockmaster:
     kubernetes.io/hostname: node-a   # the node label of the node that keeps blockmaster's stores
 ```
 
+That directory has the record of every volume. A blockmaster that starts on an
+empty one, for example on another node, knows none of them. It leaves their
+replicas running and logs `has replicas in Kubernetes and no record here` once
+for each volume. Until it runs on its own directory again, no host can attach
+those volumes, they have no failover, and no replica of a new volume starts.
+Never start it on an older copy of the directory
+([why](../../docs/volume-lifecycle.md#do-not)): for a volume that is in the copy
+it takes the replicas of that time for the right ones, and ends the others.
+
 Install into the namespace that holds the TLS Secrets:
 
 ```bash
@@ -115,7 +124,9 @@ blockmaster has no such flag.
 Some blockmaster launcher flags are gated by `compat.*` settings because older
 published alpha images do not accept every v0.3 flag. Keep
 `compat.launcherDurableImplFlag` and `compat.launcherReplicationAckFlag` false
-unless the selected image is known to support the corresponding flag. The
+unless the selected image is known to support the corresponding flag.
+`compat.launcherPriorityClassFlag` is true; set it false if you change
+`blockmaster.priorityClassName` and keep an image without that flag. The
 default durable implementation is still `walstore` because that is the
 blockmaster binary default when the `--launcher-durable-impl` flag is omitted.
 
@@ -182,6 +193,13 @@ Before using it, check that `helm template` renders
 `--launcher-replication-ack=sync-quorum` in the blockmaster container's
 arguments, and after install that the generated blockvolume Deployments run
 with `--replication-ack=sync-quorum`.
+
+## Hosts That Attach Volumes Themselves
+
+A hypervisor that logs in to a volume over iSCSI needs an address that stays the
+same when the volume gets another primary. `blockmaster.iscsiPortalPort: 3259`
+opens [one for every volume](../../docs/operator-guide.md#iscsi-portal) on
+blockmaster's node. It requires `network.externalISCSI`.
 
 ## Stage 2 Multipath Baseline
 
@@ -251,6 +269,10 @@ When `blockmaster.stateHostPath` is empty, the state is ephemeral:
 stores its local state in an `emptyDir`, not in a node directory that you can
 mount. That state is discarded when the Pod is removed from its node or
 replaced. It survives a container restart within the same Pod.
+Blockmaster's records go with its Pod in the same way, and when they are gone
+blockmaster starts no replica while those of the old volumes are there: delete
+their Deployments (label `app=sw-blockvolume`). Do the same after a switch from
+ephemeral state to a state path.
 
 ## Current Boundary
 

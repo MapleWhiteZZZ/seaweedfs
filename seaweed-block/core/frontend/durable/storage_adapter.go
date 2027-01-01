@@ -43,9 +43,11 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend"
@@ -131,6 +133,14 @@ type BatchWriteObserver interface {
 	ObserveBatch(ctx context.Context, startLBA uint32, lsns []uint64, blocks [][]byte) error
 }
 
+// WriteAdmitter is an optional WriteObserver extension. AdmitWrite refuses a
+// write that the observer could not acknowledge now. Under
+// WriteAckRequireObserverAck it is asked before a write command stores its
+// first block, so a write that is refused here leaves nothing in the log.
+type WriteAdmitter interface {
+	AdmitWrite() error
+}
+
 // errInvalidOffset is returned for negative byte offsets. Callers
 // should never produce these; both iSCSI and NVMe clamp LBA before
 // it reaches the backend. Kept as a distinct sentinel so the cause
@@ -151,6 +161,9 @@ type StorageBackend struct {
 	// discardUnit is the size of a chunk in bytes when the volume takes
 	// discards, else 0. Set before the first I/O.
 	discardUnit uint32
+	// writeThrough: a write is answered only once it is as durable as after a
+	// Sync. Set before the first I/O.
+	writeThrough bool
 	// testBeforeIOLock, test-only, runs in admit after the readiness check,
 	// right before the I/O lock (an arrival handshake for queued I/O).
 	testBeforeIOLock func()
@@ -222,6 +235,7 @@ type StorageBackend struct {
 	observer          WriteObserver // optional; nil = no replication fan-out
 	writeAck          WriteAckPolicy
 	profile           writeProfile
+	io                ioCounters
 	lbaWriteLocks     [256]sync.Mutex
 	testBeforeRMWRead func()
 }
@@ -674,7 +688,8 @@ func (b *StorageBackend) StopIO(ctx context.Context, evidence string) error {
 // error. Subject to the same gate stack as I/O: closed → Err-
 // BackendClosed, non-operational → ErrNotReady, lineage drift →
 // ErrStalePrimary.
-func (b *StorageBackend) Sync(ctx context.Context) error {
+func (b *StorageBackend) Sync(ctx context.Context) (syncErr error) {
+	defer b.io.flush.begin(ctx).end(nil, &syncErr)
 	iolatency.BackendEnter(ctx)
 	defer iolatency.BackendExit(ctx)
 	latencyStart := time.Now()
@@ -684,6 +699,12 @@ func (b *StorageBackend) Sync(ctx context.Context) error {
 		return err
 	}
 	defer release()
+	defer func() { syncErr = b.askNextPrimary(syncErr) }()
+	return b.syncAdmitted(ctx)
+}
+
+// syncAdmitted is Sync past its doors, for an operation that was admitted.
+func (b *StorageBackend) syncAdmitted(ctx context.Context) error {
 	start := time.Now()
 	// T4b-5: if an observer is installed, delegate the FULL sync
 	// job — the observer (ReplicationVolume) owns both the local
@@ -720,7 +741,8 @@ func (b *StorageBackend) Sync(ctx context.Context) error {
 
 // Read copies up to len(p) bytes starting at offset. Reads past
 // end-of-volume return zero bytes (no error). Every read is gated.
-func (b *StorageBackend) Read(ctx context.Context, offset int64, p []byte) (int, error) {
+func (b *StorageBackend) Read(ctx context.Context, offset int64, p []byte) (n int, err error) {
+	defer b.io.read.begin(ctx).end(&n, &err)
 	ctx, cancel := frontend.WithReadBudget(ctx, time.Time{})
 	defer cancel()
 	release, err := b.admitAfterAttach(ctx)
@@ -734,7 +756,7 @@ func (b *StorageBackend) Read(ctx context.Context, offset int64, p []byte) (int,
 	if ctx.Err() != nil {
 		return 0, b.attachReadyTimeout(ctx.Err())
 	}
-	n, err := b.readBytes(ctx, offset, p)
+	n, err = b.readBytes(ctx, offset, p)
 	if hydrationPendingOnly(err) {
 		if gateErr := b.gate(); gateErr != nil {
 			return 0, gateErr
@@ -844,7 +866,8 @@ func (b *StorageBackend) attachReadyTimeout(cause error) error {
 // writes perform a read-modify-write: fetch the current block,
 // overlay the partial range, write the full block back.
 // Every write is gated.
-func (b *StorageBackend) Write(ctx context.Context, offset int64, p []byte) (int, error) {
+func (b *StorageBackend) Write(ctx context.Context, offset int64, p []byte) (n int, err error) {
+	defer b.io.write.begin(ctx).end(&n, &err)
 	return b.writeCommand(ctx, "Write", offset, func(ctx context.Context) (int, error) {
 		if len(p) == 0 {
 			return 0, nil
@@ -869,6 +892,7 @@ func (b *StorageBackend) writeCommand(ctx context.Context, name string, offset i
 		return 0, err
 	}
 	defer release()
+	defer func() { writeErr = b.askNextPrimary(writeErr) }()
 	defer func() { storage.FinishWALWriteHold(ctx, writeErr) }()
 	if ctx.Err() != nil {
 		return 0, b.attachReadyTimeout(ctx.Err())
@@ -893,11 +917,16 @@ func (b *StorageBackend) writeCommand(ctx context.Context, name string, offset i
 	if n > 0 {
 		b.profile.recordBackendWrite(n, time.Since(start))
 	}
-	if err == nil {
+	if err == nil && b.writeThrough {
+		err = b.syncAdmitted(ctx) // its admission is this command's
+	} else if err == nil {
 		err = b.leaseRunsAtCompletion()
 	}
 	return n, err
 }
+
+// WriteThrough reports whether a write is durable once it is answered.
+func (b *StorageBackend) WriteThrough() bool { return b.writeThrough }
 
 // leaseRunsAtCompletion is asked after an admitted operation took effect and
 // before it is acknowledged: the host may have been suspended, or the operation
@@ -909,6 +938,37 @@ func (b *StorageBackend) leaseRunsAtCompletion() error {
 		return fmt.Errorf("%w: %w: the lease ended before the operation completed", frontend.ErrStalePrimary, frontend.ErrEffectUncertain)
 	}
 	return nil
+}
+
+// askNextPrimary is the answer to an admitted operation that ended with err. A
+// disk error stops the local store, and with it this replica of a replicated
+// volume is the primary no more: another one has the data. The host then learns
+// that this replica is not the one to ask. An I/O error would reach the guest.
+// Any other error of the operation, such as its cancellation, stays as it is.
+func (b *StorageBackend) askNextPrimary(err error) error {
+	s, ok := b.storage.(interface{ Stopped() error })
+	if err == nil || !ok {
+		return err
+	}
+	if fault := s.Stopped(); fault == nil || !fromTheDisk(err, fault) || b.lineageCheck() == nil {
+		return err
+	}
+	return fmt.Errorf("%w: %w: %v", frontend.ErrStalePrimary, frontend.ErrEffectUncertain, err)
+}
+
+// fromTheDisk: a cause of err is a cause of the fault that stopped the store, or
+// an error of a disk. An operation beside the first failed one can get another
+// of these: after EIO the filesystem may go on with EROFS.
+func fromTheDisk(err, fault error) bool {
+	switch e := err.(type) {
+	case interface{ Unwrap() []error }:
+		return slices.ContainsFunc(e.Unwrap(), func(cause error) bool { return fromTheDisk(cause, fault) })
+	case interface{ Unwrap() error }:
+		if cause := e.Unwrap(); cause != nil {
+			return fromTheDisk(cause, fault)
+		}
+	}
+	return err == syscall.EIO || err == syscall.EROFS || err == syscall.ENOSPC || err == syscall.EDQUOT || errors.Is(fault, err)
 }
 
 func (b *StorageBackend) BeginDurabilityRequest(ctx context.Context, kind string) (context.Context, *iolatency.Request) {
@@ -1091,8 +1151,20 @@ func (b *StorageBackend) readBytes(ctx context.Context, offset int64, p []byte) 
 	total := 0
 	buf := p
 	pos := offset
+	runs, _ := b.storage.(storage.RunReader)
 	for len(buf) > 0 {
 		lba := uint32(pos / bs)
+		if runs != nil && pos%bs == 0 && int64(len(buf)) >= 2*bs {
+			n, err := runs.ReadRun(ctx, lba, buf[:int64(len(buf))/bs*bs])
+			if err != nil {
+				return total, fmt.Errorf("durable: read from lba=%d: %w", lba, err)
+			}
+			if n > 0 {
+				done := int64(n) * bs
+				total, buf, pos = total+int(done), buf[done:], pos+done
+				continue
+			}
+		}
 		block, err := b.readStorageBlock(ctx, lba)
 		if err != nil {
 			return total, fmt.Errorf("durable: read lba=%d: %w", lba, err)
@@ -1128,6 +1200,22 @@ func (b *StorageBackend) readBytes(ctx context.Context, offset int64, p []byte) 
 func (b *StorageBackend) writeBytes(ctx context.Context, offset int64, p []byte) (int, error) {
 	if offset < 0 {
 		return 0, errInvalidOffset
+	}
+	b.mu.Lock()
+	admitter, asks := b.observer.(WriteAdmitter)
+	asks = asks && b.writeAck == WriteAckRequireObserverAck
+	b.mu.Unlock()
+	if asks {
+		if err := admitter.AdmitWrite(); err != nil {
+			// A store that has stopped takes no write at all: a retryable
+			// refusal would make the guest repeat the write for nothing.
+			if s, ok := b.storage.(interface{ Stopped() error }); ok {
+				if fault := s.Stopped(); fault != nil {
+					return 0, fmt.Errorf("durable: write offset=%d: %w", offset, fault)
+				}
+			}
+			return 0, replicationWriteError(ctx, err)
+		}
 	}
 	bs := int64(b.blockSize)
 	total := 0

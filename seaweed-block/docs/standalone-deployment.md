@@ -223,7 +223,8 @@ Do these steps before you start blockvolume:
        `--replication-ack` `sync-quorum` or `sync-all`, the new primary holds
        every write that a successful flush (`fsync`) covered on the old one.
        The disk reports a write cache, so a write that completed after the
-       last flush may be missing: recover the guest as after a crash (see the
+       last flush may be missing (not with `--write-through`, below): recover
+       the guest as after a crash (see the
        [operator guide](operator-guide.md#replicated-volumes-preview)). Over
        NVMe/TCP with native multipath, a flush in flight when the target
        stops can report success without being durable: there, count the writes
@@ -417,7 +418,7 @@ volume or prove frontend readiness.
 | `SWB_MASTER_PENDING_GRACE` | `--pending-grace` | `1s` | Startup grace before a missing observation is unsupported |
 | `SWB_MASTER_WORKSPACE_RPC` | `--workspace-rpc` | `false` | Workspace lease, revocation and move RPCs; HEAD is read through the layout catalog (`--chunk-filer`, `--chunk-path`, and for SeaweedFS gRPC TLS `--chunk-tls-cert`, `--chunk-tls-key`, `--chunk-ca`, in `SWB_MASTER_EXTRA_ARGS`) |
 | `SWB_MASTER_WORKSPACE_MAX_CLOCK_SKEW` | `--workspace-max-clock-skew` | `20s` | Clock-skew bound for workspace leases and forced moves; must be >10.1s and <60s so half-skew exceeds the configured fence-exit budget, assuming normal scheduling |
-| `SWB_MASTER_EXTRA_ARGS` | any | empty | Other flags; the Kubernetes `--launcher-*` and `--lifecycle-*` flags are set by the Helm chart |
+| `SWB_MASTER_EXTRA_ARGS` | any | empty | Other flags, such as `--iscsi-portal-listen` ([one iSCSI address for every volume](operator-guide.md#iscsi-portal)); the Kubernetes `--launcher-*` and `--lifecycle-*` flags are set by the Helm chart |
 
 ## blockvolume settings
 
@@ -431,7 +432,7 @@ volume or prove frontend readiness.
 | `SWB_RECOVER_TIMEOUT` | `--recover-timeout` | `30s` | Time without completed recovery work before reporting `recovery_stalled` (paused while awaiting master authority) |
 | `SWB_DURABLE_ROOT` | `--durable-root` | empty (in memory, not durable) | Storage directory; writable by the service user |
 | `SWB_DURABLE_IMPL` | `--durable-impl` | empty (auto) | Auto creates new volumes as `walstore`, opens existing ones with their on-disk format, and refuses a `walstore-chunk` root; so does every explicit value other than `walstore-chunk` (a chunk root holds data that may live only in the remote HEAD: open it with `--durable-impl=walstore-chunk` and its remote configuration). Explicit: `walstore`, `walstore-chunk` (checkpointed mode). The removed experimental engines (`smartwal`, `parallel-walstore`) are refused. The examples set `walstore`. |
-| `SWB_DURABLE_BLOCKS` | `--durable-blocks` | `2048` | Blocks on first create |
+| `SWB_DURABLE_BLOCKS` | `--durable-blocks` | `2048` | Blocks of the volume. An existing `walstore` volume that has fewer is made larger at the start (see "Make a volume larger" below); one that has more keeps its size |
 | `SWB_DURABLE_BLOCKSIZE` | `--durable-blocksize` | `4096` | Block size on first create |
 | `SWB_NVME_LISTEN` | `--nvme-listen` | empty (off) | NVMe/TCP target; loopback only, no authentication |
 | `SWB_NVME_SUBSYSNQN` | `--nvme-subsysnqn` | empty | Subsystem NQN; required with `--nvme-listen` |
@@ -446,8 +447,10 @@ volume or prove frontend readiness.
 | `SWB_ISCSI_LUN` | `--iscsi-lun` | `0` | LUN id |
 | `SWB_ISCSI_DATAOUT_TIMEOUT` | `--iscsi-dataout-timeout` | `0` (target default) | R2T/Data-Out wait bound |
 | `SW_BLOCK_ISCSI_CHAP_USERNAME`, `SW_BLOCK_ISCSI_CHAP_SECRET` | `--iscsi-chap-username`, `--iscsi-chap-secret` | empty | Target-side CHAP; requires `--iscsi-listen` |
-| `SWB_REPLICATION_ACK` | `--replication-ack` | `best-effort` | `best-effort`, `sync-quorum` or `sync-all` |
+| `SWB_REPLICATION_ACK` | `--replication-ack` | `best-effort` | `best-effort`, `sync-quorum` or `sync-all`. With one of the last two, `--write-through` in `SWB_VOLUME_EXTRA_ARGS` of every replica completes a write only once it is on the disks of the replicas that the profile needs: a failover then loses no write that the guest saw complete, and a write without a flush waits for those disks too ([operator guide](operator-guide.md#replicated-volumes-preview)) |
 | `SWB_WAL_RETENTION_LSNS` | `--wal-retention-lsns` | `0` | walstore: WAL kept past the checkpoint for catch-up |
+| `SWB_REPLICATION_ACK` | `--replication-ack` | `best-effort` | `best-effort`, `sync-quorum` or `sync-all` |
+| `SWB_WAL_RETENTION_LSNS` | `--wal-retention-lsns` | `0` | walstore: entries the checkpoint leaves in the WAL, so that a restarted primary can still catch up a replica that lacks them |
 | `SWB_RECOVERY_MODE` | `--recovery-mode` | `legacy` | `dual-lane` rebuilds a replica that fell behind the primary's WAL; `legacy` refuses that rebuild and the replica stays degraded (`legacy_rebuild_refused`). Set `dual-lane` on the primary and on its replicas: a dual-lane replica also listens on its data port + 1, which the primary must reach. Only the sending primary refuses: a replica still accepts a legacy rebuild from a primary not yet upgraded, so upgrade primaries first. Until both ends run `dual-lane`, a lagging replica stays degraded: a `legacy` primary refuses the rebuild, and a `dual-lane` primary cannot reach a replica that does not listen on port + 1 |
 | `SWB_DEGRADED_PROBE_INTERVAL` | `--degraded-probe-interval` | `0` (off) | Degraded-peer probe interval |
 | `SWB_DEGRADED_PROBE_COOLDOWN_BASE` / `_CAP` | `--degraded-probe-cooldown-base` / `-cap` | `5s` / `60s` | Per-peer probe backoff |
@@ -598,6 +601,21 @@ The source is never touched, and `<new>` must be a new name. Refusals keep their
 `volume restore` and `--abort` need a v1.0.1 blockmaster, which reports a restore target's restore tuple.
 
 An abort is a delete, so `<new>`'s name is never created again; restore under another name. Aborting a `<new>` that never got its first HEAD changes only the layout (the tombstone). The master keeps the restore's not-ready record of `<new>`, which is never placed or served, and the abort says so. If the master never recorded `<new>` (the restore was refused before it wrote anything), there is nothing to undo and the abort says so. An interrupted abort is finished by running it again.
+
+### Make a volume larger
+
+A `walstore` volume gets larger when it is started with more blocks than it has. It cannot be made smaller, and a `walstore-chunk` volume keeps the size of its creation.
+
+1. Set `SWB_DURABLE_BLOCKS` to the new number of blocks. The disk needs room for the whole volume and its WAL, as at a create.
+2. Restart the unit. Its log says `volume v1 is larger: 131072 blocks, it had 65536`, or `volume v1 stays at 65536 blocks` with the reason; the volume is then served at the size it has.
+3. The host has to read the new size. An NVMe/TCP host does so when it reconnects. For iSCSI run `sudo iscsiadm -m session -R`.
+4. Make the file system larger: `sudo xfs_growfs <mount point>`, or `sudo resize2fs <device>` for ext4.
+
+**Replicated volumes.** With `--replication-ack` `sync-quorum` or `sync-all` a volume keeps its size at a start: a replica takes no write above its own size, so a primary that is larger would stop the volume. With `best-effort`, stop the units of all replicas, set the same number of blocks for each, and start them together. A replica that has another size than the primary is not rebuilt.
+
+**Cluster spec.** Leave the volume's `size_bytes` as it is. blockmaster does not start with another size than the one it has recorded.
+
+**Limits.** 1 TiB, as for a new volume. A power loss at the moment when a volume gets larger can leave a store that only this release or a later one opens; its next start completes it.
 
 ## First volume (read-only check)
 

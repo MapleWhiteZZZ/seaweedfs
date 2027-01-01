@@ -244,7 +244,8 @@ SeaweedFS on a trusted network; blockmaster's mTLS covers its own control API on
 ## Size a host
 
 - **Geometry:** a volume's size is `--durable-blocks` x `--durable-blocksize` on `blockvolume`. It must equal
-  `size_bytes` in the cluster spec (for example 65536 x 4096 = 268435456).
+  `size_bytes` in the cluster spec (for example 65536 x 4096 = 268435456). A `walstore` volume can get larger later:
+  see [Make a volume larger](standalone-deployment.md#make-a-volume-larger).
   A first start whose `--durable-blocks` or `--durable-blocksize` disagrees with the volume record is refused before
   any local store is created: it exits 78 (the unit does not restart it) with a line `geometry_mismatch: --durable-blocks
   ... disagree with the volume record`; correct the flag and start it again.
@@ -538,6 +539,14 @@ target stopped can be reported successful
 so a successful flush there is not proof either. The default `best-effort` acknowledges a write with no replica, and a
 `best-effort` volume is not failed over automatically: blockmaster holds it, `sw-block ops failover` refuses it, and
 the volume waits for its primary to return.
+
+**If no write that the guest saw complete may be missing after a failover, run every replica of the volume with
+`--write-through`.** It needs `--replication-ack` `sync-quorum` or `sync-all`. A write then completes only once it is on
+the disks of the replicas that the mode needs, as after a flush. An NVMe/TCP or iSCSI host sees a disk without a write
+cache and sends it no flush, so there is no flush either that could be reported successful too early. The price: a write
+without a flush waits for those disks too. A guest that flushes after each write, as a database does with its log, waits
+for them already. Take the option away only while no host is connected: a connected host goes on without flushes.
+
 Under a writing guest a single fault can stop writes until an operator
 acts. The limits, as they show on a running system:
 
@@ -561,7 +570,7 @@ acts. The limits, as they show on a running system:
   The wipe-and-add-again repair of v1.1.3 and earlier is not a procedure for v1.1.4.
 - **A durability shortfall is retried by the guest's host, then fails.** When the replicas that must acknowledge a
   write or flush cannot (`sync-quorum`: a quorum; `sync-all`: every replica), the target answers it not ready (NVMe
-  Namespace Not Ready with DNR clear, iSCSI NOT READY). The host retries it for its retry budget (NVMe retries, the
+  Namespace Not Ready with DNR clear, iSCSI BUSY). The host retries it for its retry budget (NVMe retries, the
   SCSI command timeout), and the guest gets `EIO` only if the replicas do not acknowledge within that budget. Through
   v1.1.3 the write failed at once with `EIO`. With three replicas and `sync-quorum`, one replica left out as above
   plus one more fault loses the quorum; a single failover can already leave too few replicas, depending on timing.
@@ -596,7 +605,8 @@ cannot lose.
 
 The steps below are for a single-replica volume. A `sync-quorum` or `sync-all`
 replicated volume under `--cluster-spec` with the lifecycle loop on is failed
-over by blockmaster itself when its primary's heartbeat goes stale and enough
+over by blockmaster itself when its primary's heartbeat goes stale, or when the primary
+reports that a write or sync of its disk failed (`io_error`), and enough
 replicas answer the fencing round. When the primary is unreachable, the operator's
 `sw-block ops failover` runs the same fencing round and promotes only a ready
 replica that holds the best fenced log, ranked by data epoch first and then by end
@@ -675,7 +685,7 @@ longer than `--ctrl-loss-tmo` less those 50 s can fail guest I/O. Raise `--ctrl-
 through longer outages; I/O waits that long.
 
 **After a failover the guest must connect to the new primary.** These options retry the configured address; they
-never redirect it. A standalone volume's NVMe/TCP target binds loopback only (`--nvme-listen`; a non-loopback bind
+never redirect it (over iSCSI, the [portal](#iscsi-portal) does). A standalone volume's NVMe/TCP target binds loopback only (`--nvme-listen`; a non-loopback bind
 needs `--allow-external-nvme-bind`, unauthenticated, for test gates only), so a guest reaches only the target on its
 own host. Each replica's target reports itself optimized only while it is the healthy primary, but no guest is
 connected to the other replicas' targets. A replicated `sync-quorum` volume gets its new primary on another host
@@ -691,6 +701,33 @@ and the kernel defaults, and then (NVMe/TCP only) a pod whose holder does not co
 off or unreachable (derived as above): its reads and writes block (processes in uninterruptible sleep, probes that
 touch the volume time out), then fail. Recovery is by recreating the pod, which stages the volume again on the
 current primary ([operations](operations-v1.md)). The CSI node passing the settings above is planned for a later release.
+
+### iSCSI portal
+
+`blockmaster --iscsi-portal-listen 0.0.0.0:3259` opens one iSCSI address for every volume, so that an initiator needs no
+new address after a failover. Configure the initiator with this address instead of the one of a replica. The portal
+answers its login with "target moved temporarily" and the address of the volume's primary, and the initiator logs in
+there: no I/O passes through blockmaster. When that session ends, the initiator logs in at the portal again and is sent
+to the primary of that time. open-iscsi and libiscsi (QEMU's `iscsi://`) do so without a setting. The Helm chart opens it
+with `blockmaster.iscsiPortalPort`.
+
+**After an unplanned failover, still recover the guest as after a crash.** The initiator reaches the new primary by
+itself and the guest goes on writing, but writes that it saw complete can be missing there, in v1.1.4 and v1.2.x flushed
+ones too ([replicated volumes](#replicated-volumes-preview)). Stop the workload, log the session out, log in at the
+portal again and let the filesystem recover. A planned switchover needs none of this.
+
+- Take a port that no target on that host uses. The targets that the launcher generates take 3260 and up on each node.
+- The volume id has to be what follows the last colon of the target name, as in every name that blockmaster renders.
+- The targets have to listen on addresses that the initiators and blockmaster reach.
+- While a volume has no primary, or the primary takes no connection from blockmaster, the login gets "service
+  unavailable" and the initiator comes again.
+- The portal asks for no secret: whoever reaches it and knows the name of a volume learns the address of its primary.
+  The target there asks for CHAP. Discovery is not served.
+- While blockmaster is down no login is sent on. Open sessions stay.
+- Set `node.session.timeo.replacement_timeout` of open-iscsi to more than a failover takes, and keep multipathd off these
+  disks: it lowers that timeout to its `fast_io_fail_tmo` (5 s by default) for each disk that it takes, and the programs
+  get I/O errors 5 s into a failover. Put a `device` with vendor `SeaweedF` and product `BlockVol` in the `blacklist` of
+  its configuration. `/sys/class/iscsi_session/session*/recovery_tmo` shows the timeout in use.
 
 ## A volume waiting for blockmaster
 
@@ -712,6 +749,31 @@ and the volume does not serve. A monitor that only watches for failed units does
   Blockmaster keeps that uncertainty in memory only and refuses every renewal, move and delete of the volume, so its
   holder cannot keep its lease and restarts (exit 75) again and again. Nothing but a blockmaster restart clears it:
   once the store answers again, restart blockmaster; it reads the record back and serves the volume again.
+
+## Metrics
+
+`GET /metrics` on the status listener (`--status-addr`) answers in the text format of Prometheus. A `blockvolume`
+process serves one volume, so each process is one target; the label `volume` names the volume. The listener is on
+loopback, so what scrapes it runs on the same host. The numbers are atomic counters that start at 0 with the process: a
+scrape is answered also while the disk or a replica is stuck.
+
+| Metric | Type | What it says |
+|---|---|---|
+| `swblock_io_duration_seconds` | histogram | how long the requests of the hosts took in `blockvolume`, without the network to the host; only requests that succeeded |
+| `swblock_io_bytes_total` | counter | bytes that the hosts read and wrote |
+| `swblock_io_errors_total` | counter | requests that ended in an error. `class="retryable"`: the host repeats the request, or takes it to another path (the volume is not ready, its log is full, too few replicas answer, another replica is the primary). `class="permanent"`: the guest sees it (a disk error) |
+| `swblock_io_in_progress` | gauge | requests that have not ended yet |
+| `swblock_wal_hold_active` | gauge | writes that wait for log space now |
+| `swblock_wal_hold_commands_total`, `swblock_wal_hold_wait_nanoseconds_total` | counter | writes that had to wait for log space, and how long |
+| `swblock_wal_reclaim_stalled_total`, `swblock_wal_hold_cap_total` | counter | writes given up because no log space was freed for five seconds, or at the [limit of their wait](#host-io-timeout-configuration) |
+| `swblock_wal_reclaim_degraded` | gauge | 1 after such a stall, until log space is freed |
+| `swblock_wal_extent_bytes_total`, `swblock_wal_reclaimed_bytes_total` | counter | bytes copied from the log to the data area, and log bytes freed by it |
+
+The label `op` of the first four is `read`, `write` or `flush`, and `discard` on a volume that takes discards. A write
+with FUA is a write and a flush.
+
+- What 99 of 100 flushes stay below: `histogram_quantile(0.99, rate(swblock_io_duration_seconds_bucket{op="flush"}[5m]))`.
+- A volume that hangs: `swblock_io_in_progress` stays above 0 while `rate(swblock_io_duration_seconds_count[1m])` is 0.
 
 ## Limits
 
@@ -783,6 +845,6 @@ For NVMe/TCP, the per-command WAL-pressure hold limit, `--wal-hold-timeout`, def
 
 For NVMe/TCP, a store append with enough space and no waiter proceeds without a queue ticket. Otherwise each store append waiting on WAL capacity keeps its FIFO position until that append returns; a new call cannot bypass a waiter even if reclaim has just made room. A command keeps its arrival cap across batches, and each batch rejoins admission by the original command arrival: an older command precedes younger waiters, while an append already admitted completes first. The ticket is released before read-modify-write reads and replica acknowledgement waits. Reclaimed WAL bytes or successful extent writes renew that command's five-second inactivity window; identical samples and flusher phase changes do not. At the hold cap or a five-second reclaim stall, NVMe returns retryable SC `0x82` (CRD2 when ACRE is negotiated). Permanent storage faults keep their original failure classification.
 
-A five-second reclaim stall also sets diagnostic `Degraded` in status. Read `GET /status/wal-hold?volume=<name>` for atomic hold counters, reclaimed/extent bytes and flusher phase, or `GET /metrics?volume=<name>` for numeric metrics. These endpoints share the status listener's access rules and avoid frontier locks. A degraded reclaim diagnostic does not remove authority or turn frontend readiness off. Successful reclaim/extent progress clears that diagnostic. Hold events name `wal_hold_cap`, `wal_reclaim_stalled`, completion, cancellation or a write failure, with accumulated admission-wait nanoseconds.
+A five-second reclaim stall also sets diagnostic `Degraded` in status. Read `GET /status/wal-hold?volume=<name>` for atomic hold counters, reclaimed/extent bytes and flusher phase, or [`GET /metrics`](#metrics) for the counters alone. These endpoints share the status listener's access rules and avoid frontier locks. A degraded reclaim diagnostic does not remove authority or turn frontend readiness off. Successful reclaim/extent progress clears that diagnostic. Hold events name `wal_hold_cap`, `wal_reclaim_stalled`, completion, cancellation or a write failure, with accumulated admission-wait nanoseconds.
 
 The extended WAL-pressure hold policy is currently limited to NVMe/TCP. The serial iSCSI session keeps its existing short write/admission budget (four seconds for a command, about three seconds for WAL admission), returning BUSY under transient pressure; it does not hold its reader for the extended window. Long iSCSI holds require concurrent session command handling and initiator qualification. ublk and NBD retain an explicit four-second backend Write budget and can return a final EIO under pressure. That budget applies only to Write: FUA then performs Sync with the original caller context, exactly as a separate write plus flush; standalone flush keeps that context too. Their final-error 30-second stall policy and device-timeout-derived cap are deferred until actual device timeout configuration and native controls are wired; the network host timeout declaration does not configure those devices. Do not assume the extended slow-reclaim guarantee for ublk/NBD.

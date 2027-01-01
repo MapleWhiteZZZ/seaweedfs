@@ -58,7 +58,7 @@ flowchart TD
 | ublk | FLUSH calls `Sync`; an error completes with `-EIO` | write, then `Sync` | `core/frontend/ublk/dispatch.go` `handler.serve` |
 | iSCSI | SYNCHRONIZE CACHE (10/16) calls `Sync` | — | `core/frontend/iscsi/scsi.go` |
 
-The NVMe and ublk frontends advertise a volatile write cache, so the guest sends flushes and FUA writes; nothing is acknowledged as durable before `Sync` returns. ublk is created without user recovery: if the server process dies, the kernel fails outstanding and new I/O on the device (`core/frontend/ublk/doc.go`).
+The NVMe and ublk frontends advertise a volatile write cache, so the guest sends flushes and FUA writes; nothing is acknowledged as durable before `Sync` returns. With `--write-through`, the backend runs that `Sync` for every write before it answers it, and NVMe/TCP and iSCSI report no write cache; it is refused with `best-effort`, whose `Sync` succeeds with no replica. ublk is created without user recovery: if the server process dies, the kernel fails outstanding and new I/O on the device (`core/frontend/ublk/doc.go`).
 
 Before every `Read`, `Write` and `Sync`, `durable.StorageBackend.admit` checks that the backend is open and ready, that an attached chunk layer is not fenced, and that the current projection still has the same `{volume, replica, epoch, endpoint version}` and is healthy (`core/frontend/durable/storage_adapter.go` `admit`, `gate`, `lineageCheck`). Any drift returns `ErrStalePrimary` with no partial I/O. A deposed primary is refused on its next I/O, not on its next notification. A write that was admitted before, and still waits for its place in the log, ends with `ErrStalePrimary` too: the host fences the store (`storage.LocalWriteFencer`) before it takes the role that the other primary's assignment gives it.
 
@@ -104,6 +104,8 @@ flowchart LR
   A -. "root hash / lineage" .-> M["owned COW chunk LSN map sidecar"]
   B -. "both valid slots pin dependencies" .-> M
   F["extent fsync + metadata barrier"] -->|"above 256 GiB a store with a layout identity: only in the coverage map format, except the seed of an empty copy"| C["COW map durable"] --> P["single descriptor publisher"] --> R["reuse only above both-slot floor"]
+  G["larger volume: longer file durable"] --> C
+  P --> S["larger volume: new blocks in range only after both slots have the size"]
 ```
 
 The native record is a 62-byte prefix (LSN, batch count, type/flags, LBA/length, DurableLSN, absolute logical start and 128-bit WAL nonce) plus payload and an 8-byte CRC32C/size trailer: 70 bytes overhead. Appends are physically LSN-strict within an incarnation. Reads validate the entire containing record before returning a block. Recovery uses the physical trusted prefix and the mode/BASE watermark rules, then fences dropped byte ranges before reuse. Same-open Recover invalidates map proofs at both entry and exit. All runtime descriptor mutations converge through `descriptorPublisherV3.publishLockedCoreV3`; initial creation and the explicitly offline migration tool are the pre-serving exceptions.
@@ -125,7 +127,7 @@ Numbers in the figure, all from the code: the superblock is 4096 bytes and the W
 
 **Write.** `WALStore.Write` takes the capture barrier (shared), the lifecycle lock and WAL admission (back-pressure when the WAL is full), assigns the next LSN under `mu`, appends the record with `pwrite` only, updates the dirty map and notifies an attached chunk layer. The write is not durable until a covering `Sync` returns. The v3 writer also fills the record's last page with zeros where the ring is free: to change only a part of a page that it does not hold, the kernel first reads that page from the disk (`wal_io_v3.go` `pageRestV3`).
 
-**Sync.** `WALStore.Sync` records the current head, runs a group-committed `fsync` (`core/storage/group_commit.go`), and returns the new durable frontier. A request whose writes are already covered by a completed physical sync reuses it (`walSyncCovered`, `syncWALBatch`); reuse is disabled when a chunk layer is attached or after replica apply and direct extent writes.
+**Sync.** `WALStore.Sync` records the current head, runs a group-committed `fsync` (`core/storage/group_commit.go`), and returns the new durable frontier. Reads and writes go on during that `fsync`, and a `Sync` whose batch is durable does not wait for the next batch (`INV-WAL-V3-PUBLISH-READERS-001`, `INV-WAL-V3-SYNC-COMPLETION-001`). A request whose writes are already covered by a completed physical sync reuses it (`walSyncCovered`, `syncWALBatch`); reuse is disabled when a chunk layer is attached or after replica apply and direct extent writes.
 
 **Read.** Dirty-map hit: read the block from its WAL record. Otherwise read the extent. With a chunk layer attached, an absent block is fetched lazily from the remote HEAD first, then the dirty map is consulted again so a newer local write always wins (`readFromExtent`).
 
@@ -193,7 +195,7 @@ v1.1 removes the two experimental engines, smartwal (in-place writes plus a meta
 ## 1.4 Durability and Sync
 
 - **One durability point.** A write is durable only when a `Sync` covering its LSN returns nil. `Sync` returns the durable frontier.
-- **Group commit.** Concurrent `Sync` callers share one `fsync`. The committer waits up to `MaxDelay` (1 ms) or until 64 waiters are queued (`core/storage/group_commit.go` `NewGroupCommitter`, `Run`).
+- **Group commit.** Concurrent `Sync` callers share one `fsync`. The committer waits up to `MaxDelay` (1 ms) or until 64 waiters are queued; a lone caller is not held (`core/storage/group_commit.go` `NewGroupCommitter`, `Run`). Callers that the last `fsync` answered are expected back: a batch waits for them, at most a quarter of that `fsync`'s duration and never more than `MaxDelay` after its end, so that they do not split into groups that wait for each other.
 - **Deduplication.** A sync that started after the last mutation covers later `Sync` requests with no new writes (`walstore.go` `walSyncCovered`).
 - **A failed `fsync` is sticky.** The first failed `fsync` of the store's file (WAL, extent or superblock), or a failed WAL append, latches a typed `io_error` fault; the open store then refuses every later `Sync`, write and checkpoint until it is reopened and recovered (`walstore.go` `noteFsyncFailure`, `noteAppendFailure`, `syncFile`, `stickyIOFault`). Every `fsync` of the file is serialized with that latch, so no publication can pass the check and complete after another path's `fsync` failed (#172).
 - **With replication.** `ReplicationVolume.Sync` queues a barrier behind every shipped write, runs the local `fsync` in parallel, and applies the volume's durability mode (§1.6).
@@ -238,7 +240,7 @@ stateDiagram-v2
 
 This section is the replication engine as a core component. Kubernetes volumes use it when their StorageClass sets `replicationFactor` to 2 or 3 (the default is 1); agent workspaces do not use it (they run RF=1). The product view (StorageClass and Helm settings, failure detection, the promotion gate, multipath, readiness) is in the [Kubernetes block design](kubernetes-block-design.md).
 
-**Shipping.** The primary writes locally first, then ships each write to every replica in LSN order (`core/replication/volume.go` `OnLocalWrite`), through a per-peer FIFO. A write is sent from memory. The log is read only for what the FIFO did not bring: a gap below a write, an unsent write that a sync finds missing on a healthy replica (one that was sent and is missing degrades the replica), or a debt that nothing reduces for 8 ticks of 5 ms. A sync sends up to its own LSN, the other two up to the end of the log (`core/transport/wal_shipper.go` `driveLocked`, `tick`; `core/replication/peer.go` `syncBarrier`).
+**Shipping.** The primary writes locally first, then ships each write to every replica in LSN order (`core/replication/volume.go` `OnLocalWrite`), through a per-peer FIFO. Under `sync_quorum` and `sync_all` it first asks whether enough replicas could acknowledge the write; if not, the write is refused, retryable, and not stored (`core/replication/admit_write.go`). A write is sent from memory. The log is read only for what the FIFO did not bring: a gap below a write, an unsent write that a sync finds missing on a healthy replica (one that was sent and is missing degrades the replica), or a debt that nothing reduces for 8 ticks of 5 ms. A sync sends up to its own LSN, the other two up to the end of the log (`core/transport/wal_shipper.go` `driveLocked`, `tick`; `core/replication/peer.go` `syncBarrier`).
 
 **Durable acknowledgement.** `ReplicationVolume.Sync` enqueues a barrier for the target LSN on every peer queue, runs the local `fsync` in parallel, and judges the result by mode (`core/replication/durability.go`):
 - `best_effort`: the local `fsync` is enough; a failed peer barrier degrades that peer;
@@ -247,15 +249,20 @@ This section is the replication engine as a core component. Kubernetes volumes u
 
 **Replica fencing.** The replica listener persists its epoch floor before acting on a higher epoch (`core/transport/replica.go` `raiseFloor`; `floor.go`). It refuses frames below the floor, frames that arrive while it is primary, and frames before its role is known (`acceptMutationLineage`, `EnterDualLane`). A failed `ApplyEntry` closes the connection, so no barrier can acknowledge past the gap. Replication listeners open only when the assignment has replica slots (`cmd/blockvolume/replication_ingress.go`).
 
-**Catch-up and rebuild.** The engine decides per peer (`core/engine/state.go` `RecoveryDecision`):
-- **catch-up** when the gap is still in the primary's WAL: replay WAL entries. The decision is by length, so the catch-up first compares histories, as a heal does, and leaves a diverged replica to a rebuild (`core/transport/catchup_sender.go` `requireSharedHistory`);
+**Catch-up and rebuild.** The probe loop asks each peer that is not in sync where it ends, every 5 s or, while that fails, less often. A new primary has it ask at once for those that its first barrier found behind or diverged (`core/replication/volume.go` `ProbeBehind`). The engine then decides per peer (`core/engine/state.go` `RecoveryDecision`):
+- **catch-up** when the gap is still in the primary's WAL: replay WAL entries. The WAL serves every entry that its ring still holds, also those the checkpoint has released: up to a ring full of the latest writes (`core/storage/wal_held_v3.go`). After a restart it holds those that the checkpoint kept: the ones above it, and `--wal-retention-lsns` below. The decision is by length, so the catch-up first compares histories, as a heal does, and leaves a diverged replica to a rebuild (`core/transport/catchup_sender.go` `requireSharedHistory`);
 - **rebuild** when it is not: a dual-lane session copies the base image while also feeding live WAL entries, and the receiver arbitrates per LBA with a bitmap ("WAL has won base") (`core/recovery/doc.go`). After the base lane finishes, the seal before the barrier sends every write readable in the primary's store, or refuses and fails the session, and the barrier's close takes that sealed cut as its witness (`core/transport/wal_shipper.go` `SealSession`). While a rebuild is active, the primary's checkpoint is clamped to the session's pin floor so the WAL it needs is retained (`walstore.go` `persistCheckpointReleasing`).
+- **catch-up** when the gap is still in the primary's WAL: replay WAL entries. The decision is by length, so the catch-up first compares histories, as a heal does, and leaves a diverged replica to a rebuild (`core/transport/catchup_sender.go` `requireSharedHistory`);
+- **rebuild** when it is not: a dual-lane session copies the base image while also feeding live WAL entries, and the receiver arbitrates per LBA with a bitmap ("WAL has won base") (`core/recovery/doc.go`). It sends only what the replica lacks (`core/recovery/base_held.go`). The primary sends its epoch rows with the session start; the replica answers which chunks (4 MiB by default) hold the primary's blocks, and at which position of the log: where its last checkpoint was, or where the two histories part if that is earlier. A chunk that either end wrote after that position is sent, by the last write that each store's chunk map keeps for it (`core/storage/held_image.go`). So one that was away gets the chunks that were written since. A new replica and one whose last install did not complete get the whole volume. So does one of an older version: its probe answer does not say that it can tell, so the primary does not ask it. If a replica that was asked does not answer within 30 s, the session fails, and the next one asks again. After the base lane finishes, the seal before the barrier sends every write readable in the primary's store, or refuses and fails the session, and the barrier's close takes that sealed cut as its witness (`core/transport/wal_shipper.go` `SealSession`). While a rebuild is active, the primary's checkpoint is clamped to the session's pin floor so the WAL it needs is retained (`walstore.go` `persistCheckpointReleasing`).
+- **catch-up** when the gap is still in the primary's WAL: replay WAL entries. The decision is by length, so the catch-up first compares histories, as a heal does, and leaves a diverged replica to a rebuild (`core/transport/catchup_sender.go` `requireSharedHistory`);
+- **rebuild** when it is not: a dual-lane session copies the base image while also feeding live WAL entries, and the receiver arbitrates per LBA with a bitmap ("WAL has won base") (`core/recovery/doc.go`). The replica's log moves on with its checkpoints meanwhile, so a rebuild takes any number of guest writes (`walstore_map_checkpoint_v3.go` `publishCheckpointV3`). After the base lane finishes, the seal before the barrier sends every write readable in the primary's store, or refuses and fails the session, and the barrier's close takes that sealed cut as its witness (`core/transport/wal_shipper.go` `SealSession`). While a rebuild is active, the primary's checkpoint is clamped to the session's pin floor so the WAL it needs is retained (`walstore.go` `persistCheckpointReleasing`).
 
 **Promotion.** A replica is promotion-ready only if it is a member, reachable, caught up, has completed its fence at the current epoch, and has delivered the post-rebuild durable acknowledgement (`core/engine/promotion_ready.go` `BuildPromotionReadyFact`).
 
 ```mermaid
 stateDiagram-v2
   [*] --> Unknown
+  [*] --> Degraded: named late in the installed generation, and the store has an entry
   Unknown --> Healthy: probe, then a barrier whose (last data epoch, end) the primary's epoch table finds in sync
   Healthy --> Degraded: barrier or ship failure
   Healthy --> Degraded: peer queue saturated, an enqueue to a full queue saw no job taken or frame written for 10 s
@@ -272,7 +279,7 @@ stateDiagram-v2
   CatchingUp --> Degraded: catch-up fails, or the replica's history is not the primary's (the engine pins a rebuild)
   Degraded --> Healthy: recovers and reconciles in sync by (epoch, LSN), never by length, with no degrade since the heal began
   Degraded --> NeedsRebuild: a heal's reconciliation finds diverged history
-  Degraded --> NeedsRebuild: R + 1 below S (beyond WAL retention) or retries exhausted
+  Degraded --> NeedsRebuild: R + 1 below S (the WAL does not hold it any more) or retries exhausted
   Degraded --> NeedsRebuild: not in sync at the seed, not at this epoch yet, and R above the primary's frontier read when the peer was added
   CatchingUp --> NeedsRebuild: WAL recycled
   NeedsRebuild --> CatchingUp: the probe loop reports it diverged, the engine starts a rebuild (dual-lane only)
@@ -302,7 +309,8 @@ While invalid the volume reports no last data epoch: it reconciles as diverged, 
 | The rebuild port applies the same admission rules | `transport/replica.go` `EnterDualLane` | `TestDualLaneRebuildPort_RefusesStaleSenderAfterFence`, `TestDualLaneRebuildPort_RefusesBeforeRoleKnown` (`core/transport/g6_dual_lane_fence_test.go`) | — |
 | A failed apply closes the connection; no barrier acknowledges past a gap | `transport/replica.go` `handleConn` | `TestReplicaApplyFailureStopsBarrierAtTheGap` (`core/transport/replica_apply_error_test.go`); `TestReplicaApplyFailure_PrimaryDegradesRecoversAndReplaysFailedLSN` (`core/replication/component/replica_apply_failure_recovery_test.go`) | — |
 | Replication ports are open only for assigned replica slots | `cmd/blockvolume/replication_ingress.go` | `TestBinaryReplicationIngressFollowsAssignedSlots` (`cmd/blockvolume/replication_ingress_binary_test.go`) | — |
-| Catch-up versus rebuild follows WAL retention | `core/engine/apply.go` | `TestV3_Decision_CatchUp_GapWithinWAL`, `TestV3_Decision_Rebuild_GapBeyondWAL` (`core/engine/apply_test.go`) | — |
+| Catch-up versus rebuild follows what the WAL holds | `core/engine/apply.go` | `TestV3_Decision_CatchUp_GapWithinWAL`, `TestV3_Decision_Rebuild_GapBeyondWAL` (`core/engine/apply_test.go`) | — |
+| The WAL holds an entry until the writer comes round to its record, not until the checkpoint passes it | `core/storage/wal_held_v3.go` `heldLogV3` | `TestTheLogServesWhatItsRingStillHolds` (`core/storage/wal_held_v3_test.go`); `TestAReplicaThatMissesEntriesOfTheCheckpointIsCaughtUp` (`core/transport/catchup_lane_start_test.go`) | — |
 | Only a fenced, caught-up member is promotion-ready | `engine/promotion_ready.go` | `TestBuildPromotionReadyFact_RefusesPendingFence` (`core/engine/promotion_ready_test.go`) | yes (RF=2: acknowledged writes survive failover) |
 
 **Tests and coverage.** Unit and component tests with in-process replicas; binary tests for ingress. Not modelled: RF=3 quorum, catch-up and rebuild interleavings, startup grace after a primary restart.
@@ -323,6 +331,8 @@ When local recovery fails, blockvolume reports a typed reason at once instead of
 - `wal_corrupt`: a WAL integrity failure (bad bounds, a damaged committed record);
 - `io_error`: an I/O error from the substrate;
 - `recovery_stalled`: anything unclassified, from the watchdog: no completed recovery work for the window.
+
+A replica that stopped in the middle of a rebuild has nothing to replay up to, but that is no failure: it starts, acknowledges nothing, and the next rebuild completes its image (`core/frontend/durable/provider.go` `RecoverVolume`).
 
 The reason is an unhealthy, not-eligible fact; blockmaster does not promote or serve from it. Recovery warnings such as `wal_hole_suspected` appear in status without changing health.
 

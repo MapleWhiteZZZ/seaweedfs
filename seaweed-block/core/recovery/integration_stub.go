@@ -7,6 +7,7 @@ import (
 	"log"
 	"net"
 	"sync"
+	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/storage"
 )
@@ -64,6 +65,7 @@ type BridgeDurableAckCallback func(replicaID ReplicaID, sessionID, acknowledgedL
 // sink.DrainBacklog returns (P2c-slice B-2 lifecycle).
 type PrimaryBridge struct {
 	epochRows func() []byte // see SetEpochRows
+	asksHeld  bool          // see AskForHeldChunks
 
 	store storage.LogicalStorage
 	coord *PeerShipCoordinator
@@ -132,6 +134,16 @@ func NewPrimaryBridge(store storage.LogicalStorage, coord *PeerShipCoordinator, 
 func (b *PrimaryBridge) SetEpochRows(fn func() []byte) {
 	b.mu.Lock()
 	b.epochRows = fn
+	b.mu.Unlock()
+}
+
+// AskForHeldChunks says whether the replica answers which chunks it holds: a
+// session then sends only the others. It takes effect with epoch rows, on a
+// store that records the last write of each chunk.
+func (b *PrimaryBridge) AskForHeldChunks(answers bool) {
+	_, records := b.store.(storage.LastWriteRecorder)
+	b.mu.Lock()
+	b.asksHeld = answers && records
 	b.mu.Unlock()
 }
 
@@ -233,6 +245,7 @@ func (b *PrimaryBridge) startRebuildSessionLocked(ctx context.Context, conn net.
 	}
 	sender.epoch = epoch
 	sender.epochRows = b.epochRows
+	sender.asksHeld = b.asksHeld && b.epochRows != nil
 	sender.holdFloor = true // released once onClose returned, below
 	sender.SetOnDurableAck(func(rid ReplicaID, sid, acknowledgedLSN, primaryS, primaryH uint64) {
 		b.mu.Lock()
@@ -485,11 +498,17 @@ func (b *ReplicaBridge) Serve(ctx context.Context, conn net.Conn) (uint64, error
 func (b *ReplicaBridge) AcceptDualLaneLoop(ctx context.Context, ln net.Listener) {
 	for {
 		conn, err := ln.Accept()
-		if err != nil {
-			// Listener closed (caller's signal) or fatal accept error;
-			// either way, stop. Per-conn goroutines spawned earlier
+		if errors.Is(err, net.ErrClosed) {
+			// The caller's signal. Per-conn goroutines spawned earlier
 			// keep running until they exit on their own.
 			return
+		}
+		if err != nil {
+			// Out of file descriptors or of memory, for example. The next call can
+			// succeed, and nobody would start this loop again.
+			log.Printf("replica: dual-lane accept error: %v", err)
+			time.Sleep(time.Second)
+			continue
 		}
 		log.Printf("g7-debug: replica accepted dual-lane conn from %s", conn.RemoteAddr())
 		go func(c net.Conn) {
