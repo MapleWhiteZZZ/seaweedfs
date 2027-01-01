@@ -144,6 +144,18 @@ func fencingRoundHeal(t *testing.T, rejoin bool, recoveryMode string) {
 		return false
 	})
 
+	if recoveryMode == "dual-lane" { // one more round first
+		breakFloor()
+		_ = r1.d.proc.Signal(syscall.SIGSTOP)
+		master.waitLog(t, 60*time.Second, "fencing round at 2: 1 fenced survivors, need 2")
+		_ = r1.d.proc.Signal(syscall.SIGCONT)
+		master.waitLog(t, 60*time.Second, "heal: continuing r1 at epoch 2")
+		h.waitPrimaryAt(t, r1.status, 2)
+		healFloor()
+		waitRejoinConverged(t, r1.status, 2, func() string { return "" }, "r2", "r3")
+		t.Logf("the volume is at epoch 2 before the test stops r1")
+	}
+
 	// 2. r3 can no longer persist a floor; r1 stops: a fencing round at 2
 	// gets only r2, publishes nothing, and r1 cannot answer the heal.
 	breakFloor()
