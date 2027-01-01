@@ -47,7 +47,7 @@ import (
 // runs bounded cycles until its first frontier is drained.
 type flusher struct {
 	store    *WALStore     // the local data process this flusher serves
-	interval time.Duration // upper bound on flush latency
+	interval time.Duration // of the ticks; a slow cycle also rests, see restShare
 	stopCh   chan struct{}
 	doneCh   chan struct{}
 	notifyCh chan struct{} // wakeup channel; bumped by admission under WAL pressure
@@ -104,6 +104,16 @@ func (r flushCycleResult) next(limit uint64) flushPass {
 	return flushPass{after: r.last, gen: r.gen, limit: limit}
 }
 
+// After a cycle of restFrom or more, the run loop's ticks leave the disk alone
+// for restShare times as long as it took, maxRest at most, while the log is used
+// below restBelow.
+const (
+	restFrom  = 30 * time.Millisecond
+	restShare = 7
+	maxRest   = 500 * time.Millisecond
+	restBelow = 0.125
+)
+
 type flusherConfig struct {
 	Interval time.Duration // default 100ms (matches V2's default)
 }
@@ -153,6 +163,21 @@ func (f *flusher) runWithStartSignal(started chan<- struct{}) {
 		close(started)
 	}
 	var diagnostics checkpointLogLimiter
+	var ended time.Time    // when the last cycle did
+	var rest time.Duration // no tick starts a cycle for that long after it
+	cycle := func() {
+		started := time.Now()
+		if err := f.cycle(); err != nil {
+			diagnostics.report(err, time.Now())
+		}
+		// A checkpoint costs fsyncs that each Sync waits behind. Where they are
+		// slow, one per interval would take a good part of the disk's time.
+		ended = time.Now()
+		rest = 0
+		if took := ended.Sub(started); took >= restFrom {
+			rest = min(took*restShare, maxRest)
+		}
+	}
 	for {
 		select {
 		case <-f.stopCh:
@@ -161,13 +186,12 @@ func (f *flusher) runWithStartSignal(started chan<- struct{}) {
 			f.stopErr = f.flushOnceAllowClosed()
 			return
 		case <-ticker.C:
-			if err := f.cycle(); err != nil {
-				diagnostics.report(err, time.Now())
+			if time.Since(ended) < rest && f.store.walUsedFraction() < restBelow {
+				continue
 			}
+			cycle()
 		case <-f.notifyCh:
-			if err := f.cycle(); err != nil {
-				diagnostics.report(err, time.Now())
-			}
+			cycle()
 		}
 	}
 }
