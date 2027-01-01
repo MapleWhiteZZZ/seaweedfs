@@ -326,6 +326,20 @@ type Host struct {
 	loops int
 }
 
+// supportsLine tells whether this host has the replica role under the line of
+// fact, where before is the last line of another primary that it knew. A master
+// that has just started leaves a replica out of the set until it has heard its
+// address. The set of a line does not change without a new epoch or endpoint
+// version, as on the primary (UpdateReplicaSet): nobody was excluded.
+func (h *Host) supportsLine(before, fact *control.AssignmentFact) bool {
+	if before.GetReplicaId() != fact.GetReplicaId() || before.GetEpoch() != fact.GetEpoch() || before.GetEndpointVersion() != fact.GetEndpointVersion() {
+		return false
+	}
+	h.selfFenceMu.Lock()
+	defer h.selfFenceMu.Unlock()
+	return h.selfRole == selfRoleReplica && h.selfEpoch == fact.GetEpoch()
+}
+
 // LastOtherLine returns the most recent VOLUME authority fact
 // that names a replica other than self. Operators can use this
 // to detect "this volume process has been superseded" without
@@ -1387,6 +1401,7 @@ func (h *Host) applyFactAt(fact *control.AssignmentFact, expect uint64) {
 		// Another replica is authoritative for this volume line. Record that
 		// line first so AdapterProjectionView can keep this replica frontend-
 		// unhealthy even if its local engine is otherwise caught up.
+		before := h.LastOtherLine()
 		h.recordOtherLine(fact)
 		// The frontend admits no more writes, but one that it admitted before
 		// may still be on its way to the log. It must not take an LSN there:
@@ -1430,6 +1445,11 @@ func (h *Host) applyFactAt(fact *control.AssignmentFact, expect uint64) {
 			}
 			h.completeSupportingIfCurrentLocked(info, fact.ReplicaId)
 			h.selfFenceMu.Unlock()
+			return
+		}
+		if h.supportsLine(before, fact) {
+			h.log.Printf("blockvolume: volume %s the line %s@%d (EV=%d) came again without this replica %s: its role under that line stays",
+				h.cfg.VolumeID, fact.ReplicaId, fact.Epoch, fact.EndpointVersion, h.cfg.ReplicaID)
 			return
 		}
 		// The new authoritative set excludes us: close assignment-gated
