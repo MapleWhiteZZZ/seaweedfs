@@ -8,7 +8,7 @@ import (
 // Actual owned-map checkpoint path, still dark until the single activation.
 // capture/lifecycle admission remains with the existing caller; preparation
 // performs no I/O under store/descriptor/leader locks. Publication uses the
-// existing syncMu -> store.mu -> descMu -> fileSyncMu graph.
+// existing syncMu -> descMu -> fileSyncMu graph, then syncMu -> store.mu.
 
 // Caller holds WALStore.mu. Higher-LSN writes update the max; a reused or
 // lower/equal effective LSN is conservative UNKNOWN, independent of the max.
@@ -68,6 +68,16 @@ func (s *WALStore) prepareOwnedMapCheckpointV3(cp uint64) (*preparedMapPublicati
 // checkpointed in it at every size.
 const mapFormatV1MaxBytes = 256 << 30
 
+// lockAfterCheckpointV3 takes s.mu when no checkpoint is being published, for a
+// caller that starts from the current one: made from the state before it, what
+// the caller publishes would be refused. A checkpoint keeps the leader role
+// until its references are retired, and writes its slots without s.mu.
+func (s *WALStore) lockAfterCheckpointV3() {
+	s.v3.syncMu.Lock()
+	defer s.v3.syncMu.Unlock()
+	s.mu.Lock()
+}
+
 // prepareMapCheckpointV3 prepares the map's checkpoint at cp; seed says that
 // it is a seed's.
 func (s *WALStore) prepareMapCheckpointV3(cp uint64, seed bool) (prepared *preparedMapPublicationV3, err error) {
@@ -85,15 +95,15 @@ func (s *WALStore) prepareMapCheckpointV3(cp uint64, seed bool) (prepared *prepa
 	}()
 
 	v := s.v3
+	v.pub.settled()
 	s.mu.Lock()
 	if err := s.stickyIOFault(); err != nil {
 		s.mu.Unlock()
 		return nil, err
 	}
-	v.pub.descMu.Lock()
-	prior, domain := v.pub.mapCurrent, v.pub.mapDomain
+	view := v.pub.view.Load()
+	prior, domain := view.mapCurrent, view.mapDomain
 	if prior == nil || prior.owner != v.ownedMap || domain != v.mapProof {
-		v.pub.descMu.Unlock()
 		s.mu.Unlock()
 		return nil, mapCoverageRefusal("map_binding_changed")
 	}
@@ -104,8 +114,7 @@ func (s *WALStore) prepareMapCheckpointV3(cp uint64, seed bool) (prepared *prepa
 	// the modeled first-attach coverage upgrade. The store of a volume with a
 	// chunk layer has a layout identity from its creation on. One without has
 	// no attach to wait for: refused here, its log would never drain.
-	if prior.formatID() == mapFormatIDV1 && s.sb.VolumeSize > mapFormatV1MaxBytes && v.pub.cur.LayoutSet && !(seed && s.provenEmptyLocked(&v.pub.cur)) {
-		v.pub.descMu.Unlock()
+	if prior.formatID() == mapFormatIDV1 && s.sb.VolumeSize > mapFormatV1MaxBytes && view.cur.LayoutSet && !(seed && s.provenEmptyLocked(&view.cur)) {
 		s.mu.Unlock()
 		return nil, fmt.Errorf("%w: volume above 256 GiB requires the first-attach coverage upgrade before a map checkpoint", ErrChunkCoverageUnavailable)
 	}
@@ -114,7 +123,6 @@ func (s *WALStore) prepareMapCheckpointV3(cp uint64, seed bool) (prepared *prepa
 	// entries are monotone and idempotent under retained-suffix replay.
 	entries := v.mapEntries.capture()
 	walHead := s.walHead
-	v.pub.descMu.Unlock()
 	s.mu.Unlock()
 	phases.CaptureNs = time.Since(captureStart).Nanoseconds()
 	// Capture bitmap entries before the data sync. A fill or append may have
@@ -261,13 +269,11 @@ func (s *WALStore) publishCheckpointV3(cp uint64, seed bool, recoveryGen uint64)
 		// An incomplete BASE still needs its entire install-lane suffix.
 		tail = min(tail, current.BaseCursor)
 	}
-	// Keep writer admission excluded until both durable publications AND the
-	// old dirty references are settled. The ordinary publisher releases a
-	// supplied store lock before I/O, so acquire it here and pass nil instead.
-	endLock := s.ckpt.enter(ckptStoreLockWait)
-	s.mu.Lock()
-	endLock(0)
-	defer s.mu.Unlock()
+	// The two slot publications do not hold the store lock: reads and writes
+	// go on, with the state before them, so no writer reuses a WAL byte that
+	// they release. Readers get the new state under the store lock, once the
+	// dirty references to those bytes are retired.
+	v.pub.holdView()
 	d, err := v.pub.publishMapV3(nil, nil, prepared, func(n *descriptorV3) error {
 		n.W = max(n.W, wack)
 		n.CheckpointLSN = cp
@@ -275,19 +281,23 @@ func (s *WALStore) publishCheckpointV3(cp uint64, seed bool, recoveryGen uint64)
 		n.RetainedHead = max(n.RetainedHead, n.RetainedTail)
 		return nil
 	})
-	if err != nil {
-		return descriptorV3{}, err
+	if err == nil {
+		// Reuse still waits for BOTH valid slots. This uses the same sole
+		// publisher and existing immutable map; failure keeps the old slot pin
+		// and latches the store before the flusher retires dirty entries.
+		_, err = v.pub.rolloverIfPinned()
 	}
-	// Reuse still waits for BOTH valid slots. This uses the same sole
-	// publisher and existing immutable map; failure keeps the old slot pin
-	// and latches the store before the flusher retires dirty entries.
-	if _, err := v.pub.rolloverIfPinned(); err != nil {
+	endLock := s.ckpt.enter(ckptStoreLockWait)
+	s.mu.Lock()
+	endLock(0)
+	defer s.mu.Unlock()
+	defer v.pub.showView()
+	if err != nil {
 		return descriptorV3{}, err
 	}
 	// Only a successful checkpoint plus rollover may retire retry ownership.
 	// Every current entry <= cp is durable in extent (a newer concurrent write
-	// has a higher LSN and survives). No writer can reuse a released slot until
-	// this store lock is released, after these references have disappeared.
+	// has a higher LSN and survives).
 	s.checkpointedV3Locked(d.CheckpointLSN)
 	if seed {
 		v.appended.Store(max(v.appended.Load(), cp))
