@@ -188,7 +188,7 @@ func TestNodeAttachmentsOutliveARestart(t *testing.T) {
 	if a = load(); a.last != ahead {
 		t.Fatalf("the count goes on from %d; want %d, the last number in the file", a.last, ahead)
 	}
-	// Even if the file is lost.
+	// Even if the file is lost, as long as the clock has not gone back as well.
 	must(os.Remove(filepath.Join(dir, nodeAttachmentFile)))
 	if a = load(); a.last <= first+3 {
 		t.Fatalf("without the file the count begins again at %d; want it above %d", a.last, first+3)
@@ -247,6 +247,45 @@ func TestAnAttachmentThatIsNotStoredIsNotGiven(t *testing.T) {
 	}
 	if _, err := a.attach("v1", "node-a"); err != nil {
 		t.Fatalf("the same attach again: %v", err)
+	}
+}
+
+// The write before the start may have been renamed into place and not be on the
+// disk for good. So the first call after the start writes the file again, also
+// one that changes nothing, and does not succeed if it cannot.
+func TestTheFirstAnswerAfterAStartIsOnTheDisk(t *testing.T) {
+	for name, call := range map[string]func(*nodeAttachments) error{
+		"attach": func(a *nodeAttachments) error { _, err := a.attach("v1", "node-a"); return err },
+		"detach": func(a *nodeAttachments) error { return a.detach("v2", "node-a") },
+		"forget": func(a *nodeAttachments) error { return a.forget("v2") },
+	} {
+		dir := filepath.Join(t.TempDir(), "store")
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, nodeAttachmentFile)
+		if err := os.WriteFile(path, []byte(`{"last":1,"volumes":{"v1":{"node":"node-a","number":1}}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		a, err := loadNodeAttachments(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(dir, dir+".away"); err != nil {
+			t.Fatal(err)
+		}
+		if err := call(a); err == nil {
+			t.Errorf("%s: succeeded, and the file could not be written", name)
+		}
+		if err := os.Rename(dir+".away", dir); err != nil {
+			t.Fatal(err)
+		}
+		if err := call(a); err != nil {
+			t.Errorf("%s again: %v", name, err)
+		}
+		if a.unsure || a.vols["v1"] != (nodeAttachment{"node-a", 1}) {
+			t.Errorf("%s left %+v, unsure %v", name, a.vols, a.unsure)
+		}
 	}
 }
 

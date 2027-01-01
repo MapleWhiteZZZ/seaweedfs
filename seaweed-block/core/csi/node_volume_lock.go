@@ -15,7 +15,8 @@ import (
 // volume's lock from its read through its act (connect, prune and the
 // staged-state write; for publish, the bind), so no Unstage + Stage lands
 // between another operation's check and its act. Kubelet serialises its own calls per volume, but not against the
-// plugin's background loop.
+// plugin's background loop. The controller has its own, for the publishes of a
+// volume.
 type volumeOpLocks struct {
 	mu    sync.Mutex
 	locks map[string]chan struct{}
@@ -38,7 +39,7 @@ func (l *volumeOpLocks) lock(ctx context.Context, volumeID string) (func(), erro
 	case ch <- struct{}{}:
 		return func() { <-ch }, nil
 	case <-ctx.Done():
-		return nil, status.Errorf(codes.Aborted, "volume %s: another node operation is in progress: %v", volumeID, ctx.Err())
+		return nil, status.Errorf(codes.Aborted, "volume %s: another operation is in progress: %v", volumeID, ctx.Err())
 	}
 }
 

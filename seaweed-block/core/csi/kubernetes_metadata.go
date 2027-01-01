@@ -156,17 +156,35 @@ func NewInClusterSwBlockVolumeRegistrar(namespace string) (*InClusterSwBlockVolu
 	return &InClusterSwBlockVolumeRegistrar{client: client, host: host, token: token, namespace: namespace}, nil
 }
 
+// currentTokenTransport sends each request with the token that is in the file
+// now. The token expires, and the kubelet replaces the file before it does.
+type currentTokenTransport struct {
+	base http.RoundTripper
+	path string
+}
+
+func (t *currentTokenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	// Without the file the request keeps the token read at the start.
+	if token, err := os.ReadFile(t.path); err == nil {
+		req = req.Clone(req.Context())
+		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(token)))
+	}
+	return t.base.RoundTrip(req)
+}
+
 func newInClusterKubernetesClient() (*http.Client, string, string, error) {
-	host := os.Getenv("KUBERNETES_SERVICE_HOST")
-	port := os.Getenv("KUBERNETES_SERVICE_PORT")
+	return newKubernetesClient(os.Getenv("KUBERNETES_SERVICE_HOST"), os.Getenv("KUBERNETES_SERVICE_PORT"), serviceAccountTokenPath, serviceAccountCAPath)
+}
+
+func newKubernetesClient(host, port, tokenPath, caPath string) (*http.Client, string, string, error) {
 	if host == "" || port == "" {
 		return nil, "", "", fmt.Errorf("KUBERNETES_SERVICE_HOST/PORT are not set")
 	}
-	tokenBytes, err := os.ReadFile(serviceAccountTokenPath)
+	tokenBytes, err := os.ReadFile(tokenPath)
 	if err != nil {
 		return nil, "", "", fmt.Errorf("read service account token: %w", err)
 	}
-	caBytes, err := os.ReadFile(serviceAccountCAPath)
+	caBytes, err := os.ReadFile(caPath)
 	if err != nil {
 		return nil, "", "", fmt.Errorf("read service account ca: %w", err)
 	}
@@ -176,10 +194,10 @@ func newInClusterKubernetesClient() (*http.Client, string, string, error) {
 	}
 	client := &http.Client{
 		Timeout: 10 * time.Second,
-		Transport: &http.Transport{TLSClientConfig: &tls.Config{
+		Transport: &currentTokenTransport{path: tokenPath, base: &http.Transport{TLSClientConfig: &tls.Config{
 			RootCAs:    roots,
 			MinVersion: tls.VersionTLS12,
-		}},
+		}}},
 	}
 	return client, "https://" + net.JoinHostPort(host, port), strings.TrimSpace(string(tokenBytes)), nil
 }

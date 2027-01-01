@@ -52,6 +52,7 @@ type ControllerServer struct {
 	registrar        VolumeObjectRegistrar
 	attacher         VolumeAttacher
 	attachments      VolumeAttachments
+	attachLocks      volumeOpLocks
 }
 
 func NewControllerServer(lookup PublishTargetLookup) *ControllerServer {
@@ -83,8 +84,17 @@ func (s *ControllerServer) UseVolumeAttachments(a VolumeAttachments) { s.attachm
 // last; but it never will if its VolumeAttachment is gone: removed by hand with
 // its finalizer, or ended by a driver of before these records. Then the record
 // is taken back here.
+//
+// One publish of a volume at a time: Kubernetes makes the VolumeAttachment
+// before it asks for the publish, so one that waits here while the record is
+// taken back then finds this node on record, and does not lose its own.
 func (s *ControllerServer) attach(ctx context.Context, volumeID, nodeID string) error {
-	err := s.attacher.AttachVolume(ctx, volumeID, nodeID)
+	unlock, err := s.attachLocks.lock(ctx, volumeID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	err = s.attacher.AttachVolume(ctx, volumeID, nodeID)
 	reason, about := lifecycleclient.ReasonDetail(err)
 	holder := about[lifecycleclient.NodeMetadata]
 	if reason != lifecycleclient.ReasonAttachedElsewhere || holder == "" || s.attachments == nil {

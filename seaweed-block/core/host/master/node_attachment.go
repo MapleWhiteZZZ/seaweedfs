@@ -27,8 +27,9 @@ const nodeAttachmentFile = "node-attachments.json"
 type nodeAttachment struct {
 	Node string `json:"node"` // "" after a detach: no node
 	// Number is the change that made this record. No two changes have the same
-	// number, also not those of a deleted volume and of a new one with its name,
-	// or those before and after the file was lost.
+	// number, also not those of a deleted volume and of a new one with its name.
+	// After the file was lost, or replaced with an older copy, this holds only
+	// if the clock has not gone back behind the last number either.
 	Number uint64 `json:"number"`
 }
 
@@ -44,7 +45,8 @@ type nodeAttachments struct {
 	last uint64
 	vols map[string]nodeAttachment
 	// unsure: a write of the file failed, and it may have gone to the disk all
-	// the same. The next call writes the file again before it answers.
+	// the same; or the file is from before the start, and its last write may not
+	// be on the disk yet. The next call writes the file again before it answers.
 	unsure bool
 }
 
@@ -53,7 +55,7 @@ var errAttachedElsewhere = errors.New("the volume is attached to another node")
 
 func loadNodeAttachments(dir string) (*nodeAttachments, error) {
 	// From the clock: a file that is lost, or is an older copy, gives no number
-	// a second time.
+	// a second time, unless the clock has gone back too.
 	a := &nodeAttachments{dir: dir, last: uint64(time.Now().UnixMicro()), vols: map[string]nodeAttachment{}}
 	if dir == "" {
 		return a, nil
@@ -76,7 +78,7 @@ func loadNodeAttachments(dir string) (*nodeAttachments, error) {
 		}
 		a.vols[volume] = r
 	}
-	a.last = max(a.last, doc.Last)
+	a.last, a.unsure = max(a.last, doc.Last), true
 	return a, nil
 }
 
@@ -132,7 +134,8 @@ func (a *nodeAttachments) forget(volume string) error {
 	return a.storeLocked(a.last, vols)
 }
 
-// settleLocked makes the file say what is in memory again after a failed write.
+// settleLocked makes the file say what is in memory, for sure, after a failed
+// write or a start.
 // Without it an unpublish could find no record in memory and succeed, and the
 // next start of blockmaster would find one on the disk.
 func (a *nodeAttachments) settleLocked() error {

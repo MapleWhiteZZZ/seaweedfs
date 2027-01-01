@@ -37,6 +37,7 @@ The design is described in three documents, and this one collects their machines
   - [M7. Host background-cut admission](#m7-host-background-cut-admission)
   - [M9 Snapshot kernel: HEAD transactions over the content-named layout](#m9-snapshot-kernel-head-transactions-over-the-content-named-layout)
   - [CSI node record](#csi-node-record)
+  - [CSI attachment record](#csi-attachment-record)
 - [Part B. Invariant ledger](#part-b-invariant-ledger)
 - [Part C. Change rules](#part-c-change-rules)
 - [Part D. Wait ownership](#part-d-wait-ownership)
@@ -944,6 +945,38 @@ stateDiagram-v2
     unusable --> none: operator clears the record
 ```
 
+### CSI attachment record
+
+blockmaster keeps one record per CSI volume in `node-attachments.json`: the node that may use the volume, and the number of the change.
+It is not an authority state: no epoch or lease depends on it.
+
+| State | Meaning |
+|---|---|
+| no record | The volume was never attached by a driver that records it, or it was deleted. |
+| attached | One node has the volume. |
+| detached | No node has it; the record keeps the number of the detach. |
+
+| Transition | Guard | Enforced in | Rows |
+|---|---|---|---|
+| no record, detached -> attached (publish) | The volume has a primary, and the caller has not given up. | `core/host/master/node_attachment.go` `AttachVolume`, `attach` | `INV-CSI-ATTACH-ONE-NODE-001`, `INV-CSI-ATTACH-RECORD-TRUE-001` |
+| attached -> attached (publish) | The same node: nothing changes. Another node is refused. | `core/host/master/node_attachment.go` `attach` | `INV-CSI-ATTACH-ONE-NODE-001` |
+| attached -> detached (unpublish) | The node is the one on record, or none is named, and the caller has not given up; otherwise nothing changes. | `core/host/master/node_attachment.go` `DetachVolume`, `detach` | `INV-CSI-ATTACH-ONE-NODE-001`, `INV-CSI-ATTACH-RECORD-TRUE-001` |
+| attached -> detached (a publish to another node takes the record back) | Kubernetes answered that the volume has no VolumeAttachment for a node other than the new one; no other publish of the volume runs in this driver meanwhile. | `core/csi/controller.go` `attach`; `core/csi/kubernetes_metadata.go` `OtherAttachment` | `INV-CSI-ATTACH-RECORD-TRUE-001` |
+| attached, detached -> no record | The volume is deleted. | `core/host/master/node_attachment.go` `forget` | `INV-CSI-ATTACH-ONE-NODE-001` |
+
+Each change is on the disk before it is answered. After a write that failed, and after a start, the next call writes the file again before it answers, also if it changes nothing.
+
+```mermaid
+stateDiagram-v2
+    [*] --> no_record
+    no_record --> attached: publish
+    detached --> attached: publish
+    attached --> attached: publish, same node
+    attached --> detached: unpublish of this node, or taken back, no other VolumeAttachment
+    attached --> no_record: volume deleted
+    detached --> no_record: volume deleted
+```
+
 ## Part B. Invariant ledger
 
 
@@ -1697,8 +1730,8 @@ Notes:
 | `INV-K8S-NONLOOPBACK-001` | Generated multi-node Helm values enable external iSCSI, external status and loopback rejection; with rejection enabled CSI never publishes a loopback target and fails closed when only loopback targets exist. | M2 (read side) | `cmd/sw-block/main.go` `runOpsGenerateHelmValues`; `core/csi/master_backend.go` `rejectFrontendAddr` | `TestOpsGenerateHelmValuesMultiNodeExternalISCSI` (`cmd/sw-block/main_test.go`); `TestNodeLoss_ControlStatusLookup_RejectsLoopbackPublishTargetsWhenEnabled`, `TestNodeLoss_ControlStatusLookup_FailClosedWhenOnlyLoopbackTargets` (`core/csi/master_backend_test.go`) | — | ACTIVE |
 | `INV-CSI-CREATE-UNKNOWN-PARAMETER-REFUSED-001` | CreateVolume refuses a StorageClass parameter that it does not read with InvalidArgument, before the provisioner is called, and names it. The keys that the external provisioner reads pass: those under `csi.storage.k8s.io/`, their old names, and `fstype` in any case. | CSI CreateVolume | `core/csi/controller.go` `volumeSpecFromCreateRequest` | `TestCreateVolumeRefusesAParameterThatNothingReads` (`core/csi/unknown_parameter_test.go`) | — | ACTIVE |
 | `INV-CSI-CREATE-STATUS-CODE-001` | CreateVolume keeps the status code of a blockmaster error, because it tells the caller whether the create may still be in progress. An error with no code or code Unknown is Internal. A spec conflict blockmaster reports is AlreadyExists; a check that refuses the create first keeps its code. | CSI CreateVolume | `core/csi/controller.go` `CreateVolume` | `TestControllerCreateVolume_KeepsTheProvisionerStatusCode` (`core/csi/controller_test.go`) | — | ACTIVE |
-| `INV-CSI-ATTACH-ONE-NODE-001` | blockmaster records at most one node per CSI volume. An attach for another node is refused until that node is detached; a detach of a node that does not have the volume changes nothing. Each change has a number never given before. | CSI ControllerPublishVolume, ControllerUnpublishVolume | `core/host/master/node_attachment.go` `attach`, `detach`; `core/csi/controller.go` `ControllerPublishVolume`, `ControllerUnpublishVolume` | `TestAVolumeIsAttachedToOneNode`, `TestNodeAttachmentsOutliveARestart` (`core/host/master/node_attachment_test.go`); `TestPublishAndUnpublishRecordTheNode` (`core/csi/attach_test.go`) | NONE (one record per volume; no authority transition) | ACTIVE |
-| `INV-CSI-ATTACH-RECORD-TRUE-001` | The node on record never outlasts what Kubernetes knows: a change is answered once stored, a call whose caller has given up changes nothing, and a publish takes back the record of a node if Kubernetes has no VolumeAttachment of the volume for another node. | CSI ControllerPublishVolume, ControllerUnpublishVolume | `core/host/master/node_attachment.go` `settleLocked`, `storeLocked`, `AttachVolume`, `DetachVolume`; `core/csi/controller.go` `attach`; `core/csi/kubernetes_metadata.go` `OtherAttachment` | `TestAnAttachmentThatIsNotStoredIsNotGiven`, `TestALateAttachOrDetachChangesNothing` (`core/host/master/node_attachment_test.go`); `TestPublishTakesBackARecordThatKubernetesDoesNotHave`, `TestOtherAttachment` (`core/csi/attach_test.go`) | NONE (one record per volume; no authority transition) | ACTIVE |
+| `INV-CSI-ATTACH-ONE-NODE-001` | blockmaster records at most one node per CSI volume. An attach for another node is refused until that node is detached; a detach of a node that does not have the volume changes nothing. Each change has a number never given before, unless the file was lost and the clock went back. | CSI ControllerPublishVolume, ControllerUnpublishVolume | `core/host/master/node_attachment.go` `attach`, `detach`; `core/csi/controller.go` `ControllerPublishVolume`, `ControllerUnpublishVolume` | `TestAVolumeIsAttachedToOneNode`, `TestNodeAttachmentsOutliveARestart` (`core/host/master/node_attachment_test.go`); `TestPublishAndUnpublishRecordTheNode` (`core/csi/attach_test.go`) | NONE (one record per volume; no authority transition) | ACTIVE |
+| `INV-CSI-ATTACH-RECORD-TRUE-001` | The node on record never outlasts what Kubernetes knows: a change is answered once stored, a call whose caller has given up changes nothing, and a publish takes back the record of a node if Kubernetes has none of the volume for another node, one publish at a time. | CSI ControllerPublishVolume, ControllerUnpublishVolume | `core/host/master/node_attachment.go` `settleLocked`, `storeLocked`, `AttachVolume`, `DetachVolume`; `core/csi/controller.go` `attach`; `core/csi/kubernetes_metadata.go` `OtherAttachment` | `TestAnAttachmentThatIsNotStoredIsNotGiven`, `TestTheFirstAnswerAfterAStartIsOnTheDisk`, `TestALateAttachOrDetachChangesNothing` (`core/host/master/node_attachment_test.go`); `TestPublishTakesBackARecordThatKubernetesDoesNotHave`, `TestTakingBackARecordDoesNotEndANewerPublish`, `TestOtherAttachment` (`core/csi/attach_test.go`); `TestKubernetesRequestsUseTheCurrentToken` (`core/csi/kubernetes_metadata_test.go`) | NONE (one record per volume; no authority transition) | ACTIVE |
 | `INV-OBS-PRODUCT-EVENTS-001` | blockmaster records placement-verified, promotion-candidate-evaluation and authority-published events, and the CSI node reports `csi_reattach_observed` after a successful stage. | M3 promotion decision (observation) | `core/host/master/product_loop.go` `recordPlacementVerifiedEvents`, `recordPromotionEvaluationEvents`, `recordAuthorityPublishedEvent` | `TestMasterTimeline_RecordsPlacementVerified`, `TestMasterTimeline_RecordsPromotionCandidateEvaluation`, `TestMasterTimeline_RecordsAuthorityPublishedAfterMint` (`core/host/master/event_ring_test.go`); `TestNodeStage_ReportsCSIReattachObservedAfterSuccessfulStage` (`core/csi/node_test.go`) | — | ACTIVE |
 | `INV-OBS-SLOT-ORDER-001` | A heartbeat slot (server, volume, replica) is ordered only against that slot's own previous heartbeat: a later-stamped heartbeat of another slot of the same server never supersedes it. | M2 heartbeat observations: per-slot refusal / mixed merge / all-superseded no mutation (per-slot ordering rule) | `core/authority/observation_store.go` `ingest` (per-slot comparison), `slotObservedAt`; `SupersededSlotCount` (diagnostic only) | `TestObservationStore_InterleavedSendersOrderPerSlot`, `TestObservationStore_MixedSlotReportKeepsOnlyNewerFacts`, `TestObservationStore_SupersededSlotLogsAfterUnlock` (`core/authority/observation_store_slot_order_test.go`) | 1.0 limit: a backward wall-clock step longer than the freshness window expires that host's slots; 1.0.1: per-process sequence. | ACTIVE |
 | `INV-OBS-SLOT-FROM-EXPECTED-SERVER-001` | A replica's slot in the assembled topology takes addresses and health only from a fresh fact reported by the server its expected slot names; another server's fact for the same replica is never used, so with none from that server the slot is a placeholder. | AUTHORITY/ORDER: observation to assignment line | `core/authority/snapshot_builder.go` `assembleVolumeTopology` | `TestAssembleVolumeTopology_SlotFactOnlyFromTheExpectedServer` (`core/authority/snapshot_slot_server_test.go`) | — (pure assembly; the unit test is the proof form) | ACTIVE |

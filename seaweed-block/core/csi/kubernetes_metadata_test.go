@@ -3,8 +3,13 @@ package csi
 import (
 	"context"
 	"encoding/json"
+	"encoding/pem"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -108,4 +113,51 @@ func TestPhase44SwBlockVolumeRegistrarPatchesSpecOnConflict(t *testing.T) {
 	if spec["pvcName"] != "demo-pvc" {
 		t.Fatalf("patch spec=%+v", spec)
 	}
+}
+
+// The kubelet replaces the token before it expires. Every request goes out with
+// the one in the file now, and without the file with the one of the start.
+func TestKubernetesRequestsUseTheCurrentToken(t *testing.T) {
+	var got string
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Get("Authorization")
+		_, _ = io.WriteString(w, `{"kind":"List"}`)
+	}))
+	defer server.Close()
+	dir := t.TempDir()
+	token, ca := filepath.Join(dir, "token"), filepath.Join(dir, "ca.crt")
+	write := func(path string, b []byte) {
+		t.Helper()
+		if err := os.WriteFile(path, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(token, []byte("first\n"))
+	write(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}))
+	host, port, err := net.SplitHostPort(server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, url, start, err := newKubernetesClient(host, port, token, ca)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &InClusterVolumeAttachments{client: client, host: url, token: start}
+	ask := func(want string) {
+		t.Helper()
+		var out any
+		if err := a.list(context.Background(), "/", "List", &out); err != nil {
+			t.Fatal(err)
+		}
+		if got != "Bearer "+want {
+			t.Errorf("the request had %q; want the token %q", got, want)
+		}
+	}
+	ask("first")
+	write(token, []byte("second\n"))
+	ask("second")
+	if err := os.Remove(token); err != nil {
+		t.Fatal(err)
+	}
+	ask("first")
 }

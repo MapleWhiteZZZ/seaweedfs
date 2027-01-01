@@ -154,7 +154,7 @@ core/authority/observation_host.go	ObservationHost.run	time.NewTimer	1	control-t
 core/authority/observation_host.go	ObservationHost.run	time.Now().Add	1	control-timer	NONE: no model row maps this file yet	next observation time: a timestamp (validity, expiry or due time), not a wait
 core/calibration/harness.go	harness.waitForDecisionFinal	time.Now().Add	1	per-call	NONE: no model row maps this file yet	calibration harness: one bounded wait
 core/csi/controller.go	ControllerServer.waitForControllerMultipathPublishContext	time.NewTimer	1	per-call	NONE: no model row maps this file yet	one bounded wait
-core/csi/kubernetes_metadata.go	newInClusterKubernetesClient	http.Client.Timeout	1	per-call	NONE: no model row maps this file yet	one HTTP request
+core/csi/kubernetes_metadata.go	newKubernetesClient	http.Client.Timeout	1	per-call	NONE: no model row maps this file yet	one HTTP request
 core/csi/linux_util.go	realISCSIUtil.GetDeviceByIQN	time.After	1	per-call	NONE: no model row maps this file yet	one iSCSI device discovery wait
 core/csi/linux_util.go	realISCSIUtil.GetMultipathDeviceByIQN	time.After	1	per-call	NONE: no model row maps this file yet	one multipath device discovery wait
 core/csi/linux_util.go	refreshMultipathMaps	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one RPC or request

@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	csipb "github.com/container-storage-interface/spec/lib/go/csi"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
@@ -152,6 +153,48 @@ func TestPublishTakesBackARecordThatKubernetesDoesNotHave(t *testing.T) {
 		if status.Code(err) != c.want || fmt.Sprint(master.calls) != c.calls {
 			t.Errorf("%s: publish to node-b: %v, blockmaster got %v; want %v, %s", c.name, err, master.calls, c.want, c.calls)
 		}
+	}
+}
+
+// attachmentLookup is what happens while Kubernetes is asked.
+type attachmentLookup func(node string) string
+
+func (f attachmentLookup) OtherAttachment(_ context.Context, _, node string) (string, error) {
+	return f(node), nil
+}
+
+// The node on record may be unpublished and published again while a publish to
+// another node asks Kubernetes, which did not have the new VolumeAttachment yet.
+// The record of that second publish must not be taken back.
+func TestTakingBackARecordDoesNotEndANewerPublish(t *testing.T) {
+	master := &recordedFor{node: "node-a"}
+	s := NewControllerServer(&stubLookup{target: PublishTarget{VolumeID: "v1", Protocol: ProtocolNVMe, NVMeAddr: "192.0.2.1:4420", NQN: "nqn.x:v1"}})
+	s.UseAttacher(master)
+	publish := func(ctx context.Context, node string) error {
+		_, err := s.ControllerPublishVolume(ctx, &csipb.ControllerPublishVolumeRequest{VolumeId: "v1", NodeId: node, VolumeCapability: testVolumeCapability()})
+		return err
+	}
+	var during error
+	s.UseVolumeAttachments(attachmentLookup(func(node string) string {
+		if node == "node-a" {
+			return "csi-b"
+		}
+		if _, err := s.ControllerUnpublishVolume(context.Background(), &csipb.ControllerUnpublishVolumeRequest{VolumeId: "v1", NodeId: "node-a"}); err != nil {
+			t.Errorf("unpublish from node-a: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		during = publish(ctx, "node-a")
+		return ""
+	}))
+	if err := publish(context.Background(), "node-b"); err != nil {
+		t.Fatalf("publish to node-b: %v", err)
+	}
+	if status.Code(during) != codes.Aborted {
+		t.Errorf("publish to node-a while the record is taken back: %v; want Aborted", during)
+	}
+	if err := publish(context.Background(), "node-a"); status.Code(err) != codes.FailedPrecondition || master.node != "node-b" {
+		t.Errorf("publish to node-a again: %v, %q has the volume; want FailedPrecondition and node-b", err, master.node)
 	}
 }
 
