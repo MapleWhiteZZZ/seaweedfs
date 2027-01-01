@@ -274,6 +274,15 @@ blockmaster starts no replica while those of the old volumes are there: delete
 their Deployments (label `app=sw-blockvolume`). Do the same after a switch from
 ephemeral state to a state path.
 
+## Pods After an Unplanned Failover
+
+When a volume gets another primary and the old one does not come back in time,
+the filesystem in the pod stops for good. The container then fails at each
+restart until someone deletes the pod. `csiNode.deleteDeadFilesystemPods: true`
+has the CSI node plugin delete it, if a controller makes a new one. It lets the
+CSI service account list and delete pods in every namespace, so it is off by
+default. See "Mounted Recovery ACK Profiles" in `docs/operations-v1.md`.
+
 ## Current Boundary
 
 - Use immutable image tags such as `sha-<commit>` for QA and release checks.
