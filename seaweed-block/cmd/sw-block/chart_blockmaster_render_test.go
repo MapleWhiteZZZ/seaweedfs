@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
@@ -158,7 +159,8 @@ func renderChartText(t *testing.T, name string, edit func(values map[string]any)
 			}
 			return v, nil
 		},
-		"add": func(a, b any) int { return toInt(a) + toInt(b) },
+		"sha256sum": func(s string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(s))) },
+		"add":       func(a, b any) int { return toInt(a) + toInt(b) },
 		"hasKey": func(m map[string]any, k string) bool {
 			_, ok := m[k]
 			return ok

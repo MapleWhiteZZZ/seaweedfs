@@ -234,7 +234,6 @@ mkdir -p "$(dirname "$OUT")"
     echo "    internalIP: $(yaml_quote "$ip")"
     echo "    dataPort: $data_port"
     echo "    controlPort: $ctrl_port"
-    echo "    pool: $(yaml_quote "pool-a")"
     idx=$((idx + 1))
   done
 } >"$TMP_OUT"
