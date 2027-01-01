@@ -19,15 +19,18 @@ spec:
         {{- include "seaweed-block.labels" . | nindent 8 }}
     spec:
       serviceAccountName: {{ include "seaweed-block.fullname" . }}-csi
-      affinity:
-        podAntiAffinity:
-          preferredDuringSchedulingIgnoredDuringExecution:
-            - weight: 100
-              podAffinityTerm:
-                topologyKey: kubernetes.io/hostname
-                labelSelector:
-                  matchLabels:
-                    app: sw-block-csi-controller
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: sw-block-csi-controller
+          {{- if ge (int (trimSuffix "+" .Capabilities.KubeVersion.Minor)) 27 }}
+          # Without it the pods that an upgrade replaces count as well, and the
+          # new ones can come to one node.
+          matchLabelKeys: [pod-template-hash]
+          {{- end }}
       containers:
         - name: block-csi
           image: {{ include "seaweed-block.csiImage" . | quote }}
