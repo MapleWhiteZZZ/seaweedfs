@@ -1,6 +1,7 @@
 package iscsi_test
 
 import (
+	"context"
 	"errors"
 	"io"
 	"log"
@@ -167,4 +168,64 @@ func TestPortalAnswersWhileOtherConnectionsSendNothing(t *testing.T) {
 	if resp := loginAtPortal(t, portal, loginOptions{}); resp.LoginStatusClass() != iscsi.LoginStatusTargetErr {
 		t.Errorf("status class %#x", resp.LoginStatusClass())
 	}
+}
+
+// A connection that sends its login late is not closed for others that had
+// their answer meanwhile.
+func TestPortalKeepsAConnectionBesideAnsweredOnes(t *testing.T) {
+	portal := servePortal(t, waits.Listen(t), func(string) (string, bool) { return "", true })
+	late, err := net.Dial("tcp", portal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer late.Close()
+	for range 300 {
+		loginAtPortal(t, portal, loginOptions{})
+	}
+	req := &iscsi.PDU{}
+	req.SetOpcode(iscsi.OpLoginReq)
+	if err := iscsi.WritePDU(late, req); err != nil {
+		t.Fatal(err)
+	}
+	_ = late.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if resp, err := iscsi.ReadPDU(late); err != nil || resp.Opcode() != iscsi.OpLoginResp {
+		t.Errorf("answer to the late login: %v, %v", resp, err)
+	}
+}
+
+// While the look-up of a primary waits, logins that go on coming do not add up
+// in blockmaster. Those that it works on have their answer in the end, and so
+// has one that comes after them.
+func TestPortalLimitsTheLoginsThatItWorksOn(t *testing.T) {
+	const limit, logins = 256, 300
+	gate := waits.NewGate(t)
+	var lookups atomic.Int32
+	portal := servePortal(t, waits.Listen(t), func(string) (string, bool) {
+		lookups.Add(1)
+		gate.Arrive()
+		return "", true
+	})
+	ctx, cancel := waits.Deadline(t, t.Context(), 8*time.Second)
+	defer cancel()
+	var clients []*testClient
+	for i := range logins {
+		cli := dialAndRequestLogin(t, portal, loginOptions{})
+		defer cli.conn.Close()
+		clients = append(clients, cli)
+		want := int32(min(i+1, limit))
+		if err := waits.Poll(ctx, "its look-up", time.Millisecond, func(context.Context) (bool, error) { return lookups.Load() >= want, nil }); err != nil {
+			t.Fatalf("login %d: %v", i, err)
+		}
+	}
+	if err := waits.Absent(ctx, "another look-up", 100*time.Millisecond, func() bool { return lookups.Load() > limit }); err != nil {
+		t.Error(err)
+	}
+	gate.Release()
+	for i, cli := range clients[:limit] {
+		_ = cli.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		if _, err := iscsi.ReadPDU(cli.conn); err != nil {
+			t.Fatalf("login %d: %v", i, err)
+		}
+	}
+	loginAtPortal(t, portal, loginOptions{})
 }

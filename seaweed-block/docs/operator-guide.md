@@ -708,10 +708,16 @@ with `blockmaster.iscsiPortalPort`.
 - The portal asks for no secret: whoever reaches it and knows the name of a volume learns the address of its primary.
   The target there asks for CHAP. Discovery is not served.
 - While blockmaster is down no login is sent on. Open sessions stay.
+- The portal saves the new address, not the guest's last writes. After an unplanned failover the new primary may lack
+  the writes that the guest saw complete after its last flush, as [above](#replicated-volumes-preview): do not let it go
+  on with a mounted filesystem. Stop the workload, log out, and log in again, so that the filesystem recovers as after a
+  crash. A planned switchover needs none of this.
 - Set `node.session.timeo.replacement_timeout` of open-iscsi to more than a failover takes, and keep multipathd off these
   disks: it lowers that timeout to its `fast_io_fail_tmo` (5 s by default) for each disk that it takes, and the programs
   get I/O errors 5 s into a failover. Put a `device` with vendor `SeaweedF` and product `BlockVol` in the `blacklist` of
-  its configuration. `/sys/class/iscsi_session/session*/recovery_tmo` shows the timeout in use.
+  its configuration, best in a file of its own under `/etc/multipath/conf.d/`, before the first login. A reload of
+  multipathd does not give the timeout back to a session that is logged in: log it out and in again.
+  `/sys/class/iscsi_session/session*/recovery_tmo` shows the timeout in use.
 
 ## A volume waiting for blockmaster
 

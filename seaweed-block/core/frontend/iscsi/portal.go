@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"slices"
 	"sync"
 	"time"
 )
@@ -21,7 +22,7 @@ const (
 )
 
 const (
-	portalLogins       = 256 // open at a time
+	portalLogins       = 256 // at a time
 	portalLoginTimeout = 10 * time.Second
 	portalDialTimeout  = time.Second
 	portalAcceptPause  = time.Second
@@ -45,9 +46,13 @@ type Portal struct {
 func (p *Portal) Serve(ln net.Listener) {
 	var logins sync.WaitGroup
 	defer logins.Wait()
-	// The connections that came last. A login has its answer within a second or so:
-	// when another one comes, the oldest has its answer too, or sends nothing.
-	latest := make(chan net.Conn, portalLogins)
+	// Each login has a place until it is answered. If there is none for another
+	// one, the oldest connection whose login has not been read gives its place up:
+	// it sends nothing, or the initiator comes again. If all have been read, the
+	// other one waits for an answer: the look-up of a primary can wait for a slow
+	// disk, and a closed connection would not end that.
+	places := make(chan struct{}, portalLogins)
+	silent := &silentConns{}
 	for {
 		conn, err := ln.Accept()
 		if errors.Is(err, net.ErrClosed) {
@@ -59,32 +64,62 @@ func (p *Portal) Serve(ln net.Listener) {
 			<-time.After(portalAcceptPause)
 			continue
 		}
-		if len(latest) == portalLogins {
-			_ = (<-latest).Close()
+		if len(places) == portalLogins {
+			silent.closeOldest()
 		}
-		latest <- conn
+		places <- struct{}{}
+		silent.add(conn)
 		logins.Go(func() {
+			defer func() { <-places }()
 			defer conn.Close()
-			if err := p.login(conn); err != nil && !errors.Is(err, io.EOF) {
+			if err := p.login(conn, silent); err != nil && !errors.Is(err, io.EOF) {
 				log.Printf("iscsi: portal: login from %s: %v", conn.RemoteAddr(), err)
 			}
 		})
 	}
 }
 
-func (p *Portal) login(conn net.Conn) error {
-	if err := conn.SetDeadline(time.Now().Add(portalLoginTimeout)); err != nil {
-		return err
+// silentConns are the connections whose login has not been read, oldest first.
+type silentConns struct {
+	mu    sync.Mutex
+	conns []net.Conn
+}
+
+func (s *silentConns) add(conn net.Conn) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.conns = append(s.conns, conn)
+}
+
+// remove reports whether conn was still there: closeOldest has not closed it.
+func (s *silentConns) remove(conn net.Conn) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	i := slices.Index(s.conns, conn)
+	if i >= 0 {
+		s.conns = slices.Delete(s.conns, i, i+1)
 	}
-	req := &PDU{}
-	if _, err := io.ReadFull(conn, req.BHS[:]); err != nil {
-		return err
+	return i >= 0
+}
+
+func (s *silentConns) closeOldest() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.conns) > 0 {
+		_ = s.conns[0].Close()
+		s.conns = slices.Delete(s.conns, 0, 1)
 	}
-	// No longer segment is allowed during login (RFC 7143 13.12).
-	if n := req.DataSegmentLength(); req.Opcode() != OpLoginReq || n > rfcMaxRecvDataSegmentLength {
-		return fmt.Errorf("%w: %s with %d bytes", ErrLoginInvalidRequest, OpcodeName(req.Opcode()), n)
+}
+
+func (p *Portal) login(conn net.Conn, silent *silentConns) error {
+	err := conn.SetDeadline(time.Now().Add(portalLoginTimeout))
+	var req *PDU
+	if err == nil {
+		req, err = readLogin(conn)
 	}
-	req, err := ReadPDU(io.MultiReader(bytes.NewReader(req.BHS[:]), conn))
+	if !silent.remove(conn) {
+		return fmt.Errorf("closed for a later one: %d were open", portalLogins)
+	}
 	if err != nil {
 		return err
 	}
@@ -93,6 +128,18 @@ func (p *Portal) login(conn net.Conn) error {
 		log.Printf("iscsi: portal: login from %s: %s", conn.RemoteAddr(), note)
 	}
 	return WritePDU(conn, resp)
+}
+
+func readLogin(conn net.Conn) (*PDU, error) {
+	req := &PDU{}
+	if _, err := io.ReadFull(conn, req.BHS[:]); err != nil {
+		return nil, err
+	}
+	// No longer segment is allowed during login (RFC 7143 13.12).
+	if n := req.DataSegmentLength(); req.Opcode() != OpLoginReq || n > rfcMaxRecvDataSegmentLength {
+		return nil, fmt.Errorf("%w: %s with %d bytes", ErrLoginInvalidRequest, OpcodeName(req.Opcode()), n)
+	}
+	return ReadPDU(io.MultiReader(bytes.NewReader(req.BHS[:]), conn))
 }
 
 // answer returns the response to a login request, and what to log about it.
