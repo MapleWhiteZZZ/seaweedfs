@@ -139,6 +139,7 @@ type NodeServer struct {
 	unsettled map[string]string
 
 	volumeOps volumeOpLocks
+	refused   RefusedPublishes
 
 	// state keeps a record per staged volume outside every volume; nil when
 	// no state directory is configured. stateErr is why it could not open.
@@ -146,6 +147,9 @@ type NodeServer struct {
 	stateErr  error
 	nqnPrefix string
 }
+
+// RefusedPublishes are for DeadFilesystemPods.
+func (s *NodeServer) RefusedPublishes() *RefusedPublishes { return &s.refused }
 
 type NodeConfig struct {
 	NodeID        string
@@ -1278,9 +1282,14 @@ func (s *NodeServer) NodePublishVolume(ctx context.Context, req *csipb.NodePubli
 	}
 	if !singleReplicaVolume(rf) {
 		if err := s.checkMountedReplicatedPaths(ctx, volumeID, stagingPath, rf); err != nil {
+			// Not a pod that runs: kubelet asks for its mount too, after its own restart.
+			if mounted, mountErr := s.mountUtil.IsMounted(ctx, targetPath); mountErr == nil && !mounted {
+				s.refused.refused(targetPath, stagingPath, time.Now())
+			}
 			return nil, err
 		}
 	}
+	s.refused.published(targetPath)
 	mounted, err := s.mountUtil.IsMounted(ctx, targetPath)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "check mount: %v", err)

@@ -207,7 +207,7 @@ func run(f flags) int {
 		}
 		podsCtx, cancelPods := context.WithCancel(context.Background())
 		defer cancelPods()
-		go (&blockcsi.DeadFilesystemPods{Pods: pods, Logger: log.Default()}).Run(podsCtx)
+		go (&blockcsi.DeadFilesystemPods{Pods: pods, Logger: log.Default(), Refused: nodeSrv.RefusedPublishes()}).Run(podsCtx)
 	}
 
 	srv := link.NewServer(link.ServerConfig{})
