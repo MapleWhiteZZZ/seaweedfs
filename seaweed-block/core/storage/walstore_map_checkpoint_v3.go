@@ -264,11 +264,6 @@ func (s *WALStore) publishCheckpointV3(cp uint64, seed bool, recoveryGen uint64)
 		releaseLSN = cp - retention
 	}
 	tail := v.w.reclaimThroughV3(releaseLSN)
-	current := v.pub.current()
-	if current.BaseState == BaseInstalling {
-		// An incomplete BASE still needs its entire install-lane suffix.
-		tail = min(tail, current.BaseCursor)
-	}
 	// The two slot publications do not hold the store lock: reads and writes
 	// go on, with the state before them, so no writer reuses a WAL byte that
 	// they release. Readers get the new state under the store lock, once the
@@ -279,6 +274,11 @@ func (s *WALStore) publishCheckpointV3(cp uint64, seed bool, recoveryGen uint64)
 		n.CheckpointLSN = cp
 		n.RetainedTail = max(n.RetainedTail, tail)
 		n.RetainedHead = max(n.RetainedHead, n.RetainedTail)
+		if n.BaseState == BaseInstalling {
+			// The log moves on with the checkpoint in an install too: a
+			// rebuild takes as many writes as the guest makes meanwhile.
+			n.BaseCursor = max(n.BaseCursor, n.RetainedTail)
+		}
 		return nil
 	})
 	if err == nil {
