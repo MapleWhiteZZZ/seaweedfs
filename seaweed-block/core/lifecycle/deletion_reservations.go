@@ -9,6 +9,8 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+
+	"github.com/seaweedfs/seaweed-block/core/statelog"
 )
 
 // Deletion reservations (review of #152 r2): the master-side exclusion of a
@@ -325,6 +327,7 @@ func (s *DeletionReservationStore) persist(next map[string]DeletionReservation, 
 			return unknown(err)
 		}
 	}
+	statelog.Write(filepath.Join(s.dir, reservationsFile), b)
 	if err := os.Rename(f.Name(), filepath.Join(s.dir, reservationsFile)); err != nil {
 		return unknown(err)
 	}

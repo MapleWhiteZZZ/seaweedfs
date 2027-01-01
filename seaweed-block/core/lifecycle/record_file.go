@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"sync/atomic"
+
+	"github.com/seaweedfs/seaweed-block/core/statelog"
 )
 
 // ErrLifecycleRecoveryRequired means a failed persistence operation may have
@@ -155,6 +157,11 @@ func writeRecordBatchWithSyncfs(dir string, records []recordWrite) error {
 	if hooks != nil && hooks.crash != nil {
 		hooks.crash("after-syncfs")
 	}
+	changes := make(map[string][]byte, len(records))
+	for _, record := range records {
+		changes[filepath.Join(dir, record.name)] = record.raw
+	}
+	statelog.Batch(changes)
 	for i, record := range records {
 		if hooks != nil && hooks.crash != nil {
 			hooks.crash("before-rename")
@@ -182,6 +189,7 @@ func writeRecordBeforeDirectorySync(dir, name string, raw []byte) error {
 	if hooks != nil && hooks.crash != nil {
 		hooks.crash("before-rename")
 	}
+	statelog.Write(filepath.Join(dir, name), raw)
 	if err := os.Rename(temp, filepath.Join(dir, name)); err != nil {
 		return fmt.Errorf("lifecycle: rename record %s: %w", name, err)
 	}
