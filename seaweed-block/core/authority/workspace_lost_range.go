@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/seaweedfs/seaweed-block/core/statelog"
 )
 
 // WorkspaceLostRange records what a forced move abandoned: the old holder's
@@ -154,6 +156,7 @@ func (s *FileAuthorityStore) PutWorkspaceLostRanges(volumeID string, ranges []Wo
 		_ = os.Remove(temp)
 		return fmt.Errorf("authority_store: write lost range temp: %w", werr)
 	}
+	statelog.Write(final, payload)
 	if err := renameWithRetry(temp, final); err != nil {
 		_ = os.Remove(temp)
 		return fmt.Errorf("authority_store: rename lost range: %w", err)

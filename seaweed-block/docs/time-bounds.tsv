@@ -148,7 +148,7 @@ core/adapter/adapter.go	VolumeReplicaAdapter.armStartWatchdog	time.AfterFunc	1	a
 core/auth/audit.go	AuditLog.attempt	time.NewTimer	1	per-call	NONE: no model row maps this file yet	one audit record write
 core/auth/authtest/certs.go	NewCA	time.Now().Add	1	control-timer	NONE: no model row maps this file yet	test CA certificate validity: a timestamp (validity, expiry or due time), not a wait
 core/auth/authtest/certs.go	NewCA	time.Now().Add	2	control-timer	NONE: no model row maps this file yet	test CA certificate validity: a timestamp (validity, expiry or due time), not a wait
-core/auth/authtest/certs.go	CA.Issue	time.Now().Add	1	control-timer	NONE: no model row maps this file yet	test certificate validity: a timestamp (validity, expiry or due time), not a wait
+core/auth/authtest/certs.go	CA.issue	time.Now().Add	1	control-timer	NONE: no model row maps this file yet	test certificate validity: a timestamp (validity, expiry or due time), not a wait
 core/authority/directive.go	StaticDirective.Next	time.After	1	control-timer	NONE: no model row maps this file yet	directive poll
 core/authority/observation_host.go	ObservationHost.run	time.NewTimer	1	control-timer	NONE: no model row maps this file yet	next observation deadline
 core/authority/observation_host.go	ObservationHost.run	time.Now().Add	1	control-timer	NONE: no model row maps this file yet	next observation time: a timestamp (validity, expiry or due time), not a wait
@@ -319,6 +319,13 @@ core/ops/k8s_inventory.go	waitInventoryTCPReady	time.Now().Add	1	per-call	NONE: 
 core/ops/kubernetes_status_writer.go	newKubernetesStatusClient	http.Client.Timeout	1	per-call	NONE: no model row maps this file yet	one HTTP request
 core/ops/live_sources.go	NewLiveVolumeStatusReportCollector	http.Client.Timeout	1	per-call	NONE: no model row maps this file yet	one HTTP request
 core/ops/server.go	NewServer	http.Server.ReadHeaderTimeout	1	per-call	NONE: no model row maps this file yet	one HTTP request or connection
+core/peers/forward.go	Peer.Forward	time.After	1	control-timer	NONE: outside-model-scope: The choice of the one blockmaster that runs is Raft's, before any signed record.	retry of a failed accept
+core/peers/forward.go	Peer.Forward	time.After	2	control-timer	NONE: outside-model-scope: The choice of the one blockmaster that runs is Raft's, before any signed record.	how often the address of the leader is looked at
+core/peers/net.go	network.ask	SetDeadline	1	per-call	NONE: outside-model-scope: The choice of the one blockmaster that runs is Raft's, before any signed record.	one question to a peer
+core/peers/net.go	network.dial	SetWriteDeadline	1	per-call	NONE: outside-model-scope: The choice of the one blockmaster that runs is Raft's, before any signed record.	the first byte of a connection to a peer
+core/peers/net.go	network.welcome	SetDeadline	1	per-call	NONE: outside-model-scope: The choice of the one blockmaster that runs is Raft's, before any signed record.	the TLS handshake and first byte of a connection from a peer
+core/peers/net.go	newNetwork	time.After	1	control-timer	NONE: outside-model-scope: The choice of the one blockmaster that runs is Raft's, before any signed record.	retry of a failed accept
+core/peers/peers.go	Peer.keepMembers	time.After	1	control-timer	NONE: outside-model-scope: The choice of the one blockmaster that runs is Raft's, before any signed record.	how often the members are compared with --peers
 core/replication/component/cluster.go	Cluster.CatchUpReplica	time.After	1	per-call	NONE: no model row maps this file yet	component test cluster: one catch-up wait
 core/replication/component/cluster.go	Cluster.WaitForConverge	time.Now().Add	1	per-call	NONE: no model row maps this file yet	component test cluster: one convergence wait
 core/replication/peer_work_queue.go	peerWorkQueue.waitForSlot	time.NewTimer	1	no-progress-window	NONE: the peer-queue model is not in this repository	peerQueueNoProgress (10 s): an enqueue to a full peer queue waits for a slot; renewed by each job taken and each frame written on the wire, the peer is invalidated only after no progress for the whole window
