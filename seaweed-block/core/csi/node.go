@@ -1244,6 +1244,14 @@ func (s *NodeServer) NodeUnstageVolume(ctx context.Context, req *csipb.NodeUnsta
 	return &csipb.NodeUnstageVolumeResponse{}, nil
 }
 
+// noteRefusedPublish notes a pod that waits for its mount. Not one that runs:
+// kubelet asks for its mount too, after its own restart.
+func (s *NodeServer) noteRefusedPublish(ctx context.Context, targetPath, stagingPath string, again func(context.Context) error) {
+	if mounted, err := s.mountUtil.IsMounted(ctx, targetPath); err == nil && !mounted {
+		s.refused.refused(targetPath, stagingPath, time.Now(), again)
+	}
+}
+
 func (s *NodeServer) NodePublishVolume(ctx context.Context, req *csipb.NodePublishVolumeRequest) (*csipb.NodePublishVolumeResponse, error) {
 	volumeID := req.GetVolumeId()
 	targetPath := req.GetTargetPath()
@@ -1271,6 +1279,7 @@ func (s *NodeServer) NodePublishVolume(ctx context.Context, req *csipb.NodePubli
 	// that it is mounted there now.
 	stagingMounted, err := s.mountUtil.IsMounted(ctx, stagingPath)
 	if err != nil {
+		s.noteRefusedPublish(ctx, targetPath, stagingPath, nil)
 		return nil, status.Errorf(codes.Internal, "check staging mount: %v", err)
 	}
 	if !stagingMounted {
@@ -1285,19 +1294,16 @@ func (s *NodeServer) NodePublishVolume(ctx context.Context, req *csipb.NodePubli
 	}
 	if !singleReplicaVolume(rf) {
 		if err := s.checkMountedReplicatedPaths(ctx, volumeID, stagingPath, rf); err != nil {
-			// Not a pod that runs: kubelet asks for its mount too, after its own restart.
-			if mounted, mountErr := s.mountUtil.IsMounted(ctx, targetPath); mountErr == nil && !mounted {
-				s.refused.refused(targetPath, stagingPath, time.Now(), func(ctx context.Context) error {
-					ctx, cancel := context.WithTimeout(ctx, refusedPublishCheckTimeout)
-					defer cancel()
-					unlock, err := s.volumeOps.lock(ctx, volumeID)
-					if err != nil {
-						return nil // not known while another operation works on the volume
-					}
-					defer unlock()
-					return s.checkMountedReplicatedPaths(ctx, volumeID, stagingPath, rf)
-				})
-			}
+			s.noteRefusedPublish(ctx, targetPath, stagingPath, func(ctx context.Context) error {
+				ctx, cancel := context.WithTimeout(ctx, refusedPublishCheckTimeout)
+				defer cancel()
+				unlock, err := s.volumeOps.lock(ctx, volumeID)
+				if err != nil {
+					return nil // not known while another operation works on the volume
+				}
+				defer unlock()
+				return s.checkMountedReplicatedPaths(ctx, volumeID, stagingPath, rf)
+			})
 			return nil, err
 		}
 	}
