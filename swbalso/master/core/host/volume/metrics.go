@@ -1,0 +1,153 @@
+package volume
+
+import (
+	"net/http"
+
+	"github.com/seaweedfs/seaweed-block/core/frontend"
+	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
+	"github.com/seaweedfs/seaweed-block/core/replication"
+	"github.com/seaweedfs/seaweed-block/core/storage"
+	"github.com/seaweedfs/seaweed-block/internal/buildinfo"
+	"github.com/seaweedfs/seaweed-block/internal/promtext"
+)
+
+// handleMetrics answers GET /metrics with the numbers of this process's one
+// volume, in the text format of Prometheus. A volume parameter is not needed; one
+// that names another volume is refused. A scrape waits for no slow disk and no
+// slow replica: the numbers are atomic counters, or are left out of it
+// (ReplicationVolume.Health).
+func (s *StatusServer) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	if !s.observerAllowed(w, r) {
+		return
+	}
+	p := s.view.Projection()
+	id := p.VolumeID
+	if asked := r.URL.Query().Get("volume"); asked != "" && asked != id {
+		http.NotFound(w, r)
+		return
+	}
+	s.mu.Lock()
+	src, peers, pending := s.durableSource, s.peerSource, s.nvmePending
+	s.mu.Unlock()
+	var m promtext.Writer
+	s.writeVolumeMetrics(&m, p, src != nil && !pending && src.AdmitsIO(id) == nil)
+	if p.Healthy && peers != nil {
+		if h, ok := peers.Health(); ok {
+			writeReplicaMetrics(&m, id, h)
+		}
+	}
+	if open, ok := src.(interface {
+		Backend(string) *durable.StorageBackend
+	}); ok {
+		if b := open.Backend(id); b != nil {
+			writeIOMetrics(&m, id, b.IOStatus())
+		}
+	}
+	if st, ok := walHoldStatus(src, id); ok {
+		writeWALHoldMetrics(&m, id, st)
+	}
+	w.Header().Set("Content-Type", promtext.ContentType)
+	_, _ = w.Write(m.Bytes())
+}
+
+// observerAllowed is the access rule of the routes that only read numbers.
+func (s *StatusServer) observerAllowed(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method != http.MethodGet {
+		http.Error(w, "metrics requires GET", http.StatusMethodNotAllowed)
+		return false
+	}
+	if !s.externalAccessAllowed() && !isLoopbackRemote(r.RemoteAddr) {
+		http.Error(w, "metrics restricted to loopback", http.StatusForbidden)
+		return false
+	}
+	return true
+}
+
+func (s *StatusServer) writeVolumeMetrics(m *promtext.Writer, p frontend.Projection, serving bool) {
+	server := ""
+	if host, ok := s.view.probe.(*Host); ok && host != nil {
+		server = host.cfg.ServerID
+	}
+	m.Metric("swblock_volume_info", promtext.Gauge, "1. The labels say which replica of the volume this process has, and its build.")
+	m.Value("swblock_volume_info", 1, "volume", p.VolumeID, "replica", p.ReplicaID, "server", server, "revision", buildinfo.Revision())
+	m.Metric("swblock_volume_serving", promtext.Gauge, "1 while this process is the primary and answers the hosts.")
+	m.Flag("swblock_volume_serving", serving, "volume", p.VolumeID)
+	m.Metric("swblock_volume_epoch", promtext.Gauge, "The epoch of the assignment that this process has.")
+	m.Value("swblock_volume_epoch", float64(p.Epoch), "volume", p.VolumeID)
+}
+
+func writeReplicaMetrics(m *promtext.Writer, id string, h replication.VolumeHealth) {
+	for _, v := range []struct {
+		name, help string
+		value      int
+	}{
+		{"swblock_volume_replicas", "Replicas of the volume, that of the primary included.", h.Replicas},
+		{"swblock_volume_replicas_in_sync", "Replicas that count toward the acknowledgement of a write.", h.InSync},
+		{"swblock_volume_replicas_required", "Replicas that must have a write before it is acknowledged.", h.Required},
+	} {
+		m.Metric(v.name, promtext.Gauge, v.help)
+		m.Value(v.name, float64(v.value), "volume", id)
+	}
+	const state, behind = "swblock_replica_state", "swblock_replica_behind_records"
+	m.Metric(state, promtext.Gauge, "1 for the state that a replica other than the primary is in.")
+	for _, p := range h.Peers {
+		for _, st := range []replication.ReplicaState{replication.ReplicaHealthy, replication.ReplicaDegraded, replication.ReplicaCatchingUp, replication.ReplicaNeedsRebuild} {
+			m.Flag(state, p.State == st, "volume", id, "replica", p.ReplicaID, "state", st.String())
+		}
+	}
+	m.Metric(behind, promtext.Gauge, "Log records, of one block each, that a flush has covered and that the replica has not said are on its disk.")
+	for _, p := range h.Peers {
+		if p.Answered {
+			m.Value(behind, float64(p.Behind), "volume", id, "replica", p.ReplicaID)
+		}
+	}
+}
+
+func writeIOMetrics(m *promtext.Writer, id string, io durable.IOStatus) {
+	type op struct {
+		name string
+		durable.IOOpStatus
+	}
+	ops := []op{{"read", io.Read}, {"write", io.Write}, {"flush", io.Flush}}
+	if io.Discard != nil {
+		ops = append(ops, op{"discard", *io.Discard})
+	}
+	const seconds, bytes, errors, now = "swblock_io_duration_seconds", "swblock_io_bytes_total", "swblock_io_errors_total", "swblock_io_in_progress"
+	m.Metric(seconds, promtext.Histogram, "How long the requests of the hosts took, of those that succeeded.")
+	for _, o := range ops {
+		m.Latency(seconds, o.Latency, "volume", id, "op", o.name)
+	}
+	m.Metric(bytes, promtext.Counter, "Bytes that the hosts read and wrote.")
+	for _, o := range ops[:2] {
+		m.Value(bytes, float64(o.Bytes), "volume", id, "op", o.name)
+	}
+	m.Metric(errors, promtext.Counter, "Requests that ended in an error. retryable: the host repeats it, or takes it to another path; permanent: the guest sees it.")
+	for _, o := range ops {
+		m.Value(errors, float64(o.Retryable), "volume", id, "op", o.name, "class", "retryable")
+		m.Value(errors, float64(o.Permanent), "volume", id, "op", o.name, "class", "permanent")
+	}
+	m.Metric(now, promtext.Gauge, "Requests that have not ended yet.")
+	for _, o := range ops {
+		m.Value(now, float64(o.InProgress), "volume", id, "op", o.name)
+	}
+}
+
+func writeWALHoldMetrics(m *promtext.Writer, id string, st storage.WALHoldStatus) {
+	m.Metric("swblock_wal_reclaim_degraded", promtext.Gauge, "1 after a write gave up waiting for log space, until some is freed.")
+	m.Flag("swblock_wal_reclaim_degraded", st.Degraded, "volume", id)
+	for _, v := range []struct {
+		name, kind, help string
+		value            float64
+	}{
+		{"swblock_wal_reclaimed_bytes_total", promtext.Counter, "Log bytes freed for new writes.", float64(st.ReclaimedBytes)},
+		{"swblock_wal_extent_bytes_total", promtext.Counter, "Bytes copied from the log to the data area.", float64(st.ExtentBytes)},
+		{"swblock_wal_hold_active", promtext.Gauge, "Writes that wait for log space now.", float64(st.ActiveWaiters)},
+		{"swblock_wal_hold_commands_total", promtext.Counter, "Writes that had to wait for log space.", float64(st.Commands)},
+		{"swblock_wal_reclaim_stalled_total", promtext.Counter, "Writes given up because no log space was freed for five seconds.", float64(st.StallAnswers)},
+		{"swblock_wal_hold_cap_total", promtext.Counter, "Writes given up at the limit of their wait.", float64(st.CapAnswers)},
+		{"swblock_wal_hold_wait_nanoseconds_total", promtext.Counter, "Time that writes have waited for log space.", float64(st.WaitNanos)},
+	} {
+		m.Metric(v.name, v.kind, v.help)
+		m.Value(v.name, v.value, "volume", id)
+	}
+}
