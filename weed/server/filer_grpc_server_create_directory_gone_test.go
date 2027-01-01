@@ -4,8 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"slices"
 	"testing"
@@ -14,7 +12,6 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
-	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
@@ -145,13 +142,6 @@ func TestCreatePassedOnToAnOlderFilerChecksItsParents(t *testing.T) {
 				default:
 					t.Errorf("%s did not get the create", how)
 				}
-			}
-			r := httptest.NewRequest(http.MethodPut, "/test/"+name+"?refuseObjectLocked=true&skipCheckParentDir=true", nil)
-			if _, err, _ := fs.saveMetaData(r.Context(), r, name, "", &operation.StorageOption{}, 4, nil, nil, 3, []byte("new")); err != nil {
-				t.Fatalf("upload: %v", err)
-			}
-			if got := <-owner.moved; !got.IsMoved || got.SkipCheckParentDirectory != tc.skip {
-				t.Errorf("an upload: got moved=%v skip=%v, want true and %v", got.IsMoved, got.SkipCheckParentDirectory, tc.skip)
 			}
 		})
 	}

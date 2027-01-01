@@ -3902,14 +3902,12 @@ func TestMultipartUploadEventsStayLocal(t *testing.T) {
 		remote_storage.ResetRemoteStorageClients()
 	})
 	gatewayRemote := remote_storage.RemoteStorageClientMakers["uploadfoldertest"].(uploadFolderRemoteMaker).client
-	address, dialOption := startFiler(t, &entryFilerServer{})
-	filerAddress := string(address)
+	filerAddress := "localhost:1"
 	gateway := &RemoteGatewayOptions{
-		filerAddress:   &filerAddress,
-		grpcDialOption: dialOption,
-		bucketsDir:     "/buckets",
-		mappings:       &remote_pb.RemoteStorageMapping{Mappings: map[string]*remote_pb.RemoteStorageLocation{"/buckets/gold": mount}},
-		remoteConfs:    map[string]*remote_pb.RemoteConf{"uploadfolder": {Name: "uploadfolder", Type: "uploadfoldertest"}},
+		filerAddress: &filerAddress,
+		bucketsDir:   "/buckets",
+		mappings:     &remote_pb.RemoteStorageMapping{Mappings: map[string]*remote_pb.RemoteStorageLocation{"/buckets/gold": mount}},
+		remoteConfs:  map[string]*remote_pb.RemoteConf{"uploadfolder": {Name: "uploadfolder", Type: "uploadfoldertest"}},
 	}
 	gatewayProcess, err := gateway.makeBucketedEventProcessor(&source.FilerSource{})
 	if err != nil {

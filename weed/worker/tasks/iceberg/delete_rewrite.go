@@ -112,7 +112,7 @@ func collectDeleteRewriteGroups(
 			}
 
 			allPositionEntries = append(allPositionEntries, entry)
-			if isPuffin(entry.DataFile()) || outsideTable(bucketName, dataPath, entry.DataFile().FilePath()) {
+			if isPuffin(entry.DataFile()) {
 				continue
 			}
 

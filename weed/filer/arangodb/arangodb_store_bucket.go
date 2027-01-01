@@ -10,7 +10,6 @@ import (
 )
 
 var _ filer.BucketAware = (*ArangodbStore)(nil)
-var _ filer.BucketForgetter = (*ArangodbStore)(nil)
 
 func (store *ArangodbStore) OnBucketCreation(bucket string) {
 	timeout, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -34,9 +33,6 @@ func (store *ArangodbStore) OnBucketDeletion(bucket string) {
 		glog.Errorf("bucket delete %s: %v", bucket, err)
 		return
 	}
-	store.ForgetBucket(bucket)
-}
-func (store *ArangodbStore) ForgetBucket(bucket string) {
 	store.mu.Lock()
 	delete(store.buckets, bucketToCollectionName(bucket))
 	store.mu.Unlock()

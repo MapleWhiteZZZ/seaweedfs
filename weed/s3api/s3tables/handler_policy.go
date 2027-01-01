@@ -144,7 +144,7 @@ func (h *S3TablesHandler) handlePutTableBucketPolicy(w http.ResponseWriter, r *h
 		if err != nil {
 			return err
 		}
-		data, err := bucketMetadataAttr(bucket)
+		data, err := extendedAttr(bucket, ExtendedKeyMetadata)
 		if err != nil {
 			return err
 		}
@@ -179,12 +179,11 @@ func (h *S3TablesHandler) handlePutTableBucketPolicy(w http.ResponseWriter, r *h
 		IdentityActions:  identityActions,
 		ActionBoundary:   h.actionBoundaryFor(r),
 		IdentityPolicy:   h.identityPolicyFor(r),
-		isOwner:          h.ownerCheck(r, bucketMetadata.OwnerIdentity),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}
 	if deniedByPolicy("PutTableBucketPolicy", principal, bucketPolicy, bucketARN, ctx) ||
 		!CheckPermissionWithContext("PutTableBucketPolicy", principal, bucketMetadata.OwnerAccountID, "", bucketARN, ctx) {
-		h.writeBucketDenied(w, principal, bucketMetadata.OwnerAccountID, bucketPolicy, bucketARN, ctx, "not authorized to put table bucket policy")
+		h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, "not authorized to put table bucket policy")
 		return NewAuthError("PutTableBucketPolicy", principal, "not authorized to put table bucket policy")
 	}
 
@@ -239,7 +238,7 @@ func (h *S3TablesHandler) handleGetTableBucketPolicy(w http.ResponseWriter, r *h
 	}
 
 	bucketPath := GetTableBucketPath(bucketName)
-	var policy string
+	var policy []byte
 	var bucketMetadata tableBucketMetadata
 	var bucketTags map[string]string
 
@@ -249,7 +248,7 @@ func (h *S3TablesHandler) handleGetTableBucketPolicy(w http.ResponseWriter, r *h
 			return err
 		}
 		// Get metadata for ownership check
-		data, err := bucketMetadataAttr(entry)
+		data, err := extendedAttr(entry, ExtendedKeyMetadata)
 		if err != nil {
 			return err
 		}
@@ -257,15 +256,22 @@ func (h *S3TablesHandler) handleGetTableBucketPolicy(w http.ResponseWriter, r *h
 			return fmt.Errorf("failed to unmarshal bucket metadata: %w", err)
 		}
 
-		if policy = policyFromEntry(entry); h.readsBucketTags(r, policy) {
-			bucketTags, err = tagsFromEntry(entry)
+		// Get policy
+		policy, err = extendedAttr(entry, ExtendedKeyPolicy)
+		if err != nil {
+			return err
 		}
+		bucketTags, err = tagsFromEntry(entry)
 		return err
 	})
 
 	if err != nil {
 		if errors.Is(err, filer_pb.ErrNotFound) {
 			h.writeError(w, http.StatusNotFound, ErrCodeNoSuchBucket, fmt.Sprintf("table bucket %s not found", bucketName))
+			return err
+		}
+		if errors.Is(err, ErrAttributeNotFound) {
+			h.writeError(w, http.StatusNotFound, ErrCodeNoSuchPolicy, "table bucket policy not found")
 			return err
 		}
 		h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, fmt.Sprintf("failed to get table bucket policy: %v", err))
@@ -275,7 +281,7 @@ func (h *S3TablesHandler) handleGetTableBucketPolicy(w http.ResponseWriter, r *h
 	bucketARN := h.generateTableBucketARN(bucketMetadata.OwnerAccountID, bucketName)
 	principal := h.getAccountID(r)
 	identityActions := getIdentityActions(r)
-	ctx := &PolicyContext{
+	if !CheckPermissionWithContext("GetTableBucketPolicy", principal, bucketMetadata.OwnerAccountID, string(policy), bucketARN, &PolicyContext{
 		TrustedIssuers:   h.trustedIssuers(r),
 		Subject:          callerSubject(r),
 		CallerArns:       callerArns(r),
@@ -286,21 +292,14 @@ func (h *S3TablesHandler) handleGetTableBucketPolicy(w http.ResponseWriter, r *h
 		IdentityActions:  identityActions,
 		ActionBoundary:   h.actionBoundaryFor(r),
 		IdentityPolicy:   h.identityPolicyFor(r),
-		isOwner:          h.ownerCheck(r, bucketMetadata.OwnerIdentity),
 		DefaultAllow:     h.defaultAllowFor(r),
-	}
-	if !CheckPermissionWithContext("GetTableBucketPolicy", principal, bucketMetadata.OwnerAccountID, policy, bucketARN, ctx) {
-		h.writeBucketDenied(w, principal, bucketMetadata.OwnerAccountID, policy, bucketARN, ctx, "not authorized to get table bucket policy")
+	}) {
+		h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, "not authorized to get table bucket policy")
 		return NewAuthError("GetTableBucketPolicy", principal, "not authorized to get table bucket policy")
 	}
 
-	if policy == "" {
-		h.writeError(w, http.StatusNotFound, ErrCodeNoSuchPolicy, "table bucket policy not found")
-		return ErrAttributeNotFound
-	}
-
 	resp := &GetTableBucketPolicyResponse{
-		ResourcePolicy: policy,
+		ResourcePolicy: string(policy),
 	}
 
 	h.writeJSON(w, http.StatusOK, resp)
@@ -338,7 +337,7 @@ func (h *S3TablesHandler) handleDeleteTableBucketPolicy(w http.ResponseWriter, r
 		if err != nil {
 			return err
 		}
-		data, err := bucketMetadataAttr(bucket)
+		data, err := extendedAttr(bucket, ExtendedKeyMetadata)
 		if err != nil {
 			return err
 		}
@@ -362,7 +361,7 @@ func (h *S3TablesHandler) handleDeleteTableBucketPolicy(w http.ResponseWriter, r
 	bucketARN := h.generateTableBucketARN(bucketMetadata.OwnerAccountID, bucketName)
 	principal := h.getAccountID(r)
 	identityActions := getIdentityActions(r)
-	ctx := &PolicyContext{
+	if !CheckPermissionWithContext("DeleteTableBucketPolicy", principal, bucketMetadata.OwnerAccountID, bucketPolicy, bucketARN, &PolicyContext{
 		TrustedIssuers:   h.trustedIssuers(r),
 		Subject:          callerSubject(r),
 		CallerArns:       callerArns(r),
@@ -373,11 +372,9 @@ func (h *S3TablesHandler) handleDeleteTableBucketPolicy(w http.ResponseWriter, r
 		IdentityActions:  identityActions,
 		ActionBoundary:   h.actionBoundaryFor(r),
 		IdentityPolicy:   h.identityPolicyFor(r),
-		isOwner:          h.ownerCheck(r, bucketMetadata.OwnerIdentity),
 		DefaultAllow:     h.defaultAllowFor(r),
-	}
-	if !CheckPermissionWithContext("DeleteTableBucketPolicy", principal, bucketMetadata.OwnerAccountID, bucketPolicy, bucketARN, ctx) {
-		h.writeBucketDenied(w, principal, bucketMetadata.OwnerAccountID, bucketPolicy, bucketARN, ctx, "not authorized to delete table bucket policy")
+	}) {
+		h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, "not authorized to delete table bucket policy")
 		return NewAuthError("DeleteTableBucketPolicy", principal, "not authorized to delete table bucket policy")
 	}
 
@@ -465,16 +462,14 @@ func (h *S3TablesHandler) handlePutTablePolicy(w http.ResponseWriter, r *http.Re
 	tablePath := GetTablePath(bucketName, namespaceName, tableName)
 	bucketPath := GetTableBucketPath(bucketName)
 
-	var table *filer_pb.Entry
 	var metadata tableMetadataInternal
-	var bucketPolicy, tablePolicy, ownerIdentity string
+	var bucketPolicy, tablePolicy string
 	var bucketTags, tableTags map[string]string
-	var bucketARN string
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		// One lookup of the table and one of its bucket: what is decided on is
 		// what each held at one instant.
-		var err error
-		if table, err = h.lookupEntry(r.Context(), client, tablePath); err != nil {
+		table, err := h.lookupEntry(r.Context(), client, tablePath)
+		if err != nil {
 			return err
 		}
 		data, err := tableMetadata(table)
@@ -490,11 +485,9 @@ func (h *S3TablesHandler) handlePutTablePolicy(w http.ResponseWriter, r *http.Re
 			return fmt.Errorf("failed to read policy: %w", err)
 		}
 		bucketPolicy = policyFromEntry(bucket)
-		ownerIdentity = BucketOwnerIdentity(bucket.Extended)
 		if bucketTags, err = tagsFromEntry(bucket); err != nil {
 			return err
 		}
-		bucketARN = h.bucketARNFromEntry(bucket, bucketName)
 		tablePolicy = policyFromEntry(table)
 		tableTags, err = tagsFromEntry(table)
 		return err
@@ -525,13 +518,11 @@ func (h *S3TablesHandler) handlePutTablePolicy(w http.ResponseWriter, r *http.Re
 		IdentityActions:  identityActions,
 		ActionBoundary:   h.actionBoundaryFor(r),
 		IdentityPolicy:   h.identityPolicyFor(r),
-		isOwner:          h.ownerCheck(r, ownerIdentity),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}
 	if deniedByPolicy("PutTablePolicy", principal, tablePolicy, tableARN, ctx) ||
-		deniedByPolicy("PutTablePolicy", principal, bucketPolicy, bucketARN, ctx) ||
 		!CheckPermissionWithContext("PutTablePolicy", principal, metadata.OwnerAccountID, bucketPolicy, tableARN, ctx) {
-		h.writeTableDenied(w, r, filerClient, table, metadata.OwnerAccountID, ctx, "not authorized to put table policy")
+		h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, "not authorized to put table policy")
 		return NewAuthError("PutTablePolicy", principal, "not authorized to put table policy")
 	}
 
@@ -596,16 +587,15 @@ func (h *S3TablesHandler) handleGetTablePolicy(w http.ResponseWriter, r *http.Re
 	}
 	tablePath := GetTablePath(bucketName, namespaceName, tableName)
 	bucketPath := GetTableBucketPath(bucketName)
-	var table *filer_pb.Entry
+	var policy []byte
 	var metadata tableMetadataInternal
-	var bucketPolicy, policy, ownerIdentity string
+	var bucketPolicy string
 	var bucketTags, tableTags map[string]string
-	var bucketARN string
 
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		// Get metadata for ownership check
-		var err error
-		if table, err = h.lookupEntry(r.Context(), client, tablePath); err != nil {
+		table, err := h.lookupEntry(r.Context(), client, tablePath)
+		if err != nil {
 			return err
 		}
 		data, err := tableMetadata(table)
@@ -616,18 +606,20 @@ func (h *S3TablesHandler) handleGetTablePolicy(w http.ResponseWriter, r *http.Re
 			return fmt.Errorf("failed to unmarshal table metadata: %w", err)
 		}
 
-		policy = policyFromEntry(table)
+		// Get policy
+		policy, err = extendedAttr(table, ExtendedKeyPolicy)
+		if err != nil {
+			return err
+		}
 
 		bucket, err := h.lookupEntry(r.Context(), client, bucketPath)
 		if err != nil {
 			return fmt.Errorf("failed to read policy: %w", err)
 		}
 		bucketPolicy = policyFromEntry(bucket)
-		ownerIdentity = BucketOwnerIdentity(bucket.Extended)
 		if bucketTags, err = tagsFromEntry(bucket); err != nil {
 			return err
 		}
-		bucketARN = h.bucketARNFromEntry(bucket, bucketName)
 		tableTags, err = tagsFromEntry(table)
 		return err
 	})
@@ -635,6 +627,10 @@ func (h *S3TablesHandler) handleGetTablePolicy(w http.ResponseWriter, r *http.Re
 	if err != nil {
 		if errors.Is(err, filer_pb.ErrNotFound) {
 			h.writeError(w, http.StatusNotFound, ErrCodeNoSuchTable, fmt.Sprintf("table %s not found", tableName))
+			return err
+		}
+		if errors.Is(err, ErrAttributeNotFound) {
+			h.writeError(w, http.StatusNotFound, ErrCodeNoSuchPolicy, "table policy not found")
 			return err
 		}
 		h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, fmt.Sprintf("failed to get table policy: %v", err))
@@ -657,23 +653,16 @@ func (h *S3TablesHandler) handleGetTablePolicy(w http.ResponseWriter, r *http.Re
 		IdentityActions:  identityActions,
 		ActionBoundary:   h.actionBoundaryFor(r),
 		IdentityPolicy:   h.identityPolicyFor(r),
-		isOwner:          h.ownerCheck(r, ownerIdentity),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}
-	if deniedByPolicy("GetTablePolicy", principal, policy, tableARN, ctx) ||
-		deniedByPolicy("GetTablePolicy", principal, bucketPolicy, bucketARN, ctx) ||
+	if deniedByPolicy("GetTablePolicy", principal, string(policy), tableARN, ctx) ||
 		!CheckPermissionWithContext("GetTablePolicy", principal, metadata.OwnerAccountID, bucketPolicy, tableARN, ctx) {
-		h.writeTableDenied(w, r, filerClient, table, metadata.OwnerAccountID, ctx, "not authorized to get table policy")
+		h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, "not authorized to get table policy")
 		return NewAuthError("GetTablePolicy", principal, "not authorized to get table policy")
 	}
 
-	if policy == "" {
-		h.writeError(w, http.StatusNotFound, ErrCodeNoSuchPolicy, "table policy not found")
-		return ErrAttributeNotFound
-	}
-
 	resp := &GetTablePolicyResponse{
-		ResourcePolicy: policy,
+		ResourcePolicy: string(policy),
 	}
 
 	h.writeJSON(w, http.StatusOK, resp)
@@ -715,16 +704,14 @@ func (h *S3TablesHandler) handleDeleteTablePolicy(w http.ResponseWriter, r *http
 	bucketPath := GetTableBucketPath(bucketName)
 
 	// Check if table exists
-	var table *filer_pb.Entry
 	var metadata tableMetadataInternal
-	var bucketPolicy, tablePolicy, ownerIdentity string
+	var bucketPolicy, tablePolicy string
 	var bucketTags, tableTags map[string]string
-	var bucketARN string
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		// One lookup of the table and one of its bucket: what is decided on is
 		// what each held at one instant.
-		var err error
-		if table, err = h.lookupEntry(r.Context(), client, tablePath); err != nil {
+		table, err := h.lookupEntry(r.Context(), client, tablePath)
+		if err != nil {
 			return err
 		}
 		data, err := tableMetadata(table)
@@ -740,11 +727,9 @@ func (h *S3TablesHandler) handleDeleteTablePolicy(w http.ResponseWriter, r *http
 			return fmt.Errorf("failed to read policy: %w", err)
 		}
 		bucketPolicy = policyFromEntry(bucket)
-		ownerIdentity = BucketOwnerIdentity(bucket.Extended)
 		if bucketTags, err = tagsFromEntry(bucket); err != nil {
 			return err
 		}
-		bucketARN = h.bucketARNFromEntry(bucket, bucketName)
 		tablePolicy = policyFromEntry(table)
 		tableTags, err = tagsFromEntry(table)
 		return err
@@ -774,13 +759,11 @@ func (h *S3TablesHandler) handleDeleteTablePolicy(w http.ResponseWriter, r *http
 		IdentityActions:  identityActions,
 		ActionBoundary:   h.actionBoundaryFor(r),
 		IdentityPolicy:   h.identityPolicyFor(r),
-		isOwner:          h.ownerCheck(r, ownerIdentity),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}
 	if deniedByPolicy("DeleteTablePolicy", principal, tablePolicy, tableARN, ctx) ||
-		deniedByPolicy("DeleteTablePolicy", principal, bucketPolicy, bucketARN, ctx) ||
 		!CheckPermissionWithContext("DeleteTablePolicy", principal, metadata.OwnerAccountID, bucketPolicy, tableARN, ctx) {
-		h.writeTableDenied(w, r, filerClient, table, metadata.OwnerAccountID, ctx, "not authorized to delete table policy")
+		h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, "not authorized to delete table policy")
 		return NewAuthError("DeleteTablePolicy", principal, "not authorized to delete table policy")
 	}
 
@@ -841,9 +824,9 @@ func (h *S3TablesHandler) handleTagResource(w http.ResponseWriter, r *http.Reque
 
 	// Read existing tags and merge, AND check permissions based on metadata ownership
 	existingTags := make(map[string]string)
-	var bucketPolicy, tablePolicy, ownerIdentity string
+	var bucketPolicy, tablePolicy string
 	var bucketTags map[string]string
-	var tableNamespace, tableName, bucketARN string
+	var tableNamespace, tableName string
 	var createdAt time.Time
 	requestTagKeys := mapKeys(req.Tags)
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
@@ -855,6 +838,9 @@ func (h *S3TablesHandler) handleTagResource(w http.ResponseWriter, r *http.Reque
 			data, err = resourceMetadata(entry, rType)
 		}
 		if err != nil {
+			if errors.Is(err, filer_pb.ErrNotFound) || errors.Is(err, ErrAttributeNotFound) {
+				return h.absentTagTargetError(r, client, "TagResource", "not authorized to tag resource", req.ResourceARN, rType)
+			}
 			return err
 		}
 
@@ -871,11 +857,9 @@ func (h *S3TablesHandler) handleTagResource(w http.ResponseWriter, r *http.Reque
 				return err
 			}
 			bucketPolicy = policyFromEntry(bucket)
-			ownerIdentity = BucketOwnerIdentity(bucket.Extended)
 			if bucketTags, err = tagsFromEntry(bucket); err != nil {
 				return err
 			}
-			bucketARN = h.bucketARNFromEntry(bucket, bucketName)
 		}
 
 		if rType == ResourceTypeTable {
@@ -919,20 +903,15 @@ func (h *S3TablesHandler) handleTagResource(w http.ResponseWriter, r *http.Reque
 			IdentityActions:  identityActions,
 			ActionBoundary:   h.actionBoundaryFor(r),
 			IdentityPolicy:   h.identityPolicyFor(r),
-			isOwner:          h.ownerCheck(r, ownerIdentity),
 			DefaultAllow:     h.defaultAllowFor(r),
 		}
 		if deniedByPolicy("TagResource", principal, tablePolicy, resourceARN, ctx) ||
-			deniedByPolicy("TagResource", principal, bucketPolicy, bucketARN, ctx) ||
 			!CheckPermissionWithContext("TagResource", principal, ownerAccountID, bucketPolicy, resourceARN, ctx) {
 			return NewAuthError("TagResource", principal, "not authorized to tag resource")
 		}
 		return nil
 	})
 
-	if errors.Is(err, filer_pb.ErrNotFound) {
-		err = h.absentTagTargetError(r, filerClient, "TagResource", "not authorized to tag resource", req.ResourceARN, rType)
-	}
 	if err != nil {
 		if errors.Is(err, filer_pb.ErrNotFound) {
 			errorCode := ErrCodeNoSuchBucket
@@ -1016,9 +995,9 @@ func (h *S3TablesHandler) handleListTagsForResource(w http.ResponseWriter, r *ht
 	}
 
 	tags := make(map[string]string)
-	var bucketPolicy, tablePolicy, ownerIdentity string
+	var bucketPolicy, tablePolicy string
 	var bucketTags map[string]string
-	var tableNamespace, tableName, bucketARN string
+	var tableNamespace, tableName string
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		// Read metadata for ownership check
 		entry, err := h.lookupEntry(r.Context(), client, resourcePath)
@@ -1027,6 +1006,9 @@ func (h *S3TablesHandler) handleListTagsForResource(w http.ResponseWriter, r *ht
 			data, err = resourceMetadata(entry, rType)
 		}
 		if err != nil {
+			if errors.Is(err, filer_pb.ErrNotFound) || errors.Is(err, ErrAttributeNotFound) {
+				return h.absentTagTargetError(r, client, "ListTagsForResource", "not authorized to list tags for resource", req.ResourceARN, rType)
+			}
 			return err
 		}
 
@@ -1042,11 +1024,9 @@ func (h *S3TablesHandler) handleListTagsForResource(w http.ResponseWriter, r *ht
 				return err
 			}
 			bucketPolicy = policyFromEntry(bucketEntry)
-			ownerIdentity = BucketOwnerIdentity(bucketEntry.Extended)
 			if bucketTags, err = tagsFromEntry(bucketEntry); err != nil {
 				return err
 			}
-			bucketARN = h.bucketARNFromEntry(bucketEntry, bucketName)
 		}
 
 		if rType == ResourceTypeTable {
@@ -1087,20 +1067,15 @@ func (h *S3TablesHandler) handleListTagsForResource(w http.ResponseWriter, r *ht
 			IdentityActions:  identityActions,
 			ActionBoundary:   h.actionBoundaryFor(r),
 			IdentityPolicy:   h.identityPolicyFor(r),
-			isOwner:          h.ownerCheck(r, ownerIdentity),
 			DefaultAllow:     h.defaultAllowFor(r),
 		}
 		if deniedByPolicy("ListTagsForResource", principal, tablePolicy, resourceARN, ctx) ||
-			deniedByPolicy("ListTagsForResource", principal, bucketPolicy, bucketARN, ctx) ||
 			!CheckPermissionWithContext("ListTagsForResource", principal, ownerAccountID, bucketPolicy, resourceARN, ctx) {
 			return NewAuthError("ListTagsForResource", principal, "not authorized to list tags for resource")
 		}
 		return nil
 	})
 
-	if errors.Is(err, filer_pb.ErrNotFound) {
-		err = h.absentTagTargetError(r, filerClient, "ListTagsForResource", "not authorized to list tags for resource", req.ResourceARN, rType)
-	}
 	if err != nil {
 		if errors.Is(err, filer_pb.ErrNotFound) {
 			errorCode := ErrCodeNoSuchBucket
@@ -1150,9 +1125,9 @@ func (h *S3TablesHandler) handleUntagResource(w http.ResponseWriter, r *http.Req
 
 	// Read existing tags, check permission
 	tags := make(map[string]string)
-	var bucketPolicy, tablePolicy, ownerIdentity string
+	var bucketPolicy, tablePolicy string
 	var bucketTags map[string]string
-	var tableNamespace, tableName, bucketARN string
+	var tableNamespace, tableName string
 	var createdAt time.Time
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		// Read metadata for ownership check, with the policy and tags, from
@@ -1163,6 +1138,9 @@ func (h *S3TablesHandler) handleUntagResource(w http.ResponseWriter, r *http.Req
 			data, err = resourceMetadata(entry, rType)
 		}
 		if err != nil {
+			if errors.Is(err, filer_pb.ErrNotFound) || errors.Is(err, ErrAttributeNotFound) {
+				return h.absentTagTargetError(r, client, "UntagResource", "not authorized to untag resource", req.ResourceARN, rType)
+			}
 			return err
 		}
 
@@ -1179,11 +1157,9 @@ func (h *S3TablesHandler) handleUntagResource(w http.ResponseWriter, r *http.Req
 				return err
 			}
 			bucketPolicy = policyFromEntry(bucket)
-			ownerIdentity = BucketOwnerIdentity(bucket.Extended)
 			if bucketTags, err = tagsFromEntry(bucket); err != nil {
 				return err
 			}
-			bucketARN = h.bucketARNFromEntry(bucket, bucketName)
 		}
 
 		if rType == ResourceTypeTable {
@@ -1225,20 +1201,15 @@ func (h *S3TablesHandler) handleUntagResource(w http.ResponseWriter, r *http.Req
 			IdentityActions:  identityActions,
 			ActionBoundary:   h.actionBoundaryFor(r),
 			IdentityPolicy:   h.identityPolicyFor(r),
-			isOwner:          h.ownerCheck(r, ownerIdentity),
 			DefaultAllow:     h.defaultAllowFor(r),
 		}
 		if deniedByPolicy("UntagResource", principal, tablePolicy, resourceARN, ctx) ||
-			deniedByPolicy("UntagResource", principal, bucketPolicy, bucketARN, ctx) ||
 			!CheckPermissionWithContext("UntagResource", principal, ownerAccountID, bucketPolicy, resourceARN, ctx) {
 			return NewAuthError("UntagResource", principal, "not authorized to untag resource")
 		}
 		return nil
 	})
 
-	if errors.Is(err, filer_pb.ErrNotFound) {
-		err = h.absentTagTargetError(r, filerClient, "UntagResource", "not authorized to untag resource", req.ResourceARN, rType)
-	}
 	if err != nil {
 		if errors.Is(err, filer_pb.ErrNotFound) {
 			errorCode := ErrCodeNoSuchBucket
@@ -1294,16 +1265,15 @@ func (h *S3TablesHandler) handleUntagResource(w http.ResponseWriter, r *http.Req
 
 // absentTagTargetError resolves a tag operation when the resource's catalog
 // metadata did not load: a caller the operation would refuse gets its denial,
-// everyone else the same not-found an absent name gets. It runs outside the
-// lookup's filer callback, where a denial would count as a failure of the filer.
-func (h *S3TablesHandler) absentTagTargetError(r *http.Request, filerClient FilerClient, operation, deniedMessage, resourceARN string, rType ResourceType) error {
+// everyone else the same not-found an absent name gets.
+func (h *S3TablesHandler) absentTagTargetError(r *http.Request, client filer_pb.SeaweedFilerClient, operation, deniedMessage, resourceARN string, rType ResourceType) error {
 	var bucketName, namespace, name string
 	if rType == ResourceTypeTable {
 		bucketName, namespace, name, _ = parseTableFromARN(resourceARN)
 	} else {
 		bucketName, _ = parseBucketNameFromARN(resourceARN)
 	}
-	if !h.authorizeAbsentTarget(r, filerClient, operation, bucketName, namespace, name, resourceARN, nil) {
+	if !h.authorizeAbsentTarget(r, &singleClient{client}, operation, bucketName, namespace, name, resourceARN, nil) {
 		return NewAuthError(operation, h.getAccountID(r), deniedMessage)
 	}
 	return filer_pb.ErrNotFound
@@ -1316,7 +1286,7 @@ func resourceMetadata(entry *filer_pb.Entry, rType ResourceType) ([]byte, error)
 	if rType == ResourceTypeTable {
 		return tableMetadata(entry)
 	}
-	return bucketMetadataAttr(entry)
+	return extendedAttr(entry, ExtendedKeyMetadata)
 }
 
 // resourceBucket returns the bucket of a tagging target whose entry was read

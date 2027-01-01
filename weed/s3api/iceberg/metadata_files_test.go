@@ -71,12 +71,12 @@ func TestSaveMetadataFileExclusiveRefusesToOverwrite(t *testing.T) {
 // A metadata file left behind by an interrupted commit must not wedge the
 // table: the next commit stages under a unique name rather than failing or
 // overwriting, and the catalog pointer still decides the winner.
-func TestStageOwnedMetadataFallsBackToAUniqueName(t *testing.T) {
+func TestStageCommitMetadataFallsBackToAUniqueName(t *testing.T) {
 	client := newStubFilerClient()
 	s := &Server{filerClient: client}
 	ctx := context.Background()
 
-	name, location, _, err := s.stageOwnedMetadata(ctx, "bkt", "ns/tbl", "s3://bkt/ns/tbl", "v2.metadata.json", []byte(`{"orphan":true}`))
+	name, location, err := s.stageCommitMetadata(ctx, "bkt", "ns/tbl", "s3://bkt/ns/tbl", "v2.metadata.json", []byte(`{"orphan":true}`))
 	if err != nil {
 		t.Fatalf("first stage failed: %v", err)
 	}
@@ -87,7 +87,7 @@ func TestStageOwnedMetadataFallsBackToAUniqueName(t *testing.T) {
 		t.Errorf("location = %q", location)
 	}
 
-	name, location, _, err = s.stageOwnedMetadata(ctx, "bkt", "ns/tbl", "s3://bkt/ns/tbl", "v2.metadata.json", []byte(`{"second":true}`))
+	name, location, err = s.stageCommitMetadata(ctx, "bkt", "ns/tbl", "s3://bkt/ns/tbl", "v2.metadata.json", []byte(`{"second":true}`))
 	if err != nil {
 		t.Fatalf("second stage failed: %v", err)
 	}
@@ -107,7 +107,8 @@ func TestStageOwnedMetadataFallsBackToAUniqueName(t *testing.T) {
 	}
 }
 
-// Without the exclusive flag a write still replaces what is there.
+// Paths that legitimately rewrite a file, such as manifest repair, keep the
+// overwriting behaviour.
 func TestSaveMetadataFileOverwrites(t *testing.T) {
 	client := newStubFilerClient()
 	s := &Server{filerClient: client}

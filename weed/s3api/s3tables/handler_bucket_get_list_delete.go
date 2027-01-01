@@ -106,7 +106,6 @@ func (h *S3TablesHandler) getTableBucket(w http.ResponseWriter, r *http.Request,
 		IdentityActions:  identityActions,
 		ActionBoundary:   h.actionBoundaryFor(r),
 		IdentityPolicy:   h.identityPolicyFor(r),
-		isOwner:          h.ownerCheck(r, metadata.OwnerIdentity),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}) {
 		h.writeError(w, http.StatusNotFound, ErrCodeNoSuchBucket, fmt.Sprintf("table bucket %s not found", bucketName))
@@ -225,7 +224,7 @@ func (h *S3TablesHandler) handleListTableBuckets(w http.ResponseWriter, r *http.
 
 				bucketARN := h.generateTableBucketARN(metadata.OwnerAccountID, entry.Entry.Name)
 				identityActions := getIdentityActions(r)
-				ctx := &PolicyContext{
+				if !CheckPermissionWithContext("GetTableBucket", accountID, metadata.OwnerAccountID, bucketPolicy, bucketARN, &PolicyContext{
 					TrustedIssuers:   h.trustedIssuers(r),
 					Subject:          callerSubject(r),
 					CallerArns:       callerArns(r),
@@ -236,13 +235,8 @@ func (h *S3TablesHandler) handleListTableBuckets(w http.ResponseWriter, r *http.
 					IdentityActions:  identityActions,
 					ActionBoundary:   h.actionBoundaryFor(r),
 					IdentityPolicy:   h.identityPolicyFor(r),
-					isOwner:          h.ownerCheck(r, metadata.OwnerIdentity),
 					DefaultAllow:     h.defaultAllowFor(r),
-				}
-				// A grant to list table buckets covers those of the caller's own account.
-				if !CheckPermissionWithContext("GetTableBucket", accountID, metadata.OwnerAccountID, bucketPolicy, bucketARN, ctx) &&
-					(accountID != metadata.OwnerAccountID || deniedByPolicy("GetTableBucket", accountID, bucketPolicy, bucketARN, ctx) ||
-						!CheckPermissionWithContext("ListTableBuckets", accountID, metadata.OwnerAccountID, bucketPolicy, bucketARN, ctx)) {
+				}) {
 					continue
 				}
 
@@ -320,9 +314,10 @@ func (h *S3TablesHandler) handleDeleteTableBucket(w http.ResponseWriter, r *http
 	heldDir := ""
 	unfinishedNamespace := ""
 	// What the scan found besides namespaces: the bare directories — a deleted
-	// namespace's leftovers or hidden ones — and the hidden files, each as it
-	// was seen.
-	var leftovers, hidden []*filer_pb.Entry
+	// namespace's leftovers or hidden ones — as they were seen, and the names
+	// of the hidden files.
+	var leftovers []*filer_pb.Entry
+	var hidden []string
 	// The claim this delete holds on the bucket. It goes with the bucket when it
 	// is deleted; any other way out lifts it, or the bucket would refuse every
 	// create. bucketClaimed is the bucket's record as the claim left it, which the
@@ -348,7 +343,7 @@ func (h *S3TablesHandler) handleDeleteTableBucket(w http.ResponseWriter, r *http
 		if err != nil {
 			return err
 		}
-		data, err := bucketMetadataAttr(bucket)
+		data, err := extendedAttr(bucket, ExtendedKeyMetadata)
 		if err != nil {
 			return err
 		}
@@ -381,7 +376,6 @@ func (h *S3TablesHandler) handleDeleteTableBucket(w http.ResponseWriter, r *http
 			IdentityActions:  identityActions,
 			ActionBoundary:   h.actionBoundaryFor(r),
 			IdentityPolicy:   h.identityPolicyFor(r),
-			isOwner:          h.ownerCheck(r, metadata.OwnerIdentity),
 			DefaultAllow:     h.defaultAllowFor(r),
 		}) {
 			return NewAuthError("DeleteTableBucket", principal, fmt.Sprintf("not authorized to delete bucket %s", bucketName))
@@ -439,7 +433,7 @@ func (h *S3TablesHandler) handleDeleteTableBucket(w http.ResponseWriter, r *http
 					if entry.Entry.IsDirectory {
 						leftovers = append(leftovers, entry.Entry)
 					} else {
-						hidden = append(hidden, entry.Entry)
+						hidden = append(hidden, entry.Entry.Name)
 					}
 					continue
 				}
@@ -509,28 +503,22 @@ func (h *S3TablesHandler) handleDeleteTableBucket(w http.ResponseWriter, r *http
 
 	// Delete the bucket
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		// One locked hidden file refuses the delete before anything else goes.
-		for _, file := range hidden {
-			if err := CheckNoObjectLock(r.Context(), client, path.Join(bucketPath, file.Name), nil); err != nil {
-				return err
-			}
-		}
 		// Drop the leaf entry first, so it does not outlive the directory.
 		if tableObjErr := h.deleteEntryIfExists(r.Context(), client, GetTableObjectBucketPath(bucketName)); tableObjErr != nil {
 			glog.V(1).Infof("failed to delete table object for %s: %v", bucketName, tableObjErr)
 		}
-		// No delete here is recursive. A file written since the scan makes the
-		// filer refuse the delete that would have taken it: each leftover goes
-		// only if it is still the bare directory the scan saw and holds no file or
-		// catalog record, each hidden file only if it is unchanged and no key was
-		// written under it, and the bucket only if nothing is left in it.
+		// Only the hidden files go by a recursive delete. A file written since
+		// the scan anywhere else makes the filer refuse the delete that would have
+		// taken it: each leftover goes only if it is still the bare directory the
+		// scan saw and holds no file or catalog record, and the bucket only if
+		// nothing is left in it.
 		for _, leftover := range leftovers {
 			if err := h.removeEmptyTree(r.Context(), client, path.Join(bucketPath, leftover.Name), leftover); err != nil {
 				return err
 			}
 		}
-		for _, file := range hidden {
-			if err := h.deleteEmptyDirectoryIfMatches(r.Context(), client, path.Join(bucketPath, file.Name), file); err != nil {
+		for _, name := range hidden {
+			if err := h.deleteDirectory(r.Context(), client, path.Join(bucketPath, name)); err != nil {
 				return err
 			}
 		}
@@ -542,8 +530,6 @@ func (h *S3TablesHandler) handleDeleteTableBucket(w http.ResponseWriter, r *http
 	if err != nil {
 		if errors.Is(err, errDirNotEmpty) {
 			h.writeError(w, http.StatusConflict, ErrCodeBucketNotEmpty, "table bucket is not empty")
-		} else if errors.Is(err, ErrObjectLocked) {
-			h.writeError(w, http.StatusConflict, ErrCodeBucketNotEmpty, err.Error())
 		} else if errors.Is(err, ErrConcurrentUpdate) {
 			h.writeError(w, http.StatusConflict, ErrCodeConflict, "table bucket changed during delete, retry the request")
 		} else {

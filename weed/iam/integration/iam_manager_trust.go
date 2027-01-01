@@ -31,9 +31,13 @@ func (m *IAMManager) ResolveRoleForPrincipal(ctx context.Context, roleArn, princ
 		return nil, fmt.Errorf("IAM manager not initialized")
 	}
 
-	roleDef, err := m.requestedRole(ctx, roleArn)
+	// Extract role name from ARN
+	roleName := utils.ExtractRoleNameFromArn(roleArn)
+
+	// Get role definition
+	roleDef, err := m.roleStore.GetRole(ctx, m.getFilerAddress(), roleName)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get role %s: %w", utils.ExtractRoleNameFromArn(roleArn), err)
+		return nil, fmt.Errorf("failed to get role %s: %w", roleName, err)
 	}
 
 	if roleDef.TrustPolicy == nil {
@@ -50,9 +54,6 @@ func (m *IAMManager) ResolveRoleForPrincipal(ctx context.Context, roleArn, princ
 	session := &sts.SessionInfo{}
 	session.ExternalUserId, _ = requestContext["aws:username"].(string)
 	delete(requestContext, "aws:username") // a federated user has none
-	if caller := sts.CallerSession(ctx); caller != nil {
-		session.ParentUser = caller.ParentUser
-	}
 	setPrincipalContext(requestContext, principalArn, session)
 	evalCtx := &policy.EvaluationContext{
 		Principal:      principalArn,
@@ -61,11 +62,8 @@ func (m *IAMManager) ResolveRoleForPrincipal(ctx context.Context, roleArn, princ
 		RequestContext: requestContext,
 	}
 	if caller := sts.CallerSession(ctx); caller != nil {
-		if evalCtx.SessionOwners, err = m.SessionOwners(ctx, caller, principalArn); err != nil {
-			return nil, err
-		}
+		evalCtx.SessionOwners = m.sessionOwners(caller, principalArn)
 	}
-	evalCtx.Accounts, evalCtx.AccountTrust = m.accountNames(principalArn), sts.AccountTrust(ctx)
 
 	// Evaluate the trust policy
 	if !m.evaluateTrustPolicy(roleDef.TrustPolicy, evalCtx) {
@@ -75,32 +73,17 @@ func (m *IAMManager) ResolveRoleForPrincipal(ctx context.Context, roleArn, princ
 	return roleDef, nil
 }
 
-// accountNames returns the names that a trust policy can have for the account of a
-// principal.
-func (m *IAMManager) accountNames(principalArn string) []string {
-	accountID := ""
-	if m.stsService != nil && m.stsService.Config != nil {
-		accountID = m.stsService.Config.AccountId
-	}
-	return utils.AccountNames(principalArn, iam.DefaultAccountID, accountID)
-}
-
-// accountID returns the account of this server, the placeholder if it has none.
-func (m *IAMManager) accountID() string {
-	if m.stsService != nil && m.stsService.Config != nil && m.stsService.Config.AccountId != "" {
-		return m.stsService.Config.AccountId
-	}
-	return iam.DefaultAccountID
-}
-
 // webIdentityProviderNames returns the names that a trust policy can have for the
 // provider of an issuer: the URL of the issuer, with and without its scheme, and
 // the ARN of the provider. An ARN has the account of the provider, which is that
 // of this server if it belongs to none, or leaves the account out, as the ARNs
 // of roles do here.
 func (m *IAMManager) webIdentityProviderNames(issuer, roleAccountID string) []string {
-	account := m.accountID()
+	account := iam.DefaultAccountID
 	if m.stsService != nil {
+		if m.stsService.Config != nil && m.stsService.Config.AccountId != "" {
+			account = m.stsService.Config.AccountId
+		}
 		// A provider of the IAM API goes by its ARN.
 		if provider, ok := m.stsService.WebIdentityProvider(issuer, roleAccountID); ok {
 			if arn := strings.SplitN(provider.Name(), ":", 6); len(arn) == 6 && arn[0] == "arn" && arn[4] != "" {

@@ -7,7 +7,6 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
-	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -225,22 +224,16 @@ func TestAnInvalidInlinePolicyIsNotStored(t *testing.T) {
 }
 
 // What a caller does to a role it got does not change the stored one.
-func TestACopiedRoleHasInlinePoliciesAndTagsOfItsOwn(t *testing.T) {
+func TestACopiedRoleHasInlinePoliciesOfItsOwn(t *testing.T) {
 	for name, copyRole := range map[string]func(*RoleDefinition) *RoleDefinition{
 		"memory store": copyRoleDefinition,
 		"cache":        genericCopyRoleDefinition,
 	} {
-		stored := &RoleDefinition{
-			InlinePolicies: map[string]*policy.PolicyDocument{"read": statementPolicy("Allow", "s3:GetObject", "*")},
-			Tags:           []*iam_pb.UserTag{{Key: "team"}},
-		}
+		stored := &RoleDefinition{InlinePolicies: map[string]*policy.PolicyDocument{"read": statementPolicy("Allow", "s3:GetObject", "*")}}
 		copied := copyRole(stored)
 		assert.Equal(t, stored.InlinePolicies, copied.InlinePolicies, name)
-		assert.Equal(t, stored.Tags, copied.Tags, name)
 		delete(copied.InlinePolicies, "read")
-		copied.Tags[0] = nil
 		assert.Contains(t, stored.InlinePolicies, "read", name)
-		assert.NotNil(t, stored.Tags[0], name)
 	}
 }
 

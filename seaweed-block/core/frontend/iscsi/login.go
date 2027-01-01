@@ -37,8 +37,6 @@ const (
 	LoginDetailNotFound       uint8 = 0x03
 	LoginDetailMissingParam   uint8 = 0x07
 	LoginDetailTargetError    uint8 = 0x00
-
-	LoginDetailServiceUnavailable uint8 = 0x01
 )
 
 // Errors surfaced during login.

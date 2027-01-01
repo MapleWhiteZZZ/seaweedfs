@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/mail"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -210,7 +209,7 @@ type MappingRule struct {
 	// Claim is the claim key to check
 	Claim string `json:"claim"`
 
-	// Value is the expected claim value (case-sensitive, supports wildcards)
+	// Value is the expected claim value (supports wildcards)
 	Value string `json:"value"`
 
 	// Role is the role ARN to assign
@@ -250,18 +249,10 @@ func (r *MappingRule) Matches(claims *TokenClaims) bool {
 	return r.matchValue(claimValue)
 }
 
-// rules already reported for a claim value that differs from them only in letter case
-var caseMismatchReported sync.Map
-
-// matchValue checks if a value matches the rule value (with wildcard support).
-// Case counts, as it does for StringLike in a trust policy.
+// matchValue checks if a value matches the rule value (with wildcard support)
+// Uses AWS IAM-compliant case-insensitive wildcard matching for consistency with policy engine
 func (r *MappingRule) matchValue(value string) bool {
-	matched := wildcard.MatchesWildcard(r.Value, value)
-	glog.V(3).Infof("role mapping: claim value %q matches %q = %t", value, r.Value, matched)
-	if !matched && wildcard.MatchesWildcard(strings.ToLower(r.Value), strings.ToLower(value)) {
-		if _, reported := caseMismatchReported.LoadOrStore(*r, true); !reported {
-			glog.Warningf("roleMapping rule %s=%q for role %s does not match claim value %q, which differs only in letter case; write the rule as the provider sends the value if it is meant to match", r.Claim, r.Value, r.Role, value)
-		}
-	}
+	matched := wildcard.MatchesWildcard(strings.ToLower(r.Value), strings.ToLower(value))
+	glog.V(3).Infof("AWS IAM pattern match result: '%s' matches '%s' = %t", value, r.Value, matched)
 	return matched
 }

@@ -95,7 +95,6 @@ var jobTypeLaneMap = map[string]SchedulerLane{
 
 	// S3 lifecycle management
 	"s3_lifecycle":   LaneLifecycle,
-	"s3_bucket_trim": LaneLifecycle,
 	"filer_ttl":      LaneLifecycle,
 	"meta_log_purge": LaneLifecycle,
 	"dir_usage":      LaneLifecycle,

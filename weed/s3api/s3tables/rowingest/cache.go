@@ -17,20 +17,19 @@ const DefaultCacheSize = 1024
 const maxCachedSymbolBytes = 64 << 10
 
 // Table is the table a payload is validated against: its current schema and
-// default partition spec. Clients choose the table UUID and the schema and
-// spec IDs, so neither names a definition: the table's incarnation and the
-// SHA-256 of the metadata Schema and Spec were parsed from scope the IDs.
+// default partition spec. Schema and spec IDs are only unique within one
+// table, so the tenant and table UUID scope them.
 type Table struct {
-	Incarnation string
-	MetadataSum [sha256.Size]byte
-	Schema      *iceberg.Schema
-	Spec        iceberg.PartitionSpec
+	Tenant string
+	UUID   string
+	Schema *iceberg.Schema
+	Spec   iceberg.PartitionSpec
 }
 
 type schemaKey struct {
-	incarnation string
-	metadata    [sha256.Size]byte
-	schemaID    int
+	tenant   string
+	table    string
+	schemaID int
 }
 
 type specKey struct {
@@ -46,7 +45,7 @@ type writerKey struct {
 }
 
 func (t Table) schemaKey() schemaKey {
-	return schemaKey{incarnation: t.Incarnation, metadata: t.MetadataSum, schemaID: t.Schema.ID}
+	return schemaKey{tenant: t.Tenant, table: t.UUID, schemaID: t.Schema.ID}
 }
 
 // Cache shares compiled validators, partitioners and Avro writer schemas

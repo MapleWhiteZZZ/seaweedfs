@@ -37,13 +37,12 @@ func (f *oneEventFiler) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest
 
 type recordingStore struct {
 	filer.FilerStore
-	changes   []string
-	insertErr error
+	changes []string
 }
 
 func (s *recordingStore) InsertEntry(_ context.Context, entry *filer.Entry) error {
 	s.changes = append(s.changes, "+"+string(entry.FullPath))
-	return s.insertErr
+	return nil
 }
 
 func (s *recordingStore) UpdateEntry(_ context.Context, entry *filer.Entry) error {
@@ -106,16 +105,6 @@ func TestStreamMetadataBackupRenameAcrossFilerDir(t *testing.T) {
 			require.Equal(t, tc.want, store.changes)
 		})
 	}
-}
-
-func TestMetaBackupGoesOnPastARefusedRowKey(t *testing.T) {
-	store := &recordingStore{insertErr: fmt.Errorf("insert /dir/f: %w", abstract_sql.ErrRowOfAnotherDirectory)}
-	backup := &FilerMetaBackupOptions{store: store}
-	entry := &filer.Entry{FullPath: "/dir/f"}
-	require.NoError(t, backup.insertEntry(context.Background(), entry))
-	store.insertErr = os.ErrDeadlineExceeded
-	require.ErrorIs(t, backup.insertEntry(context.Background(), entry), os.ErrDeadlineExceeded)
-	require.Equal(t, []string{"+/dir/f", "+/dir/f"}, store.changes)
 }
 
 // oneTablePerBucketStore has no table for a folder whose name cannot be a

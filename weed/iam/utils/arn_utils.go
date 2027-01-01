@@ -1,10 +1,7 @@
 // Package utils provides utility functions for AWS IAM ARN parsing and role extraction.
 package utils
 
-import (
-	"slices"
-	"strings"
-)
+import "strings"
 
 // ARN parsing constants for AWS IAM and STS services
 const (
@@ -296,24 +293,4 @@ func ParsePrincipalARN(principal string) ARNInfo {
 
 	// Handle IAM role format
 	return ParseRoleARN(principal)
-}
-
-// AccountNames returns the names that a policy can have for the account of a
-// principal, none for an anonymous one. accountIDs are the ids that the server goes
-// by. The ARN of the principal can have another one of them than the policy, or like
-// that of a federated session no account at all. So a policy with any of them means
-// the account.
-func AccountNames(principal string, accountIDs ...string) (names []string) {
-	if !strings.HasPrefix(principal, "arn:") {
-		return nil
-	}
-	if arn := strings.Split(principal, ":"); len(arn) > 5 {
-		accountIDs = append(accountIDs, arn[4])
-	}
-	for _, id := range accountIDs {
-		if id != "" && !slices.Contains(names, id) {
-			names = append(names, id, "arn:aws:iam::"+id+":root")
-		}
-	}
-	return names
 }

@@ -1,7 +1,6 @@
 package iamapi
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,7 +13,6 @@ import (
 	iamlib "github.com/seaweedfs/seaweedfs/weed/iam"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
-	"github.com/seaweedfs/seaweedfs/weed/s3api"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 )
 
@@ -381,6 +379,9 @@ func (iama *IamApiServer) PutGroupPolicy(s3cfg *iam_pb.S3ApiConfiguration, value
 	if err != nil {
 		return resp, &IamError{Code: iam.ErrCodeMalformedPolicyDocumentException, Error: err}
 	}
+	if _, err := GetActions(&policyDocument); err != nil {
+		return resp, &IamError{Code: iam.ErrCodeMalformedPolicyDocumentException, Error: err}
+	}
 	if iamErr := iama.checkInlinePolicy(policyDocument); iamErr != nil {
 		return resp, iamErr
 	}
@@ -490,8 +491,8 @@ func (iama *IamApiServer) DeleteGroupPolicy(s3cfg *iam_pb.S3ApiConfiguration, va
 	// Recompute actions for all group members, and write them before the policy is
 	// deleted, as DeleteUserPolicy does.
 	recomputeActionsForGroupMembers(iama, s3cfg, targetGroup, &policies)
-	if err := iama.persistActions(context.Background(), s3cfg, targetGroup.Members, &policies); err != nil {
-		return resp, &IamError{Code: s3api.CredentialErrToIamErrCode(err), Error: err}
+	if err := iama.s3ApiConfig.PutS3ApiConfiguration(s3cfg); err != nil {
+		return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: err}
 	}
 	if pErr := iama.s3ApiConfig.PutPolicies(&policies); pErr != nil {
 		return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: pErr}

@@ -74,27 +74,24 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 	// commit retries the updates already reference the repaired files. Repair
 	// is best effort end to end: the originals parsed already, so a repair
 	// that fails to re-parse is discarded rather than failing the commit.
-	// It writes files, so it waits until the updates are known to apply, and
-	// reports whether they changed.
 	manifestsRepaired := false
-	repairManifests := func(location string) bool {
+	repairManifests := func(location string) {
 		if manifestsRepaired {
-			return false
+			return
 		}
 		manifestsRepaired = true
 		repaired, changed := s.repairAddSnapshotManifests(r.Context(), location, raw.Updates)
 		if !changed {
-			return false
+			return
 		}
 		repairedUpdates, repairedStatistics, err := parseCommitUpdates(repaired)
 		if err != nil {
 			glog.Warningf("Iceberg: repaired updates failed to parse, keeping originals: %v", err)
-			return false
+			return
 		}
 		raw.Updates = repaired
 		req.Updates = repairedUpdates
 		statisticsUpdates = repairedStatistics
-		return true
 	}
 
 	maxCommitAttempts := 3
@@ -231,10 +228,6 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 
-				if _, reqErr := buildCommitMetadata(baseMetadata, baseMetadataLocation, req.Updates); reqErr != nil {
-					writeError(w, reqErr.status, reqErr.errType, reqErr.message)
-					return
-				}
 				repairManifests(location)
 
 				result, reqErr := s.finalizeCreateOnCommit(s3tables.WithNamespaceCreatedAt(r.Context(), namespaceCreatedAt), createOnCommitInput{
@@ -263,8 +256,7 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 			writeManagerError(w, err)
 			return
 		}
-		location := s3tables.TableLocation(getResp, bucketName, namespace, tableName)
-		if reqErr := s.authorizeCommit(r.Context(), bucketARN, namespace, tableName, location, identityName); reqErr != nil {
+		if reqErr := s.authorizeCommit(r.Context(), bucketARN, namespace, tableName, identityName); reqErr != nil {
 			writeError(w, reqErr.status, reqErr.errType, reqErr.message)
 			return
 		}
@@ -273,6 +265,7 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		location := s3tables.TableLocation(getResp, bucketName, namespace, tableName)
 		locBucket, locPath, locErr := parseS3Location(location)
 		if locErr != nil {
 			writeError(w, http.StatusInternalServerError, "InternalServerError", "Invalid table location: "+locErr.Error())
@@ -334,20 +327,33 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		newMetadata, reqErr := buildCommitMetadata(currentMetadata, getResp.MetadataLocation, req.Updates)
-		if reqErr == nil {
-			reqErr = keepsLocation(currentMetadata, newMetadata)
+		repairManifests(location)
+
+		builder, err := table.MetadataBuilderFromBase(currentMetadata, getResp.MetadataLocation)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to create metadata builder: "+err.Error())
+			return
 		}
-		if reqErr == nil && repairManifests(location) {
-			newMetadata, reqErr = buildCommitMetadata(currentMetadata, getResp.MetadataLocation, req.Updates)
+		for _, update := range req.Updates {
+			if err := update.Apply(builder); err != nil {
+				writeError(w, http.StatusBadRequest, "BadRequestException", "Failed to apply update: "+err.Error())
+				return
+			}
 		}
-		if reqErr != nil {
+
+		newMetadata, err := builder.Build()
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "BadRequestException", "Failed to build new metadata: "+err.Error())
+			return
+		}
+		if reqErr := keepsLocation(currentMetadata, newMetadata); reqErr != nil {
 			writeError(w, reqErr.status, reqErr.errType, reqErr.message)
 			return
 		}
 
 		metadataVersion := getResp.MetadataVersion + 1
 		metadataFileName := fmt.Sprintf("v%d.metadata.json", metadataVersion)
+		newMetadataLocation := fmt.Sprintf("%s/metadata/%s", strings.TrimSuffix(location, "/"), metadataFileName)
 
 		metadataBytes, err := json.Marshal(newMetadata)
 		if err != nil {
@@ -382,7 +388,7 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "BadRequestException", err.Error())
 			return
 		}
-		metadataFileName, newMetadataLocation, stageToken, err := s.stageOwnedMetadata(r.Context(), metadataBucket, metadataPath, location, metadataFileName, metadataBytes)
+		metadataFileName, newMetadataLocation, err = s.stageCommitMetadata(r.Context(), metadataBucket, metadataPath, location, metadataFileName, metadataBytes)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to save metadata file: "+err.Error())
 			return
@@ -418,11 +424,10 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		// After any other failure the record may point at the file.
-		if registrationRefused(err) {
-			s.discardStagedMetadata(r.Context(), s3tables.GetTablePath(bucketName, flattenNamespacePath(namespace), tableName), metadataBucket, metadataPath, metadataFileName, newMetadataLocation, stageToken)
-		}
 		if isS3TablesConflict(err) {
+			if cleanupErr := s.deleteMetadataFile(r.Context(), metadataBucket, metadataPath, metadataFileName); cleanupErr != nil {
+				glog.V(1).Infof("Iceberg: failed to cleanup metadata file %s on conflict: %v", newMetadataLocation, cleanupErr)
+			}
 			if attempt < maxCommitAttempts {
 				glog.V(1).Infof("Iceberg: CommitTable conflict for %s (attempt %d/%d), retrying", tableName, attempt, maxCommitAttempts)
 				sleepBeforeCommitRetry(attempt)
@@ -432,6 +437,9 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		if cleanupErr := s.deleteMetadataFile(r.Context(), metadataBucket, metadataPath, metadataFileName); cleanupErr != nil {
+			glog.V(1).Infof("Iceberg: failed to cleanup metadata file %s after update failure: %v", newMetadataLocation, cleanupErr)
+		}
 		logManagerError("CommitTable UpdateTable", err)
 		writeManagerError(w, err)
 		return

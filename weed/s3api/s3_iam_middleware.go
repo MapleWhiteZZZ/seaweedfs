@@ -130,9 +130,7 @@ func (s3iam *S3IAMIntegration) AuthenticateJWT(ctx context.Context, r *http.Requ
 
 		// A token without a subject has no issuer-scoped principal; letting it
 		// through would make the client-supplied claims below stand in for one.
-		// The bare subject can be the name of a user or of another provider's account.
-		principal := sts.ComputeParentUser(identity.UserID, identity.Issuer)
-		if principal == "" {
+		if identity.UserID == "" {
 			return nil, s3err.ErrAccessDenied
 		}
 
@@ -149,19 +147,42 @@ func (s3iam *S3IAMIntegration) AuthenticateJWT(ctx context.Context, r *http.Requ
 			return nil, s3err.ErrAccessDenied
 		}
 
-		// What policies know of the identity is the same as in a session for this token.
-		claims := identity.Claims
+		// Create claims map and populate with standard claims and attributes
+		claims := make(map[string]interface{}, len(identity.Attributes)+5)
 
-		// Set critical claims explicitly, overwriting any from the token to ensure correctness.
-		claims["role"] = identity.RoleArn
-		owners, err := s3iam.iamManager.SessionOwners(ctx, nil, identity.RoleArn)
-		if err != nil {
-			glog.Errorf("OIDC bearer token: %v", err)
-			return nil, s3err.ErrInternalError
+		// Add all attributes from the identity to the claims
+		// This makes attributes like "preferred_username" available for policy substitution
+		for k, v := range identity.Attributes {
+			claims[k] = v
 		}
-		claims[s3_constants.SessionOwnersClaim] = owners
+
+		// Add standard OIDC fields to claims so they are available as variables
+		// This ensures ${jwt:email}, ${jwt:name}, etc. work as documented in the wiki
+		if identity.Email != "" {
+			claims["email"] = identity.Email
+		}
+		if identity.DisplayName != "" {
+			claims["name"] = identity.DisplayName
+		}
+		if len(identity.Groups) > 0 {
+			claims["groups"] = identity.Groups
+		}
+
+		// Set critical claims explicitly, overwriting any from attributes to ensure correctness.
+		claims["sub"] = identity.UserID
+		claims["role"] = identity.RoleArn
+		claims[s3_constants.SessionOwnersClaim] = s3iam.stsService.RoleARNs(identity.RoleArn)
 		claims["iss"] = identity.Issuer
 
+		// The bare sub collides across issuers; aws:userid carries the same
+		// (sub, iss) hash STS sessions already expose, so downstream ownership
+		// keys stay namespaced per identity provider. A claim the token itself
+		// supplies is always scrubbed, never adopted.
+		if parentUser := sts.ComputeParentUser(identity.UserID, identity.Issuer); parentUser != "" {
+			claims["aws:userid"] = parentUser
+		} else {
+			delete(claims, "aws:userid")
+		}
 		if issuers := s3iam.trustedOIDCIssuers(ctx); len(issuers) > 0 {
 			claims["seaweed:oidc-issuers"] = strings.Join(issuers, " ")
 		} else {
@@ -181,13 +202,13 @@ func (s3iam *S3IAMIntegration) AuthenticateJWT(ctx context.Context, r *http.Requ
 
 		// Return IAM identity for OIDC token
 		return &IAMIdentity{
-			Name:         principal,
+			Name:         identity.UserID,
 			Principal:    identity.RoleArn,
 			SessionToken: sessionToken,
 			Account: &Account{
 				DisplayName:  displayName,
 				EmailAddress: emailAddress,
-				Id:           principal,
+				Id:           identity.UserID,
 			},
 			Claims:        claims,
 			IdentityClaim: sts.ResolveIdentityClaim(claims),
@@ -228,15 +249,13 @@ func (s3iam *S3IAMIntegration) AuthorizeAction(ctx context.Context, identity *IA
 	// See https://github.com/seaweedfs/seaweedfs/issues/8969
 	resourceObjectKey := objectKey
 	if isBucketListingRequest(r, action) {
-		for key, value := range bucketListingConditions(r, objectKey) {
-			requestContext[key] = value
-		}
+		addBucketListingConditions(requestContext, r, objectKey)
 		resourceObjectKey = ""
 	}
 
 	// Build resource ARN for the S3 operation
 
-	policy_engine.AddIdentityClaims(requestContext, identity.Claims)
+	addIdentityClaims(requestContext, identity.Claims)
 
 	// Determine the specific S3 action based on the HTTP request details. The
 	// prefix promoted into objectKey is not part of the URL; resolve against
@@ -273,33 +292,34 @@ func (s3iam *S3IAMIntegration) AuthorizeAction(ctx context.Context, identity *IA
 	return s3err.ErrNone
 }
 
-// bucketListingConditions returns the condition keys AWS exposes for bucket
+// addBucketListingConditions adds the condition keys AWS exposes for bucket
 // listing requests. An omitted prefix is the empty prefix, matching AWS; an
 // omitted delimiter or max-keys stays absent so conditions on them fail closed.
-func bucketListingConditions(r *http.Request, objectKey string) map[string]string {
+func addBucketListingConditions(requestContext map[string]interface{}, r *http.Request, objectKey string) {
 	if r == nil || r.URL == nil {
-		return nil
+		return
 	}
 	query := r.URL.Query()
-	if bucket, _ := s3_constants.GetBucketAndObject(r); bucket == "" && strings.Trim(r.URL.Path, "/") == "" {
-		// ListBuckets asks whether each bucket can be listed. Its parameters are about names of buckets.
-		query = nil
-	}
 
-	conditions := map[string]string{"s3:prefix": query.Get("prefix")}
-	if conditions["s3:prefix"] == "" && objectKey != "/" {
-		conditions["s3:prefix"] = objectKey
+	listPrefix := query.Get("prefix")
+	if listPrefix != "" {
+		requestContext["s3:prefix"] = listPrefix
+	} else if objectKey != "" && objectKey != "/" {
+		requestContext["s3:prefix"] = objectKey
+	} else {
+		requestContext["s3:prefix"] = ""
 	}
 
 	if delimiter := query.Get("delimiter"); delimiter != "" {
-		conditions["s3:delimiter"] = delimiter
+		requestContext["s3:delimiter"] = delimiter
 	}
 
 	// Multipart listings use max-uploads, so max-keys cannot constrain them.
-	if maxKeys := query.Get("max-keys"); maxKeys != "" && !query.Has("uploads") {
-		conditions["s3:max-keys"] = maxKeys
+	if !query.Has("uploads") {
+		if maxKeys := query.Get("max-keys"); maxKeys != "" {
+			requestContext["s3:max-keys"] = maxKeys
+		}
 	}
-	return conditions
 }
 
 // ValidateTrustPolicyForPrincipal delegates to IAMManager to validate trust policy
@@ -367,6 +387,44 @@ func buildS3ResourceArn(bucket string, objectKey string) string {
 	objectKey = strings.TrimPrefix(objectKey, "/")
 
 	return "arn:aws:s3:::" + bucket + "/" + objectKey
+}
+
+// addIdentityClaims adds identity claims to requestContext for policy
+// variables and conditions, without overwriting request-derived keys.
+func addIdentityClaims(requestContext map[string]interface{}, claims map[string]interface{}) {
+	for k, v := range claims {
+		if _, exists := requestContext[k]; !exists && !requestOnlyConditionKey(k) {
+			requestContext[k] = v
+		}
+
+		// An unnamespaced claim (e.g. "email") is also reachable as ${jwt:email}.
+		if !strings.Contains(k, ":") {
+			jwtKey := "jwt:" + k
+			if _, exists := requestContext[jwtKey]; !exists {
+				requestContext[jwtKey] = v
+			}
+		}
+	}
+}
+
+// requestOnlyConditionKey reports whether only the request may set key, so an
+// identity claim of that name must not fill it in. Of the aws: keys, only the
+// principal and session ones come from the identity.
+func requestOnlyConditionKey(key string) bool {
+	lower := strings.ToLower(key)
+	for _, ns := range []string{"s3:", "s3vectors:", "s3tables:", "s3express:"} {
+		if strings.HasPrefix(lower, ns) {
+			return true
+		}
+	}
+	if !strings.HasPrefix(lower, "aws:") {
+		return false
+	}
+	switch lower {
+	case "aws:userid", "aws:username", "aws:federatedprovider", "aws:sourceidentity", "aws:tokenissuetime":
+		return false
+	}
+	return !strings.HasPrefix(lower, "aws:principal") && !strings.HasPrefix(lower, "aws:multifactorauth")
 }
 
 // extractRequestContext extracts request context for policy conditions
@@ -451,7 +509,8 @@ type OIDCIdentity struct {
 	Issuer      string
 	Email       string
 	DisplayName string
-	Claims      map[string]interface{}
+	Groups      []string
+	Attributes  map[string]string
 }
 
 // validateExternalOIDCToken validates an external OIDC token using the STS service's secure issuer-based lookup
@@ -514,7 +573,8 @@ func (s3iam *S3IAMIntegration) validateExternalOIDCToken(ctx context.Context, to
 		Issuer:      externalIdentity.Issuer,
 		Email:       externalIdentity.Email,
 		DisplayName: externalIdentity.DisplayName,
-		Claims:      sts.WebIdentityRequestContext(externalIdentity),
+		Groups:      externalIdentity.Groups,
+		Attributes:  externalIdentity.Attributes,
 	}, nil
 }
 

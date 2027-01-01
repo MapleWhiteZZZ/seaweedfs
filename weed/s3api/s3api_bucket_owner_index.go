@@ -2,7 +2,6 @@ package s3api
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"net/url"
 	"slices"
@@ -140,10 +139,7 @@ func (s3a *S3ApiServer) startBucketOwnerIndexBackfill() {
 // explicitly. Cost is proportional to the identity's own buckets, not to the
 // global bucket count.
 func (s3a *S3ApiServer) listBucketsFromOwnerIndex(r *http.Request, identity *Identity, grantedNames []string, prefix, startAfter string, maxBuckets int) ([]ListAllMyBucketsEntry, string, error) {
-	granted, err := s3a.resolveGrantedBuckets(r, identity, grantedNames, prefix, startAfter)
-	if err != nil {
-		return nil, "", err
-	}
+	granted := s3a.resolveGrantedBuckets(r, identity, grantedNames, prefix, startAfter)
 	var listOwned bucketPageLister
 	if identity.Name != "" {
 		ownerDir := s3a.bucketOwnerDir(identity.Name)
@@ -156,9 +152,8 @@ func (s3a *S3ApiServer) listBucketsFromOwnerIndex(r *http.Request, identity *Ide
 
 // resolveGrantedBuckets maps action-granted bucket names to listing entries,
 // dropping duplicates, names outside the requested page, buckets that no
-// longer exist, and names the identity cannot actually list. A bucket that
-// cannot be read is an error, not a bucket to leave out.
-func (s3a *S3ApiServer) resolveGrantedBuckets(r *http.Request, identity *Identity, names []string, prefix, startAfter string) (granted []ListAllMyBucketsEntry, err error) {
+// longer exist, and names the identity cannot actually list.
+func (s3a *S3ApiServer) resolveGrantedBuckets(r *http.Request, identity *Identity, names []string, prefix, startAfter string) (granted []ListAllMyBucketsEntry) {
 	slices.Sort(names)
 	names = slices.Compact(names)
 	for _, name := range names {
@@ -166,17 +161,13 @@ func (s3a *S3ApiServer) resolveGrantedBuckets(r *http.Request, identity *Identit
 			continue
 		}
 		config, errCode := s3a.getBucketConfig(name)
-		if errCode == s3err.ErrNoSuchBucket {
+		if errCode != s3err.ErrNone {
+			if errCode != s3err.ErrNoSuchBucket {
+				glog.V(1).Infof("owner index: resolve granted bucket %s: %v", name, errCode)
+			}
 			continue
 		}
-		if errCode != s3err.ErrNone {
-			return nil, fmt.Errorf("bucket %s cannot be read to list it", name)
-		}
-		visible, err := s3a.bucketVisibleToIdentity(r, name, config.IdentityId, identity)
-		if err != nil {
-			return nil, err
-		}
-		if !visible {
+		if !s3a.bucketVisibleToIdentity(r, name, config.IdentityId, identity) {
 			continue
 		}
 		granted = append(granted, ListAllMyBucketsEntry{
@@ -184,7 +175,7 @@ func (s3a *S3ApiServer) resolveGrantedBuckets(r *http.Request, identity *Identit
 			CreationDate: time.Unix(config.Crtime, 0).UTC(),
 		})
 	}
-	return granted, nil
+	return granted
 }
 
 type bucketPageLister func(startFrom string) (entries []*filer_pb.Entry, isLast bool, err error)

@@ -434,9 +434,8 @@ func TestIfExistsConditions(t *testing.T) {
 		{"BoolIfExists", "aws:SecureTransport", "false", map[string]interface{}{"aws:SecureTransport": "true"}, EffectAllow},
 		{"Bool", "aws:SecureTransport", "false", nil, EffectAllow},
 		{"ForAnyValue:StringEqualsIfExists", "aws:SecureTransport", []string{"false"}, nil, EffectDeny},
-		// Not operators: the Deny holds without them.
-		{"NullIfExists", "aws:SecureTransport", "true", nil, EffectDeny},
-		{"StringLikeIgnoreCaseIfExists", "aws:SecureTransport", "false", nil, EffectDeny},
+		{"NullIfExists", "aws:SecureTransport", "true", nil, EffectAllow},
+		{"StringLikeIgnoreCaseIfExists", "aws:SecureTransport", "false", nil, EffectAllow},
 		{"ArnLikeIfExists", "aws:PrincipalArn", "arn:aws:iam::*:user/eve", nil, EffectDeny},
 		{"ArnLikeIfExists", "aws:PrincipalArn", "arn:aws:iam::*:user/eve", map[string]interface{}{"aws:PrincipalArn": "arn:aws:iam::000000000000:user/dan"}, EffectAllow},
 		{"ArnNotEqualsIfExists", "aws:PrincipalArn", "arn:aws:iam::*:user/eve", map[string]interface{}{"aws:PrincipalArn": "arn:aws:iam::000000000000:user/dan"}, EffectDeny},

@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"maps"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -128,7 +127,6 @@ func (t *TokenGenerator) ValidateJWTWithClaims(tokenString string) (*STSSessionC
 
 	// 3. Ensure RequestContext contains all claims for policy evaluation
 	// This preserves custom claims (like jwt:preferred_username) that are not in the struct
-	claims.issuedContext = maps.Clone(claims.RequestContext)
 	if claims.RequestContext == nil {
 		claims.RequestContext = make(map[string]interface{})
 	}

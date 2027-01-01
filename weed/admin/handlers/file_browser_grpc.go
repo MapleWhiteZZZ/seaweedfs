@@ -184,7 +184,7 @@ func (h *FileBrowserHandlers) uploadFileGrpc(ctx context.Context, filePath strin
 		Digest:     conf.Digest,
 		Cipher:     conf.Cipher,
 		LookupJwtFunc: func(lookupCtx context.Context, fileId string) security.EncodedJwt {
-			return operation.LookupJwt(lookupCtx, h.adminServer.GetMasterClient().GetMaster(lookupCtx), h.adminServer.GetGrpcDialOption(), fileId, false)
+			return operation.LookupJwt(lookupCtx, h.adminServer.GetMasterClient().GetMaster(lookupCtx), h.adminServer.GetGrpcDialOption(), fileId)
 		},
 	})
 	if err != nil {

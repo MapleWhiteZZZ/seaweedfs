@@ -18,6 +18,7 @@ import (
 	"net/textproto"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -616,9 +617,10 @@ func TestBatchDeleteCancelsAWriteInItsFsyncWindow(t *testing.T) {
 				deleted <- err
 			}()
 			// the delete waits behind the held write's sync lock
-			waitForGoroutine(t, func(stacks []byte) bool {
-				return bytes.Contains(stacks, []byte("(*Volume).syncDelete"))
-			})
+			require.Eventually(t, func() bool {
+				buf := make([]byte, 1<<20)
+				return bytes.Contains(buf[:runtime.Stack(buf, true)], []byte("(*Volume).syncDelete"))
+			}, 10*time.Second, time.Millisecond)
 			release()
 			require.NoError(t, <-deleted)
 			err := <-written

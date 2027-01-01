@@ -5,7 +5,6 @@ import (
 	"path"
 	"slices"
 	"sort"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,7 +14,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
-	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	statsCollect "github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -65,7 +63,7 @@ const (
 type syncJobPaths struct {
 	path     util.FullPath
 	newPath  util.FullPath // empty for non-renames
-	links    []string      // the hard links or remote keys it writes or deletes
+	links    []string      // the hard links it writes or deletes
 	kind     jobKind
 	dataSize int64
 }
@@ -129,8 +127,6 @@ type MetadataProcessor struct {
 	// activeLinks counts active jobs of each hard-linked file: its names share
 	// the content, so their events apply in log order.
 	activeLinks map[string]int
-	// linksOf returns the links of an event: eventLinks, or writeBackLinks.
-	linksOf func(resp *filer_pb.SubscribeMetadataResponse) []string
 
 	// tsHeap is a min-heap of active job timestamps with lazy deletion,
 	// used for O(log n) amortized watermark tracking.
@@ -186,14 +182,6 @@ type MetadataProcessor struct {
 	metrics *syncStreamMetrics
 }
 
-// newWriteBackProcessor is NewMetadataProcessor for the daemons that write a
-// mount back to its remote.
-func newWriteBackProcessor(fn pb.ProcessMetadataFunc, offsetTsNs int64) *MetadataProcessor {
-	t := NewMetadataProcessor(fn, 128, offsetTsNs)
-	t.linksOf = writeBackLinks
-	return t
-}
-
 func NewMetadataProcessor(fn pb.ProcessMetadataFunc, concurrency int, offsetTsNs int64) *MetadataProcessor {
 	// With a limit of 0, the first event would wait forever for a free slot.
 	if concurrency < 1 || concurrency > 1024 {
@@ -209,7 +197,6 @@ func NewMetadataProcessor(fn pb.ProcessMetadataFunc, concurrency int, offsetTsNs
 		activeNonBarrierDirPaths: make(map[util.FullPath]int),
 		descendantCount:          make(map[util.FullPath]int),
 		activeLinks:              make(map[string]int),
-		linksOf:                  eventLinks,
 		failedTs:                 make(map[failedEventKey]struct{}),
 		resubscribeCh:            make(chan struct{}),
 	}
@@ -397,7 +384,7 @@ func (t *MetadataProcessor) conflictsWith(resp *filer_pb.SubscribeMetadataRespon
 	if newPath != "" && t.pathConflicts(newPath, kind) {
 		return true
 	}
-	for _, link := range t.linksOf(resp) {
+	for _, link := range eventLinks(resp) {
 		if t.activeLinks[link] > 0 {
 			return true
 		}
@@ -469,7 +456,7 @@ func (t *MetadataProcessor) AddSyncJob(resp *filer_pb.SubscribeMetadataResponse)
 		t.metrics.receivedBytes.Add(float64(dataSize))
 	}
 
-	jobPaths := &syncJobPaths{path: p, newPath: newPath, links: t.linksOf(resp), kind: kind, dataSize: dataSize}
+	jobPaths := &syncJobPaths{path: p, newPath: newPath, links: eventLinks(resp), kind: kind, dataSize: dataSize}
 
 	t.activeJobCount++
 	t.activeJobTs[resp.TsNs]++
@@ -699,33 +686,6 @@ func eventLinks(resp *filer_pb.SubscribeMetadataResponse) (links []string) {
 			links = append(links, link)
 		}
 	}
-	return links
-}
-
-// writeBackLinks adds the object keys an event can write: every version of a key
-// goes to one remote object, so their events apply in log order. A directory entry
-// can hold the null version of "dir" and of "dir/".
-func writeBackLinks(resp *filer_pb.SubscribeMetadataResponse) []string {
-	links := eventLinks(resp)
-	addKeys := func(dir string, entry *filer_pb.Entry) {
-		if entry == nil {
-			return
-		}
-		key := string(util.NewFullPath(dir, entry.Name))
-		keys := []string{key}
-		if entry.IsDirectory {
-			keys = append(keys, key+"/")
-		} else if versionOf, isVersion := strings.CutSuffix(dir, s3_constants.VersionsFolder); isVersion {
-			keys = append(keys, versionOf)
-		}
-		for _, key := range keys {
-			if !slices.Contains(links, key) {
-				links = append(links, key)
-			}
-		}
-	}
-	addKeys(resp.Directory, resp.EventNotification.OldEntry)
-	addKeys(filer_pb.MetadataEventTargetDirectory(resp), resp.EventNotification.NewEntry)
 	return links
 }
 

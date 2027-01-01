@@ -97,8 +97,9 @@ func TestPutPolicyRejectsNullAllowCondition(t *testing.T) {
 }
 
 // A keyless operator stored before write-time checks made its Allow grant
-// everyone; it is now unusable, so a non-owner is turned away. A bucket the
-// caller may not read is hidden, so the refusal is NoSuchBucket.
+// everyone; it is now unusable, so a non-owner is turned away. GetTableBucket
+// hides a bucket the caller may not read, so the refusal is NoSuchBucket,
+// while GetTableBucketPolicy answers AccessDenied.
 func TestStoredKeylessAllowDoesNotGrant(t *testing.T) {
 	keylessAllow := `{"Statement":[{"Effect":"Allow","Principal":"*","Action":"s3tables:*","Resource":"*","Condition":{"StringEquals":{}}}]}`
 	fs, m := startConditionManager(t, keylessAllow)
@@ -109,7 +110,7 @@ func TestStoredKeylessAllowDoesNotGrant(t *testing.T) {
 	}, "reader"), ErrCodeNoSuchBucket)
 	requireS3TablesError(t, runPolicyOp(t, m, fs, "GetTableBucketPolicy", &GetTableBucketPolicyRequest{
 		TableBucketARN: bucketARN,
-	}, "reader"), ErrCodeNoSuchBucket)
+	}, "reader"), ErrCodeAccessDenied)
 	require.NoError(t, runPolicyOp(t, m, fs, "GetTableBucket", &GetTableBucketRequest{
 		TableBucketARN: bucketARN,
 	}, DefaultAccountID), "the owner keeps access")

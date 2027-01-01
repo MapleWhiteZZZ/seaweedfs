@@ -44,7 +44,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	weed_iam "github.com/seaweedfs/seaweedfs/weed/iam"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
-	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
 
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
@@ -57,9 +56,6 @@ func (iam *IdentityAccessManagement) reqSignatureV4Verify(r *http.Request) (*Ide
 	identity, _, _, authInfo, errCode := iam.verifyV4Signature(r, false)
 	if errCode != s3err.ErrNone {
 		return identity, errCode
-	}
-	if signedHash, _ := decodeContentSha256(authInfo.HashedPayload); signedHash == nil {
-		s3_constants.RecordUnsignedBody(r.Context())
 	}
 	return identity, bindSignedPayload(r, authInfo.HashedPayload)
 }
@@ -352,14 +348,6 @@ func (iam *IdentityAccessManagement) verifyV4Signature(r *http.Request, shouldCh
 		return nil, nil, "", nil, errCode
 	}
 
-	// 5b. Clients send this one to every catalog, so it is ignored unless signed, not refused.
-	if _, sent := r.Header[s3_constants.IcebergAccessDelegation]; sent && !slices.ContainsFunc(authInfo.SignedHeaders, func(name string) bool {
-		return http.CanonicalHeaderKey(name) == s3_constants.IcebergAccessDelegation
-	}) {
-		glog.V(2).Infof("%s %s: ignore %s, which is not in SignedHeaders", r.Method, r.URL.Path, s3_constants.IcebergAccessDelegation)
-		r.Header.Del(s3_constants.IcebergAccessDelegation)
-	}
-
 	// 6. Get the query string for the canonical request
 	queryStr := getCanonicalQueryString(r, authInfo.IsPresigned)
 
@@ -530,32 +518,11 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 	// session at its next request instead of at its expiry. Sessions minted
 	// before the binding existed carry only the audit field and stay unbound.
 	if sessionInfo.IdentityProvider == icebergVendedCredentialsProvider && sessionInfo.BoundAccessKeyId != "" {
-		if errCode := iam.sessionKeyLive(sessionInfo.ExternalUserId, sessionInfo.BoundAccessKeyId, sessionInfo.BoundAccessKeyFingerprint); errCode != s3err.ErrNone {
+		if errCode := iam.vendedSessionKeyLive(sessionInfo.ExternalUserId, sessionInfo.BoundAccessKeyId, sessionInfo.BoundAccessKeyFingerprint); errCode != s3err.ErrNone {
 			glog.V(2).Infof("vended STS session %s: identity %q or the access key it was vended for is gone, disabled or inactive",
 				sessionInfo.SessionId, sessionInfo.ExternalUserId)
 			return nil, nil, errCode
 		}
-	}
-
-	// A federation token, or a session a user assumed for itself, has the user
-	// where others have a role. It has the rights the user has now, and ends
-	// with the user or the key it was requested with.
-	policyNames, userIsAdmin := sessionInfo.Policies, false
-	owner := utils.ExtractUserNameFromPrincipal(sessionInfo.RoleArn)
-	if owner != "" {
-		user := iam.lookupByIdentityName(owner)
-		if user == nil || user.Disabled {
-			glog.V(2).Infof("STS session %s: user %q is gone or disabled", sessionInfo.SessionId, owner)
-			return nil, nil, s3err.ErrInvalidAccessKeyID
-		}
-		// Sessions issued by earlier versions do not name their key.
-		if sessionInfo.BoundAccessKeyId != "" {
-			if errCode := iam.sessionKeyLive(owner, sessionInfo.BoundAccessKeyId, sessionInfo.BoundAccessKeyFingerprint); errCode != s3err.ErrNone {
-				glog.V(2).Infof("STS session %s: the access key of user %q it was requested with is gone or inactive", sessionInfo.SessionId, owner)
-				return nil, nil, errCode
-			}
-		}
-		policyNames, userIsAdmin = iam.attachedPolicyNames(user), user.isAdmin()
 	}
 
 	// Validate required credential fields
@@ -589,20 +556,8 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 	// Token attributes reach the request context; only the bearer path asserts trusted issuers.
 	delete(claims, "seaweed:oidc-issuers")
 	delete(claims, s3_constants.SessionOwnersClaim)
-	if owner != "" {
-		delete(claims, "is_admin")
-		// A federation token has the policies of an admin only.
-		if userIsAdmin && utils.ExtractRoleNameFromPrincipal(sessionInfo.Principal) != "" {
-			claims["is_admin"] = true
-		}
-	}
-	if integration, ok := iam.iamIntegration.(*S3IAMIntegration); ok && integration.iamManager != nil {
-		owners, err := integration.iamManager.SessionOwners(ctx, sessionInfo, sessionInfo.Principal)
-		if err != nil {
-			glog.Errorf("STS session %s: %v", sessionInfo.SessionId, err)
-			return nil, nil, s3err.ErrInternalError
-		}
-		claims[s3_constants.SessionOwnersClaim] = owners
+	if integration, ok := iam.iamIntegration.(*S3IAMIntegration); ok {
+		claims[s3_constants.SessionOwnersClaim] = integration.stsService.SessionOwners(sessionInfo)
 	}
 	// The session's user is the one it was issued to, never a claim the
 	// identity provider forwarded.
@@ -615,14 +570,6 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 		claims["aws:userid"] = sessionInfo.ParentUser
 	} else {
 		delete(claims, "aws:userid")
-	}
-	// A federation token, or a session a user assumed for itself, has the user
-	// where others have a role. It has the tags the user has now.
-	// The ARN of a user without a name ends in :user/.
-	if userName := utils.ExtractUserNameFromPrincipal(sessionInfo.RoleArn); userName != "" || strings.HasSuffix(sessionInfo.RoleArn, ":user/") {
-		if user := iam.lookupByIdentityName(userName); user != nil {
-			maps.Copy(claims, principalTags(user.Claims))
-		}
 	}
 
 	// Key the principal on the OIDC subject so a session resolves to the same
@@ -637,8 +584,8 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 		Account:      &Account{Id: principal, DisplayName: sessionInfo.SessionName, EmailAddress: principal + "@seaweedfs.local"},
 		Credentials:  []*Credential{cred},
 		PrincipalArn: sessionInfo.Principal,
-		PolicyNames:  policyNames, // Populate PolicyNames for IAM authorization
-		Claims:       claims,      // Populate Claims for policy variable substitution
+		PolicyNames:  sessionInfo.Policies, // Populate PolicyNames for IAM authorization
+		Claims:       claims,               // Populate Claims for policy variable substitution
 	}
 	// ParentUser is set only for OIDC-federated sessions (see
 	// AssumeRoleWithWebIdentity), so it gates the audit identity claim: without
@@ -654,13 +601,13 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 	return identity, cred, s3err.ErrNone
 }
 
-// sessionKeyLive answers ErrNone while owner is a known, enabled
+// vendedSessionKeyLive answers ErrNone while owner is a known, enabled
 // identity holding accessKey as an active, unexpired credential, and
 // ErrInvalidAccessKeyID (as for an unknown key) otherwise. A fingerprint set
 // at mint time must still match, so a key re-created under the same id does
 // not revive sessions the deleted original had carried. One map lookup under
 // the read lock.
-func (iam *IdentityAccessManagement) sessionKeyLive(owner, accessKey, fingerprint string) s3err.ErrorCode {
+func (iam *IdentityAccessManagement) vendedSessionKeyLive(owner, accessKey, fingerprint string) s3err.ErrorCode {
 	if owner == "" || accessKey == "" {
 		return s3err.ErrInvalidAccessKeyID
 	}

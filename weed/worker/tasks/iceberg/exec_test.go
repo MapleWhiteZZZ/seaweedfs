@@ -3126,8 +3126,7 @@ func populateTableWithDeleteFilesAndSortOrder(
 	// Write data files
 	var dataManifestEntries []iceberg.ManifestEntry
 	for _, df := range dataFiles {
-		filerPath := path.Join(dataDir, df.Name)
-		data := writeTestParquetFile(t, fs, path.Dir(filerPath), path.Base(filerPath), df.Rows)
+		data := writeTestParquetFile(t, fs, dataDir, df.Name, df.Rows)
 		dfb, err := iceberg.NewDataFileBuilder(spec, iceberg.EntryContentData, setup.fileRef("data", df.Name), iceberg.ParquetFile, map[int]any{}, nil, nil, int64(len(df.Rows)), int64(len(data)))
 		if err != nil {
 			t.Fatalf("build data file %s: %v", df.Name, err)
@@ -3177,9 +3176,8 @@ func populateTableWithDeleteFilesAndSortOrder(
 			if err := w.Close(); err != nil {
 				t.Fatalf("close pos delete: %v", err)
 			}
-			filerPath := path.Join(dataDir, pdf.Name)
-			fs.putEntry(path.Dir(filerPath), path.Base(filerPath), &filer_pb.Entry{
-				Name: path.Base(filerPath), Content: buf.Bytes(),
+			fs.putEntry(dataDir, pdf.Name, &filer_pb.Entry{
+				Name: pdf.Name, Content: buf.Bytes(),
 				Attributes: &filer_pb.FuseAttributes{Mtime: time.Now().Unix(), FileSize: uint64(buf.Len())},
 			})
 			dfb, err := iceberg.NewDataFileBuilder(spec, iceberg.EntryContentPosDeletes, setup.fileRef("data", pdf.Name), iceberg.ParquetFile, map[int]any{}, nil, nil, int64(len(pdf.Rows)), int64(buf.Len()))
@@ -3218,9 +3216,8 @@ func populateTableWithDeleteFilesAndSortOrder(
 			if err := w.Close(); err != nil {
 				t.Fatalf("close eq delete: %v", err)
 			}
-			filerPath := path.Join(dataDir, edf.Name)
-			fs.putEntry(path.Dir(filerPath), path.Base(filerPath), &filer_pb.Entry{
-				Name: path.Base(filerPath), Content: buf.Bytes(),
+			fs.putEntry(dataDir, edf.Name, &filer_pb.Entry{
+				Name: edf.Name, Content: buf.Bytes(),
 				Attributes: &filer_pb.FuseAttributes{Mtime: time.Now().Unix(), FileSize: uint64(buf.Len())},
 			})
 			dfb, err := iceberg.NewDataFileBuilder(spec, iceberg.EntryContentEqDeletes, setup.fileRef("data", edf.Name), iceberg.ParquetFile, map[int]any{}, nil, nil, int64(len(edf.Rows)), int64(buf.Len()))

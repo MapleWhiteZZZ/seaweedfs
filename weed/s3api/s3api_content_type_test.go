@@ -204,12 +204,8 @@ func TestRenameKeepsContentType(t *testing.T) {
 				}
 				entry, err := s3a.getEntry("/buckets/b", tc.from)
 				require.NoError(t, err)
-				var stored *filer_pb.Entry
-				if tc.nested {
-					stored = cloneProtoEntry(entry)
-				}
 				require.Equal(t, s3err.ErrNone, s3a.stampRenameSource("b", tc.from, tc.to, entry, token, tc.from, tc.nested))
-				require.Equal(t, s3err.ErrNone, s3a.renameObjectEntry(t.Context(), "b", tc.from, tc.to, entry, stored))
+				require.Equal(t, s3err.ErrNone, s3a.renameObjectEntry(t.Context(), "b", tc.from, tc.to, entry, tc.nested))
 
 				renamed := filer.entries["/buckets/b/"+tc.to]
 				if renamed.Attributes.Mime == octetStream {

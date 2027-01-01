@@ -27,8 +27,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util/request_id"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -228,27 +226,32 @@ func (iama *IamS3ApiConfigure) PutS3ApiConfigurationToFiler(s3cfg *iam_pb.S3ApiC
 // file fallback lets deployments that wrote policies before this change still
 // see them until the next PutPolicies migrates them into the store.
 func (iama *IamS3ApiConfigure) GetPolicies(policies *Policies) (err error) {
+	ctx := context.Background()
+
 	if policies.Policies == nil {
 		policies.Policies = make(map[string]policy_engine.PolicyDocument)
 	}
 
 	if iama.credentialManager != nil {
-		stored, err := iama.loadStoredPolicies(context.Background())
-		if err != nil {
-			return err
+		managed, mErr := iama.credentialManager.GetPolicies(ctx)
+		if mErr != nil {
+			return fmt.Errorf("load managed policies from credential store: %w", mErr)
 		}
-		for name, doc := range stored.Policies {
+		for name, doc := range managed {
 			policies.Policies[name] = doc
 		}
-		mergeInline(&policies.InlinePolicies, stored.InlinePolicies)
-		mergeInline(&policies.GroupInlinePolicies, stored.GroupInlinePolicies)
-		policies.stored = stored
 
-		// filer_etc has read the legacy file itself. Read again, it may have a policy that
-		// another server has stored since, which PutPolicies would take for a new one.
-		if iama.credentialManager.GetStoreName() == string(credential.StoreTypeFilerEtc) {
-			return nil
+		inline, iErr := iama.credentialManager.LoadAllInlinePolicies(ctx)
+		if iErr != nil {
+			return fmt.Errorf("load user inline policies from credential store: %w", iErr)
 		}
+		mergeInline(&policies.InlinePolicies, inline)
+
+		groupInline, gErr := iama.credentialManager.LoadAllGroupInlinePolicies(ctx)
+		if gErr != nil {
+			return fmt.Errorf("load group inline policies from credential store: %w", gErr)
+		}
+		mergeInline(&policies.GroupInlinePolicies, groupInline)
 	}
 
 	// Legacy /etc/iam/policies.json fallback. Credential store wins on
@@ -278,31 +281,14 @@ func (iama *IamS3ApiConfigure) GetPolicies(policies *Policies) (err error) {
 	return nil
 }
 
-// loadStoredPolicies returns what the credential store has.
-func (iama *IamS3ApiConfigure) loadStoredPolicies(ctx context.Context) (stored *Policies, err error) {
-	stored = &Policies{}
-	if stored.Policies, err = iama.credentialManager.GetPolicies(ctx); err != nil {
-		return nil, fmt.Errorf("load managed policies from credential store: %w", err)
-	}
-	if stored.InlinePolicies, err = iama.credentialManager.LoadAllInlinePolicies(ctx); err != nil {
-		return nil, fmt.Errorf("load user inline policies from credential store: %w", err)
-	}
-	if stored.GroupInlinePolicies, err = iama.credentialManager.LoadAllGroupInlinePolicies(ctx); err != nil {
-		return nil, fmt.Errorf("load group inline policies from credential store: %w", err)
-	}
-	return stored, nil
-}
-
 // PutPolicies persists managed, user-inline, and group-inline policies through
-// the credential store as deltas relative to what GetPolicies read from it, so
-// that the policies that another server has changed since stay as they are.
-// Policies that were not read before replace its current contents. When the
+// the credential store as deltas relative to its current contents. When the
 // credential store is something other than filer_etc (postgres, grpc, memory),
 // the legacy /etc/iam/policies.json bundle is cleared after a successful write
 // so that data merged in by the GetPolicies fallback during migration cannot
 // resurface — otherwise a later DeletePolicy would be undone by the next read.
 // For filer_etc the bundle is left alone because filer_etc owns it as its own
-// inline-policy backing store (see filer_etc.updateLegacyPoliciesCollection).
+// inline-policy backing store (see filer_etc.saveLegacyPoliciesCollection).
 // With no credential manager available (a test path), everything is written
 // back to the bundle, preserving the pre-refactor behavior.
 func (iama *IamS3ApiConfigure) PutPolicies(policies *Policies) (err error) {
@@ -317,27 +303,15 @@ func (iama *IamS3ApiConfigure) PutPolicies(policies *Policies) (err error) {
 		return iama.writeLegacyPolicies(ctx, &legacy)
 	}
 
-	stored := policies.stored
-	if stored == nil {
-		if stored, err = iama.loadStoredPolicies(ctx); err != nil {
-			return err
-		}
-	}
-
-	// Documents from before that the store cannot keep stay in the bundle; a
-	// request that brings one is refused by its handler.
-	unkept := Policies{Policies: map[string]policy_engine.PolicyDocument{}}
-
 	// Managed delta.
-	currentManaged := stored.Policies
+	currentManaged, gErr := iama.credentialManager.GetPolicies(ctx)
+	if gErr != nil {
+		return fmt.Errorf("read managed policies from credential store: %w", gErr)
+	}
 	for name, doc := range policies.Policies {
 		existing, found := currentManaged[name]
 		if !found {
 			if cErr := iama.credentialManager.CreatePolicy(ctx, name, doc); cErr != nil {
-				if status.Code(cErr) == codes.InvalidArgument && !acceptable(doc) {
-					unkept.Policies[name] = doc
-					continue
-				}
 				return fmt.Errorf("create policy %s in credential store: %w", name, cErr)
 			}
 			continue
@@ -356,8 +330,15 @@ func (iama *IamS3ApiConfigure) PutPolicies(policies *Policies) (err error) {
 		}
 	}
 
+	// Documents from before that the store cannot keep stay in the bundle; a
+	// request that brings one is refused by its handler.
+	var unkept Policies
+
 	// User-inline delta.
-	currentInline := stored.InlinePolicies
+	currentInline, iErr := iama.credentialManager.LoadAllInlinePolicies(ctx)
+	if iErr != nil {
+		return fmt.Errorf("read user inline policies from credential store: %w", iErr)
+	}
 	for user, desired := range policies.InlinePolicies {
 		existing := currentInline[user]
 		for name, doc := range desired {
@@ -385,7 +366,10 @@ func (iama *IamS3ApiConfigure) PutPolicies(policies *Policies) (err error) {
 	}
 
 	// Group-inline delta.
-	currentGroupInline := stored.GroupInlinePolicies
+	currentGroupInline, ggErr := iama.credentialManager.LoadAllGroupInlinePolicies(ctx)
+	if ggErr != nil {
+		return fmt.Errorf("read group inline policies from credential store: %w", ggErr)
+	}
 	for group, desired := range policies.GroupInlinePolicies {
 		existing := currentGroupInline[group]
 		for name, doc := range desired {
@@ -420,17 +404,6 @@ func (iama *IamS3ApiConfigure) PutPolicies(policies *Policies) (err error) {
 		return nil
 	}
 	return iama.writeLegacyPolicies(ctx, &unkept)
-}
-
-// acceptable reports whether a request could bring this policy.
-func acceptable(doc policy_engine.PolicyDocument) bool {
-	content, err := json.Marshal(doc)
-	if err != nil {
-		return false
-	}
-	text := string(content)
-	_, err = GetPolicyDocument(&text)
-	return err == nil
 }
 
 // writeLegacyPolicies serializes the given Policies struct to the legacy

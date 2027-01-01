@@ -44,10 +44,15 @@ func (store *PostgresStore) initialize(createTable, upsertQuery string, enableUp
 
 	store.SupportBucketTable = false
 	createTable = ResolveCreateTableQuery(createTable)
+	if !enableUpsert {
+		upsertQuery = ""
+	} else if upsertQuery == "" {
+		upsertQuery = DefaultUpsertQuery
+	}
 	gen := &SqlGenPostgres{
 		CreateTableSqlTemplate: createTable,
 		DropTableSqlTemplate:   `drop table if exists "%s"`,
-		UpsertQueryTemplate:    ResolveUpsertQuery(upsertQuery, enableUpsert),
+		UpsertQueryTemplate:    upsertQuery,
 	}
 	store.SqlGenerator = gen
 	RefuseConflictsOnRequest(&store.AbstractSqlStore)

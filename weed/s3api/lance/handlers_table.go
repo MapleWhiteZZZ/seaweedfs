@@ -134,20 +134,21 @@ func (s *Server) handleDeclareTable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	location, created, err := s.createTable(r, bucket, ns, name, location)
+	_, lookupErr := s.loadLanceTableInternal(r, bucket, ns, name)
+	location, err = s.createTable(r, bucket, ns, name, location)
 	if err != nil {
 		writeStorageError(w, r, err)
 		return
 	}
-	mayRead, mayWrite := s.dataAccess(r, wantsCredentials(r, req.VendCredentials), bucket, ns, name, location)
 	// A declare that creates the table may write it: a Lance commit is a direct
 	// S3 write that never revisits the catalog, so the create authorization is
-	// the write evidence. One that only finds the table answers like describe.
+	// the write evidence. One that only finds the table answers like describe,
+	// including a table the caller cannot read, which CreateTable still returns.
 	var writable bool
-	if created {
+	if isNotFound(lookupErr) {
 		writable = s.mayWriteNamespace(r, bucket, ns)
 	} else {
-		writable = s.mayUpdateTable(r, bucket, ns, name, location)
+		writable = s.mayUpdateTable(r, bucket, ns, name)
 	}
 	if writable {
 		if err := s.writeMarker(r, location, reservedMarker); err != nil {
@@ -162,7 +163,7 @@ func (s *Server) handleDeclareTable(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	options, err := s.storageOptions(r, bucket, location, mayRead, func() bool { return mayWrite && writable })
+	options, err := s.storageOptions(r, bucket, location, wants(r, "vend_credentials", req.VendCredentials), func() bool { return writable })
 	if err != nil {
 		// The table is declared by now, so answer for it without credentials.
 		glog.Warningf("lance: failed to vend credentials for %s: %v", location, err)
@@ -217,8 +218,7 @@ func (s *Server) describeTable(r *http.Request, parts []string, internal bool) (
 	if deregistered {
 		return "", nil, &s3tables.S3TablesError{Type: s3tables.ErrCodeNoSuchTable, Message: "table is deregistered"}
 	}
-	mayRead, mayWrite := s.dataAccess(r, !internal, bucket, ns, name, location)
-	options, err := s.storageOptions(r, bucket, location, mayRead, func() bool { return mayWrite && s.mayUpdateTable(r, bucket, ns, name, location) })
+	options, err := s.storageOptions(r, bucket, location, !internal, func() bool { return s.mayUpdateTable(r, bucket, ns, name) })
 	return location, options, err
 }
 
@@ -267,9 +267,8 @@ func (s *Server) handleDescribeTable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	mayRead, mayWrite := s.dataAccess(r, wantsCredentials(r, req.VendCredentials), bucket, ns, name, location)
-	options, err := s.storageOptions(r, bucket, location, mayRead, func() bool {
-		return mayWrite && s.mayUpdateTable(r, bucket, ns, name, location)
+	options, err := s.storageOptions(r, bucket, location, wants(r, "vend_credentials", req.VendCredentials), func() bool {
+		return s.mayUpdateTable(r, bucket, ns, name)
 	})
 	if err != nil {
 		writeError(w, r, http.StatusInternalServerError, codeInternal, err.Error())
@@ -400,7 +399,7 @@ func (s *Server) handleRegisterTable(w http.ResponseWriter, r *http.Request) {
 			writeStorageError(w, r, err)
 			return
 		}
-		if err := s.authorizeUpdateTable(r, bucket, ns, name, existing.location); err != nil {
+		if err := s.authorizeUpdateTable(r, bucket, ns, name); err != nil {
 			writeStorageError(w, r, err)
 			return
 		}
@@ -441,7 +440,7 @@ func (s *Server) handleRegisterTable(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		if location, _, err = s.createTable(r, bucket, ns, name, location); err != nil {
+		if location, err = s.createTable(r, bucket, ns, name, location); err != nil {
 			writeStorageError(w, r, err)
 			return
 		}
@@ -452,7 +451,7 @@ func (s *Server) handleRegisterTable(w http.ResponseWriter, r *http.Request) {
 			glog.V(1).Infof("lance: could not check %s for %s: %v", deregisteredMarker, location, stateErr)
 		}
 		if deregistered {
-			if err := s.authorizeUpdateTable(r, bucket, ns, name, location); err != nil {
+			if err := s.authorizeUpdateTable(r, bucket, ns, name); err != nil {
 				writeStorageError(w, r, err)
 				return
 			}
@@ -505,7 +504,7 @@ func (s *Server) handleDeregisterTable(w http.ResponseWriter, r *http.Request) {
 		writeStorageError(w, r, err)
 		return
 	}
-	if err := s.authorizeUpdateTable(r, bucket, ns, name, table.location); err != nil {
+	if err := s.authorizeUpdateTable(r, bucket, ns, name); err != nil {
 		writeStorageError(w, r, err)
 		return
 	}
@@ -672,10 +671,9 @@ func (s *Server) loadLanceTableVia(r *http.Request, exec func(*http.Request, str
 	return &lanceTable{location: location, versionToken: resp.VersionToken}, nil
 }
 
-// createTable returns the location the catalog holds for the table, and whether
-// this call created it. When the name already exists that is its own location,
-// not the one asked for.
-func (s *Server) createTable(r *http.Request, bucket string, ns []string, name, location string) (string, bool, error) {
+// createTable returns the location the catalog holds for the table. When the
+// name already exists that is its own location, not the one asked for.
+func (s *Server) createTable(r *http.Request, bucket string, ns []string, name, location string) (string, error) {
 	req := &s3tables.CreateTableRequest{
 		TableBucketARN: bucketARN(bucket),
 		Namespace:      ns,
@@ -688,12 +686,12 @@ func (s *Server) createTable(r *http.Request, bucket string, ns []string, name, 
 	r = r.WithContext(s3tables.WithCatalogAssignedLocation(r.Context()))
 	var resp s3tables.CreateTableResponse
 	if err := s.execute(r, "CreateTable", req, &resp); err != nil {
-		return "", false, err
+		return "", err
 	}
 	if resp.MetadataLocation == "" {
-		return tableLocation(bucket, ns, name), resp.Created, nil
+		return tableLocation(bucket, ns, name), nil
 	}
-	return resp.MetadataLocation, resp.Created, nil
+	return resp.MetadataLocation, nil
 }
 
 // repointTable moves an existing entry to another dataset location without

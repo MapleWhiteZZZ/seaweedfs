@@ -29,11 +29,6 @@ pub struct FileIdClaims {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fid: Option<String>,
 
-    /// Allows storing `fid` as a chunk manifest. The volume server reads and
-    /// deletes the file ids a manifest lists on its own authority.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub cm: bool,
-
     /// Expiration time (Unix timestamp), possibly fractional.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exp: Option<serde_json::Number>,
@@ -63,25 +58,6 @@ pub fn gen_jwt(
     expires_after_sec: i64,
     file_id: &str,
 ) -> Result<String, JwtError> {
-    sign_file_id_claims(signing_key, expires_after_sec, file_id, false)
-}
-
-/// Generate a JWT for storing `file_id` as a chunk manifest. Mirrors Go's
-/// `security.GenJwtForChunkManifest`.
-pub fn gen_chunk_manifest_jwt(
-    signing_key: &SigningKey,
-    expires_after_sec: i64,
-    file_id: &str,
-) -> Result<String, JwtError> {
-    sign_file_id_claims(signing_key, expires_after_sec, file_id, true)
-}
-
-fn sign_file_id_claims(
-    signing_key: &SigningKey,
-    expires_after_sec: i64,
-    file_id: &str,
-    cm: bool,
-) -> Result<String, JwtError> {
     if signing_key.is_empty() {
         return Err(JwtError::NoSigningKey);
     }
@@ -93,7 +69,6 @@ fn sign_file_id_claims(
 
     let claims = FileIdClaims {
         fid: Some(file_id.to_string()),
-        cm,
         exp: if expires_after_sec > 0 {
             Some((now + expires_after_sec as u64).into())
         } else {
@@ -429,18 +404,17 @@ impl Guard {
         Ok(())
     }
 
-    /// Check JWT and validate the file ID claim matches. Returns whether the
-    /// JWT also allows storing the file as a chunk manifest.
+    /// Check JWT and validate the file ID claim matches.
     pub fn check_jwt_for_file(
         &self,
         token: Option<&str>,
         expected_fid: &str,
         is_write: bool,
-    ) -> Result<bool, JwtError> {
+    ) -> Result<(), JwtError> {
         let (key, previous) = self.verification_keys(is_write);
 
         if key.is_empty() {
-            return Ok(true);
+            return Ok(());
         }
 
         let token = token.ok_or(JwtError::MissingToken)?;
@@ -459,7 +433,7 @@ impl Guard {
             _ => {}
         }
 
-        Ok(claims.cm)
+        Ok(())
     }
 }
 

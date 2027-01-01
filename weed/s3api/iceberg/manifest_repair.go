@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/google/uuid"
 	"github.com/linkedin/goavro/v2"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -269,8 +268,7 @@ func transcodeManifestAvro(raw []byte, ids map[string]avroFieldIDs, mutate func(
 }
 
 // manifestStore abstracts reading and writing files in a table's metadata
-// directory so the repair logic is testable without a filer. saveFile creates
-// a file and never replaces one.
+// directory so the repair logic is testable without a filer.
 type manifestStore interface {
 	loadFile(ctx context.Context, location string) ([]byte, error)
 	saveFile(ctx context.Context, location string, data []byte) error
@@ -302,12 +300,6 @@ func metadataFileName(tableLocation, location string) (string, bool) {
 }
 
 const repairedManifestPrefix = "repaired-"
-
-// repairedLocation names the repaired copy of a file. The name is unique:
-// snapshots may point at the copies of an earlier repair of the same file.
-func repairedLocation(metadataDir, name string) string {
-	return metadataDir + repairedManifestPrefix + uuid.NewString() + "-" + name
-}
 
 // maxRepairableManifestSize bounds how much manifest data the repair path
 // buffers in memory; anything larger fails the repair and the commit
@@ -374,12 +366,12 @@ func repairManifestList(ctx context.Context, store manifestStore, tableLocation,
 		if !changed {
 			return recordChanged
 		}
-		location := repairedLocation(metadataDir, manifestName)
-		if err := store.saveFile(ctx, location, repaired); err != nil {
-			manifestErr = fmt.Errorf("save repaired manifest %s: %w", location, err)
+		repairedLocation := metadataDir + repairedManifestPrefix + manifestName
+		if err := store.saveFile(ctx, repairedLocation, repaired); err != nil {
+			manifestErr = fmt.Errorf("save repaired manifest %s: %w", repairedLocation, err)
 			return recordChanged
 		}
-		record["manifest_path"] = location
+		record["manifest_path"] = repairedLocation
 		record["manifest_length"] = int64(len(repaired))
 		return true
 	}, nil)
@@ -393,8 +385,8 @@ func repairManifestList(ctx context.Context, store manifestStore, tableLocation,
 		return listLocation, false, nil
 	}
 
+	repairedListLocation := metadataDir + repairedManifestPrefix + listName
 	if listChanged {
-		repairedListLocation := repairedLocation(metadataDir, listName)
 		if err := store.saveFile(ctx, repairedListLocation, repairedList); err != nil {
 			return listLocation, false, fmt.Errorf("save repaired manifest list: %w", err)
 		}
@@ -564,7 +556,7 @@ func (st *serverManifestStore) saveFile(ctx context.Context, location string, da
 	if err != nil {
 		return err
 	}
-	return st.server.saveMetadataBlob(ctx, bucket, tablePath, fileName, data, "application/avro", true, nil)
+	return st.server.saveMetadataBlob(ctx, bucket, tablePath, fileName, data, "application/avro", false, nil)
 }
 
 // repairAddSnapshotManifests is the server entry point used by the commit

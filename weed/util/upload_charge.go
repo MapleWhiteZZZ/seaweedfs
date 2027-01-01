@@ -37,12 +37,6 @@ func WithUploadCharge(ctx context.Context, charged int64) context.Context {
 	return context.WithValue(ctx, uploadChargeKey{}, charged)
 }
 
-// UploadCharge is the charge that WithUploadCharge recorded on ctx, if any.
-func UploadCharge(ctx context.Context) (charged int64, ok bool) {
-	charged, ok = ctx.Value(uploadChargeKey{}).(int64)
-	return charged, ok
-}
-
 // ChunkBuffers is how many chunk buffers an upload may hold at once: as many
 // whole chunks as ctx says it was charged for, at least one and at most
 // MaxChunkBuffers, or MaxChunkBuffers when ctx records no charge.
@@ -52,7 +46,7 @@ func UploadCharge(ctx context.Context) (charged int64, ok bool) {
 // up to its budget held several times the budget. With one buffer the next
 // chunk is read once the previous one is stored.
 func ChunkBuffers(ctx context.Context, chunk int64) int {
-	charged, ok := UploadCharge(ctx)
+	charged, ok := ctx.Value(uploadChargeKey{}).(int64)
 	if !ok || chunk <= 0 {
 		return MaxChunkBuffers
 	}

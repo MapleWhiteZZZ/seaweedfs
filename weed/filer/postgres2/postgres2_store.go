@@ -51,10 +51,15 @@ func (store *PostgresStore2) initialize(createTable, upsertQuery string, enableU
 	if createTable == "" && !store.SkipDDL {
 		createTable = postgres.DefaultCreateTableQuery
 	}
+	if !enableUpsert {
+		upsertQuery = ""
+	} else if upsertQuery == "" {
+		upsertQuery = postgres.DefaultUpsertQuery
+	}
 	gen := &postgres.SqlGenPostgres{
 		CreateTableSqlTemplate: createTable,
 		DropTableSqlTemplate:   `drop table if exists "%s"`,
-		UpsertQueryTemplate:    postgres.ResolveUpsertQuery(upsertQuery, enableUpsert),
+		UpsertQueryTemplate:    upsertQuery,
 	}
 	store.SqlGenerator = gen
 	postgres.RefuseConflictsOnRequest(&store.AbstractSqlStore)

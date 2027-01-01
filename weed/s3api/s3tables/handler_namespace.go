@@ -106,7 +106,6 @@ func (h *S3TablesHandler) handleCreateNamespace(w http.ResponseWriter, r *http.R
 						Name:           bucketName,
 						CreatedAt:      time.Now(),
 						OwnerAccountID: ownerAccountID,
-						OwnerIdentity:  creatorIdentity(r),
 					}
 					metadataBytes, err := json.Marshal(&bucketMetadata)
 					if err != nil {
@@ -167,7 +166,6 @@ func (h *S3TablesHandler) handleCreateNamespace(w http.ResponseWriter, r *http.R
 		IdentityActions:  identityActions,
 		ActionBoundary:   h.actionBoundaryFor(r),
 		IdentityPolicy:   h.identityPolicyFor(r),
-		isOwner:          h.ownerCheck(r, bucketMetadata.OwnerIdentity),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}) {
 		glog.Infof("S3Tables: Permission denied for CreateNamespace - principal=%s, owner=%s", principal, bucketMetadata.OwnerAccountID)
@@ -349,7 +347,7 @@ func (h *S3TablesHandler) handleGetNamespace(w http.ResponseWriter, r *http.Requ
 
 	// Get namespace and bucket policy
 	var metadata namespaceMetadata
-	var bucketPolicy, ownerIdentity string
+	var bucketPolicy string
 	var bucketTags map[string]string
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		data, err := h.readNamespaceMetadataAttr(r.Context(), client, namespacePath)
@@ -365,7 +363,6 @@ func (h *S3TablesHandler) handleGetNamespace(w http.ResponseWriter, r *http.Requ
 			return fmt.Errorf("failed to fetch bucket policy: %w", err)
 		}
 		bucketPolicy = policyFromEntry(bucket)
-		ownerIdentity = BucketOwnerIdentity(bucket.Extended)
 		bucketTags, err = tagsFromEntry(bucket)
 		return err
 	})
@@ -394,7 +391,6 @@ func (h *S3TablesHandler) handleGetNamespace(w http.ResponseWriter, r *http.Requ
 		IdentityActions:  identityActions,
 		ActionBoundary:   h.actionBoundaryFor(r),
 		IdentityPolicy:   h.identityPolicyFor(r),
-		isOwner:          h.ownerCheck(r, ownerIdentity),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}) {
 		h.writeError(w, http.StatusNotFound, ErrCodeNoSuchNamespace, fmt.Sprintf("namespace %s not found", flattenNamespace(req.Namespace)))
@@ -444,7 +440,7 @@ func (h *S3TablesHandler) handleUpdateNamespace(w http.ResponseWriter, r *http.R
 	bucketPath := GetTableBucketPath(bucketName)
 
 	var metadata namespaceMetadata
-	var bucketPolicy, ownerIdentity string
+	var bucketPolicy string
 	var bucketTags map[string]string
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		data, err := h.readNamespaceMetadataAttr(r.Context(), client, namespacePath)
@@ -460,7 +456,6 @@ func (h *S3TablesHandler) handleUpdateNamespace(w http.ResponseWriter, r *http.R
 			return fmt.Errorf("failed to fetch bucket policy: %w", err)
 		}
 		bucketPolicy = policyFromEntry(bucket)
-		ownerIdentity = BucketOwnerIdentity(bucket.Extended)
 		bucketTags, err = tagsFromEntry(bucket)
 		return err
 	})
@@ -489,7 +484,6 @@ func (h *S3TablesHandler) handleUpdateNamespace(w http.ResponseWriter, r *http.R
 		IdentityActions:  identityActions,
 		ActionBoundary:   h.actionBoundaryFor(r),
 		IdentityPolicy:   h.identityPolicyFor(r),
-		isOwner:          h.ownerCheck(r, ownerIdentity),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}) {
 		h.writeError(w, http.StatusNotFound, ErrCodeNoSuchNamespace, fmt.Sprintf("namespace %s not found", flattenNamespace(req.Namespace)))
@@ -660,7 +654,6 @@ func (h *S3TablesHandler) handleListNamespaces(w http.ResponseWriter, r *http.Re
 		IdentityActions:  identityActions,
 		ActionBoundary:   h.actionBoundaryFor(r),
 		IdentityPolicy:   h.identityPolicyFor(r),
-		isOwner:          h.ownerCheck(r, bucketMetadata.OwnerIdentity),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}) {
 		h.writeError(w, http.StatusNotFound, ErrCodeNoSuchBucket, fmt.Sprintf("table bucket %s not found", bucketName))
@@ -815,7 +808,7 @@ func (h *S3TablesHandler) handleDeleteNamespace(w http.ResponseWriter, r *http.R
 
 	// Check if namespace exists and get metadata for permission check
 	var metadata namespaceMetadata
-	var bucketPolicy, ownerIdentity string
+	var bucketPolicy string
 	var bucketTags map[string]string
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		data, err := h.readNamespaceMetadataAttr(r.Context(), client, namespacePath)
@@ -840,7 +833,6 @@ func (h *S3TablesHandler) handleDeleteNamespace(w http.ResponseWriter, r *http.R
 			return fmt.Errorf("failed to fetch bucket policy: %w", err)
 		}
 		bucketPolicy = policyFromEntry(bucket)
-		ownerIdentity = BucketOwnerIdentity(bucket.Extended)
 		bucketTags, err = tagsFromEntry(bucket)
 		return err
 	})
@@ -869,7 +861,6 @@ func (h *S3TablesHandler) handleDeleteNamespace(w http.ResponseWriter, r *http.R
 		IdentityActions:  identityActions,
 		ActionBoundary:   h.actionBoundaryFor(r),
 		IdentityPolicy:   h.identityPolicyFor(r),
-		isOwner:          h.ownerCheck(r, ownerIdentity),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}) {
 		h.writeError(w, http.StatusNotFound, ErrCodeNoSuchNamespace, fmt.Sprintf("namespace %s not found", flattenNamespace(req.Namespace)))
@@ -909,8 +900,6 @@ func (h *S3TablesHandler) handleDeleteNamespace(w http.ResponseWriter, r *http.R
 	// Check if namespace is empty
 	hasChildren := false
 	keepDir := false
-	// What the scan passed as no child, as it was then.
-	var leftovers []*filer_pb.Entry
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		lastFileName := ""
 		for !hasChildren {
@@ -940,7 +929,7 @@ func (h *S3TablesHandler) handleDeleteNamespace(w http.ResponseWriter, r *http.R
 				lastFileName = entry.Entry.Name
 				// Hidden entries are never children.
 				if !strings.HasPrefix(entry.Entry.Name, ".") {
-					// The delete names no table lock, so a record
+					// The recursive delete names no table lock, so a record
 					// that requires one is a child even while unfinished.
 					if _, marked := entry.Entry.Extended[filer_pb.ExtLockRequiredKey]; marked {
 						hasChildren = true
@@ -948,23 +937,23 @@ func (h *S3TablesHandler) handleDeleteNamespace(w http.ResponseWriter, r *http.R
 					}
 					// A record still marked by its create is absent to readers and
 					// cannot confirm under the claim this delete holds, so it is no
-					// child. The mark says nothing about what it was written onto:
-					// a file, or a directory holding a renamed-away table's data.
-					unfinished := isUnfinishedCreate(entry.Entry.Extended)
+					// child — the delete removes it with the namespace.
+					if isUnfinishedCreate(entry.Entry.Extended) {
+						continue
+					}
 					// Only consider it a child if it's a table (has metadata), a file,
-					// or the cleared source of a rename, whose claim stays until the
-					// rename commits or puts the record back. Bare directories left
-					// by dropped tables or S3 clients should not prevent the namespace
-					// from being deleted, nor one with the claim of a delete that died
-					// while it removed it.
+					// or a record an in-flight operation claimed — a rename's cleared
+					// source still holds its claim, and removing its directory takes
+					// the data the destination keeps pointing at. Bare directories
+					// left by dropped tables or S3 clients should not prevent the
+					// namespace from being deleted.
 					_, hasMetadata := entry.Entry.Extended[ExtendedKeyMetadata]
-					renaming := string(entry.Entry.Extended[ExtendedKeyDeleting]) == "rename"
-					if (hasMetadata && !unfinished) || renaming || !entry.Entry.IsDirectory {
+					_, claimed := entry.Entry.Extended[ExtendedKeyDeleting]
+					if hasMetadata || claimed || !entry.Entry.IsDirectory {
 						hasChildren = true
 						break
 					}
 				}
-				leftovers = append(leftovers, entry.Entry)
 				// A bare directory with files under it, hidden or not, is a
 				// renamed-away table's data, which the destination still points
 				// at — a table's location may sit under any directory of the
@@ -1004,22 +993,16 @@ func (h *S3TablesHandler) handleDeleteNamespace(w http.ResponseWriter, r *http.R
 
 	// Delete the namespace, or stop it being one while the data under it stays.
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		if !keepDir {
-			// An S3 write never reads the claim, so a file can arrive after the
-			// scan. It keeps the directory as one the scan saw does.
-			if err := h.removeEmptyNamespace(r.Context(), client, namespacePath, claimed, leftovers); !errors.Is(err, errDirNotEmpty) {
-				return err
-			}
+		if keepDir {
+			return h.keepAsLeftover(r.Context(), client, namespacePath, claimed)
 		}
-		return h.keepAsLeftover(r.Context(), client, namespacePath, claimed)
+		return h.deleteDirectoryIfMatches(r.Context(), client, namespacePath, &filer_pb.Entry{Extended: claimed})
 	})
 
 	if err != nil {
 		releaseClaim()
 		if errors.Is(err, ErrConcurrentUpdate) {
 			h.writeError(w, http.StatusConflict, ErrCodeConflict, "namespace changed during delete, retry the request")
-		} else if errors.Is(err, ErrObjectLocked) {
-			h.writeError(w, http.StatusConflict, ErrCodeNamespaceNotEmpty, err.Error())
 		} else {
 			h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to delete namespace")
 		}

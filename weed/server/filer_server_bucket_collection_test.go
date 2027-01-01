@@ -111,9 +111,8 @@ func TestDetectStorageOptionPreservesRuleForDirectWrites(t *testing.T) {
 func TestDetectStorageOptionExplicitCollectionWins(t *testing.T) {
 	fs := &FilerServer{
 		option: &FilerOption{FilerGroup: "group1", DefaultReplication: "001"},
-		filer:  newRenameTestFiler(t, newRenameTestStore()),
+		filer:  newBucketRuleFiler(t),
 	}
-	fs.filer.DirBucketsPath, fs.filer.FilerConf = "/buckets", newBucketRuleFiler(t).FilerConf
 
 	so, err := fs.detectStorageOption(context.Background(), "/buckets/bucket1/key", "explicit", "", 0, "", "", "", "")
 	if err != nil {

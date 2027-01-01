@@ -429,9 +429,7 @@ func TestFirstLinksInOneFolderDoNotWaitForEachOther(t *testing.T) {
 	case err := <-updated:
 		t.Fatalf("the update stored no record: %v", err)
 	}
-	// On the filer that pauses, the records of both files may share a lock.
-	w := r.nameOwnedBy("w", h.addrB)
-	go func() { other <- r.linkFrom(h.addrB, r.dir, g, w) }()
+	go func() { other <- r.linkFrom(h.addrB, r.dir, g, "w") }()
 	select {
 	case err := <-other:
 		if err != nil {

@@ -194,8 +194,8 @@ func TestVendedSessionStaysBoundWhenTheKeyIsGoneAtVend(t *testing.T) {
 	assert.Equal(t, s3err.ErrInvalidAccessKeyID, use(t, s3a, session), "the dead key's session is refused")
 }
 
-// A session of a role (web identity, AssumeRole) is not bound to a key unless
-// the catalog vended it.
+// Only sessions the catalog vended are bound; any other STS session (web
+// identity, AssumeRole) is validated as before.
 func TestOtherSessionsAreNotBoundToAKey(t *testing.T) {
 	iam := newSharedIdentityIAM()
 	iam.iamIntegration = &MockIAMIntegration{
@@ -220,7 +220,7 @@ func TestOtherSessionsAreNotBoundToAKey(t *testing.T) {
 
 // The check on the request path is one read-locked map lookup and a scan of
 // one identity's keys.
-func BenchmarkSessionKeyLive(b *testing.B) {
+func BenchmarkVendedSessionKeyLive(b *testing.B) {
 	iam := newSharedIdentityIAM()
 	for i := 0; i < 1000; i++ {
 		name := fmt.Sprintf("user-%04d", i)
@@ -229,7 +229,7 @@ func BenchmarkSessionKeyLive(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if iam.sessionKeyLive("shared-user", sharedKeyB, "") != s3err.ErrNone {
+		if iam.vendedSessionKeyLive("shared-user", sharedKeyB, "") != s3err.ErrNone {
 			b.Fatal("refused")
 		}
 	}

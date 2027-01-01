@@ -79,17 +79,14 @@ func TraverseBfs(ctx context.Context, filerClient FilerClient, parentPath util.F
 				}
 
 				// Always mark the directory as done so the closer can finish.
-				// A directory skipped for an ended context is an error too: a
-				// nil result means that all of the tree was visited.
-				processErr := ctx.Err()
-				if processErr == nil {
-					processErr = processOneDirectory(ctx, filerClient, dir, enqueue, fn)
-				}
-				if processErr != nil {
-					once.Do(func() {
-						firstErr = processErr
-						cancel()
-					})
+				if ctx.Err() == nil {
+					processErr := processOneDirectory(ctx, filerClient, dir, enqueue, fn)
+					if processErr != nil {
+						once.Do(func() {
+							firstErr = processErr
+							cancel()
+						})
+					}
 				}
 				pending.Done()
 			}

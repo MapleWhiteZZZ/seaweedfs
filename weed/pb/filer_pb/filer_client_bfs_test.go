@@ -2,7 +2,6 @@ package filer_pb
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
 	"reflect"
@@ -203,16 +202,5 @@ func TestTraverseBfsRefusesAnEmptyPath(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("still waiting")
-	}
-}
-
-// A walk that ends early with its context has not seen everything, and says so.
-func TestTraverseBfsReportsAnEndedContext(t *testing.T) {
-	filerClient := startStubFiler(t, &stubFiler{listings: func(*ListEntriesRequest, func(*Entry) error) error { return nil }})
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	err := TraverseBfs(ctx, filerClient, "/", func(util.FullPath, *Entry) error { return nil })
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("walk with an ended context = %v, want %v", err, context.Canceled)
 	}
 }

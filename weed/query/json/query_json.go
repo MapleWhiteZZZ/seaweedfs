@@ -28,10 +28,6 @@ func QueryJson(jsonLine string, projections []string, query Query) (passedFilter
 
 func filterJson(jsonLine string, query Query) bool {
 
-	if query.Field == "" { // nothing to filter on
-		return true
-	}
-
 	value := gjson.Get(jsonLine, query.Field)
 
 	// copied from gjson.go queryMatches() function

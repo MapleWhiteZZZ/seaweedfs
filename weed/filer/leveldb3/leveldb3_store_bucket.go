@@ -2,6 +2,7 @@ package leveldb
 
 import (
 	"context"
+	"os"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -11,14 +12,14 @@ import (
 var _ filer.BucketAware = (*LevelDB3Store)(nil)
 
 func (store *LevelDB3Store) OnBucketCreation(bucket string) {
-	if !store.isBucket(bucket) {
+	if !isBucketFolder(bucket) {
 		return
 	}
 	store.createDB(bucket)
 }
 
 func (store *LevelDB3Store) OnBucketDeletion(bucket string) {
-	if !store.isBucket(bucket) {
+	if !isBucketFolder(bucket) {
 		return
 	}
 	if path := util.FullPath("/buckets/" + bucket); util.FolderExists(store.dir + "/" + bucket) {
@@ -26,7 +27,8 @@ func (store *LevelDB3Store) OnBucketDeletion(bucket string) {
 			glog.Warningf("remove the inodes of %s from the index: %v", path, err)
 		}
 	}
-	store.dropDB(bucket)
+	store.closeDB(bucket)
+	os.RemoveAll(store.dir + "/" + bucket)
 }
 
 func (store *LevelDB3Store) CanDropWholeBucket() bool {

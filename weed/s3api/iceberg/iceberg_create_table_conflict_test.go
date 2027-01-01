@@ -46,9 +46,6 @@ type filerHooks struct {
 	updateErr func(*filer_pb.UpdateEntryRequest) error
 	// afterUpdate runs once the filer has accepted an UpdateEntry.
 	afterUpdate func(*filer_pb.UpdateEntryRequest)
-	// updateReply replaces the answer to an UpdateEntry the filer has accepted
-	// when it returns an error.
-	updateReply func(*filer_pb.UpdateEntryRequest) error
 	// lookupErr fails a LookupDirectoryEntry, before it reaches the filer,
 	// when it returns an error.
 	lookupErr func(*filer_pb.LookupDirectoryEntryRequest) error
@@ -90,11 +87,6 @@ func (c *hookedClient) UpdateEntry(ctx context.Context, in *filer_pb.UpdateEntry
 	resp, err := c.SeaweedFilerClient.UpdateEntry(ctx, in, opts...)
 	if err == nil && c.hooks.afterUpdate != nil {
 		c.hooks.afterUpdate(in)
-	}
-	if err == nil && c.hooks.updateReply != nil {
-		if err := c.hooks.updateReply(in); err != nil {
-			return nil, err
-		}
 	}
 	return resp, err
 }
@@ -186,20 +178,15 @@ func (e *conflictEnv) metadataDir() string {
 // metadataFiles lists the *.metadata.json files in the table's metadata directory.
 func (e *conflictEnv) metadataFiles() []string {
 	e.t.Helper()
-	return e.metadataFilesIn(e.metadataDir())
-}
-
-func (e *conflictEnv) metadataFilesIn(dir string) []string {
-	e.t.Helper()
 	var names []string
-	err := filer_pb.SeaweedList(e.t.Context(), e.filer.Client, dir, "", func(entry *filer_pb.Entry, _ bool) error {
+	err := filer_pb.SeaweedList(e.t.Context(), e.filer.Client, e.metadataDir(), "", func(entry *filer_pb.Entry, _ bool) error {
 		if strings.HasSuffix(entry.Name, ".metadata.json") {
 			names = append(names, entry.Name)
 		}
 		return nil
 	}, "", false, 0)
 	if err != nil {
-		e.t.Fatalf("list %s: %v", dir, err)
+		e.t.Fatalf("list %s: %v", e.metadataDir(), err)
 	}
 	sort.Strings(names)
 	return names

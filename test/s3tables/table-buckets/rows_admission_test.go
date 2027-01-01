@@ -51,13 +51,11 @@ func dialFiler(t *testing.T, grpcPort int) filerAPI {
 }
 
 // rowsTable is an Iceberg v2 table created for row ingestion: id is a
-// required long and name an optional string. path is its catalog record, and
-// warehouse the directory the catalog assigned to its files.
+// required long and name an optional string.
 type rowsTable struct {
-	bucket    string
-	arn       string
-	path      string
-	warehouse string
+	bucket string
+	arn    string
+	path   string
 }
 
 func rowsSchema() *iceberg.Schema {
@@ -76,10 +74,7 @@ func createIcebergRowsTable(t *testing.T, client *S3TablesClient, prefix string)
 	require.NoError(t, err)
 	created, err := client.CreateTable(bucket.ARN, []string{"ns"}, "events", "ICEBERG", &s3tables.TableMetadata{FullMetadata: rowsTableMetadata(t, name)}, nil)
 	require.NoError(t, err)
-	location, err := client.GetTableMetadataLocation(bucket.ARN, "ns", "events")
-	require.NoError(t, err)
-	return rowsTable{bucket: name, arn: created.TableARN, path: path.Join(s3tables.TablesPath, name, "ns", "events"),
-		warehouse: path.Join(s3tables.TablesPath, strings.TrimPrefix(location.WarehouseLocation, "s3://"))}
+	return rowsTable{bucket: name, arn: created.TableARN, path: path.Join(s3tables.TablesPath, name, "ns", "events")}
 }
 
 // rowsTableMetadata is the Iceberg metadata of table ns/events in bucket.
