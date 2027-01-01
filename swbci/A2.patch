@@ -1,0 +1,99 @@
+diff --git a/seaweed-block/core/storage/group_commit.go b/seaweed-block/core/storage/group_commit.go
+index 9564972326..3821d5b479 100644
+--- a/seaweed-block/core/storage/group_commit.go
++++ b/seaweed-block/core/storage/group_commit.go
+@@ -29,6 +29,9 @@ type GroupCommitter struct {
+ 	syncFunc    func() error
+ 	maxDelay    time.Duration
+ 	maxBatch    int
++	// returnWait bounds the wait for the callers of a batch whose sync took
++	// that long. Only tests replace it.
++	returnWait func(took time.Duration) time.Duration
+ 
+ 	mu       sync.Mutex
+ 	pending  []commitWaiter
+@@ -56,19 +59,22 @@ func NewGroupCommitter(cfg GroupCommitterConfig) *GroupCommitter {
+ 		cfg.MaxBatch = 64
+ 	}
+ 	return &GroupCommitter{
+-		syncFunc: cfg.SyncFunc,
+-		maxDelay: cfg.MaxDelay,
+-		maxBatch: cfg.MaxBatch,
+-		notifyCh: make(chan struct{}, 1),
+-		stopCh:   make(chan struct{}),
+-		done:     make(chan struct{}),
++		syncFunc:   cfg.SyncFunc,
++		maxDelay:   cfg.MaxDelay,
++		maxBatch:   cfg.MaxBatch,
++		returnWait: func(took time.Duration) time.Duration { return min(cfg.MaxDelay, took/8) },
++		notifyCh:   make(chan struct{}, 1),
++		stopCh:     make(chan struct{}),
++		done:       make(chan struct{}),
+ 	}
+ }
+ 
+ // run drives the batching loop. Call this once in a goroutine.
+ func (gc *GroupCommitter) Run() {
+ 	defer close(gc.done)
+-	var lastSyncCompleted time.Time
++	var lastSyncCompleted, returnBy time.Time
++	callers := 0         // of the last batch and behind it
++	skip, missed := 0, 0 // shared syncs without the wait, after waits in vain
+ 	for {
+ 		select {
+ 		case <-gc.stopCh:
+@@ -77,8 +83,16 @@ func (gc *GroupCommitter) Run() {
+ 		case <-gc.notifyCh:
+ 		}
+ 
+-		// Collect more waiters, capped by maxBatch and maxDelay.
+-		deadline := time.NewTimer(gc.maxDelay)
++		// Collect more waiters, capped by maxBatch and maxDelay. Right after a
++		// shared sync the callers that it answered are about to ask again. One
++		// that finds the next sync started waits for two, and the callers stay
++		// split in groups that take turns: wait for them, until returnBy. If that
++		// was in vain, wait again only after 1, 2, 4 .. 64 more shared syncs.
++		limit, want := gc.maxDelay, 0
++		if left := time.Until(returnBy); left > 0 {
++			limit, want = left, callers
++		}
++		deadline := time.NewTimer(limit)
+ 	collect:
+ 		for {
+ 			gc.mu.Lock()
+@@ -89,11 +103,18 @@ func (gc *GroupCommitter) Run() {
+ 			gc.mu.Unlock()
+ 			// A lone caller has nobody to batch with. Followers arriving during
+ 			// this physical sync remain queued for the next batch.
+-			if n == 1 || followup || n >= gc.maxBatch {
++			if n >= gc.maxBatch || want > 0 && n >= want || want == 0 && (n == 1 || followup) {
++				if want > 0 && n >= want {
++					missed = 0
++				}
+ 				break
+ 			}
+ 			select {
+ 			case <-deadline.C:
++				if want > 0 {
++					missed = min(missed+1, 7)
++					skip = 1 << (missed - 1)
++				}
+ 				break collect
+ 			case <-gc.stopCh:
+ 				deadline.Stop()
+@@ -121,6 +142,15 @@ func (gc *GroupCommitter) Run() {
+ 		err := gc.fsyncSafe()
+ 		lastSyncCompleted = time.Now()
+ 		gc.syncCount.Add(1)
++		returnBy = time.Time{}
++		gc.mu.Lock()
++		callers = len(batch) + len(gc.pending)
++		gc.mu.Unlock()
++		if callers > 1 && err == nil && skip > 0 {
++			skip--
++		} else if callers > 1 && err == nil {
++			returnBy = lastSyncCompleted.Add(gc.returnWait(lastSyncCompleted.Sub(started)))
++		}
+ 		for _, ch := range batch {
+ 			ch.done <- err
+ 		}

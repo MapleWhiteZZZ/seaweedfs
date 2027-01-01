@@ -1,0 +1,61 @@
+diff --git a/seaweed-block/core/storage/flusher.go b/seaweed-block/core/storage/flusher.go
+index 7f4e963462..d3fd9a8030 100644
+--- a/seaweed-block/core/storage/flusher.go
++++ b/seaweed-block/core/storage/flusher.go
+@@ -255,6 +255,7 @@ func (f *flusher) flushCycle(allowClosed bool, p flushPass) (r flushCycleResult,
+ 	defer f.instr.endBusyPhase()
+ 	cycleStart := time.Now()
+ 	store := f.store
++	wackBefore := store.v3.wack.Load()
+ 	if err := store.stickyIOFault(); err != nil {
+ 		return r, err // no checkpoint advance after a failed fsync
+ 	}
+@@ -324,7 +325,7 @@ func (f *flusher) flushCycle(allowClosed bool, p flushPass) (r flushCycleResult,
+ 		} else {
+ 			f.instr.setPhase(flusherIdle)
+ 		}
+-		return r, store.refreshW() // the mode-C idle refresh (DESIGN 6.2)
++		return r, store.refreshIdleW(wackBefore) // the mode-C idle refresh (DESIGN 6.2)
+ 
+ 	}
+ 	desc, floorBefore, floorOK := store.v3.pub.walSnapshotV3()
+@@ -506,7 +507,7 @@ func (f *flusher) flushCycle(allowClosed bool, p flushPass) (r flushCycleResult,
+ 	f.flushes.Add(1)
+ 	r.settled = len(writtenEntries) > 0
+ 
+-	return r, store.refreshW() // the mode-C idle refresh (DESIGN 6.2)
++	return r, store.refreshIdleW(wackBefore) // the mode-C idle refresh (DESIGN 6.2)
+ 
+ }
+ 
+diff --git a/seaweed-block/core/storage/walstore_v3.go b/seaweed-block/core/storage/walstore_v3.go
+index 4fac3e301e..fd004982ac 100644
+--- a/seaweed-block/core/storage/walstore_v3.go
++++ b/seaweed-block/core/storage/walstore_v3.go
+@@ -1178,7 +1178,16 @@ func (s *WALStore) syncWALBatchV3Internal(pressureOnly bool) error {
+ 
+ // refreshW is the mode-C idle refresh (DESIGN 6.2): publish W = the
+ // acknowledged W when the slot lags it.
+-func (s *WALStore) refreshW() error {
++func (s *WALStore) refreshW() error { return s.refreshWIf(nil) }
++
++// refreshIdleW is the flusher's refreshW: none while Syncs run, that is, when
++// the acknowledged W is not the one before the cycle any more. The next batch
++// publishes a newer W, and if there is none, the next cycle does.
++func (s *WALStore) refreshIdleW(before uint64) error {
++	return s.refreshWIf(func() bool { return s.v3.wack.Load() == before })
++}
++
++func (s *WALStore) refreshWIf(idle func() bool) error {
+ 	v := s.v3
+ 	if v == nil {
+ 		return errV3NotYet
+@@ -1192,7 +1201,7 @@ func (s *WALStore) refreshW() error {
+ 		return rolloverErr
+ 	}
+ 	wack := v.wack.Load()
+-	if wack <= v.pub.current().W {
++	if wack <= v.pub.current().W || idle != nil && !idle() {
+ 		return nil
+ 	}
+ 	if h := v.testRefreshCached; h != nil {

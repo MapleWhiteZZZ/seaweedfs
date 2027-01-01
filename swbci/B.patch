@@ -1,0 +1,27 @@
+diff --git a/seaweed-block/core/storage/walstore_map_checkpoint_v3.go b/seaweed-block/core/storage/walstore_map_checkpoint_v3.go
+index afa338d82a..da24bce467 100644
+--- a/seaweed-block/core/storage/walstore_map_checkpoint_v3.go
++++ b/seaweed-block/core/storage/walstore_map_checkpoint_v3.go
+@@ -265,6 +265,11 @@ func (s *WALStore) publishCheckpointV3(cp uint64, seed bool, recoveryGen uint64)
+ 	s.mu.Lock()
+ 	endLock(0)
+ 	defer s.mu.Unlock()
++	// In mode C the slot's fsync covers the whole log too, and no append runs
++	// beside it. So it is a Sync batch for all that is appended now: a Sync that
++	// waits for the leader role or the store lock needs no fsync of its own.
++	batch := current.WMode == WModeLagged && current.BaseState != BaseInstalling && s.chunk.Load() == nil
++	H, cut := v.appended.Load(), s.walMutation.Load()
+ 	d, err := v.pub.publishMapV3(nil, nil, prepared, func(n *descriptorV3) error {
+ 		n.W = max(n.W, wack)
+ 		n.CheckpointLSN = cp
+@@ -290,6 +295,10 @@ func (s *WALStore) publishCheckpointV3(cp uint64, seed bool, recoveryGen uint64)
+ 		v.appended.Store(max(v.appended.Load(), cp))
+ 		v.wack.Store(wack)
+ 	}
++	if batch {
++		v.wack.Store(max(v.wack.Load(), H))
++		s.durableMutation.Store(cut)
++	}
+ 	return d, nil
+ }
+ 
