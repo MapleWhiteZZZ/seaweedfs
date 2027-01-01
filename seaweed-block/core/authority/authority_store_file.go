@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"github.com/seaweedfs/seaweed-block/core/statelog"
 )
 
 // putAfterRenameFault, when set, runs in every FileAuthorityStore.Put after
@@ -244,6 +246,7 @@ func (s *FileAuthorityStore) Put(record DurableRecord) error {
 	// indexer / filter handle retention). Non-retryable errors
 	// surface immediately. Budget: 20 attempts with exponential
 	// backoff capped at 2s per wait, total worst-case ~30s.
+	statelog.Write(finalPath, payload)
 	if err := renameWithRetry(tempPath, finalPath); err != nil {
 		_ = os.Remove(tempPath)
 		return fmt.Errorf("authority_store: rename temp->final: %w", err)
@@ -400,6 +403,7 @@ func (s *FileAuthorityStore) RetireDeletedVolume(volume string) error {
 	if volume == "" {
 		return fmt.Errorf("authority_store: empty retirement volume")
 	}
+	statelog.Remove(s.volumePath(volume))
 	if err := os.Remove(s.volumePath(volume)); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("authority_store: retire: %w", err)
 	}

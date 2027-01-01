@@ -10,6 +10,8 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/seaweedfs/seaweed-block/core/statelog"
 )
 
 var (
@@ -189,6 +191,7 @@ func (s *NodeInventoryStore) RemoveNode(serverID string) error {
 			return fmt.Errorf("lifecycle: remove node %s: %w", serverID, err)
 		}
 	}
+	statelog.Remove(s.path(serverID))
 	if err := os.Remove(s.path(serverID)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("lifecycle: remove node %s: %w", serverID, err)
 	}

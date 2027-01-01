@@ -120,6 +120,44 @@ func ClientCredentials(f TLSFiles, serverName string) (grpc.DialOption, error) {
 	return clientTLSOption{DialOption: grpc.WithTransportCredentials(creds), credentials: creds}, nil
 }
 
+// PeerConfig is both ends of a connection between blockmasters. Each host of
+// the cluster has a certificate of the same CA, so that alone admits nobody:
+// the other end's certificate must have the first DNS name of our own. The
+// address that is dialed need not be in it.
+func PeerConfig(f TLSFiles) (*tls.Config, error) {
+	if err := f.Check(); err != nil {
+		return nil, err
+	}
+	pool, err := f.pool()
+	if err != nil {
+		return nil, err
+	}
+	pair, err := f.loadPair()
+	if err != nil {
+		return nil, err
+	}
+	leaf, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil {
+		return nil, answer.LocalCredential(fmt.Errorf("TLS certificate %s: %w", f.Cert, err))
+	}
+	if len(leaf.DNSNames) == 0 {
+		return nil, answer.LocalCredential(fmt.Errorf("TLS certificate %s has no DNS name in its subjectAltName: blockmasters know each other by it", f.Cert))
+	}
+	name := leaf.DNSNames[0]
+	return &tls.Config{
+		MinVersion:           tls.VersionTLS12,
+		RootCAs:              pool,
+		ServerName:           name,
+		ClientAuth:           tls.RequireAndVerifyClientCert,
+		ClientCAs:            pool,
+		GetCertificate:       func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return f.loadPair() },
+		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) { return f.loadPair() },
+		VerifyConnection: func(s tls.ConnectionState) error {
+			return s.PeerCertificates[0].VerifyHostname(name)
+		},
+	}, nil
+}
+
 // SeaweedFSCredentials is a client of a SeaweedFS cluster whose gRPC has TLS
 // on (security.toml [grpc]): it presents f.Cert, which SeaweedFS servers
 // require and verify against their grpc.ca, and verifies the server's
