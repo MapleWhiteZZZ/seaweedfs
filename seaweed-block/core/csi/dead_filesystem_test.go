@@ -1,0 +1,159 @@
+package csi
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"testing"
+)
+
+// deadFilesystemMountinfo has one volume per line pair: its staging mount and
+// the mount of its pod, whose UID is uid-<name>.
+func deadFilesystemMountinfo(staging, pod string, volumes ...[4]string) string {
+	out := "22 1 259:1 / / rw,noatime shared:1 - xfs /dev/root rw,attr2\n"
+	for _, v := range volumes {
+		name, device, mountOptions, filesystem := v[0], v[1], v[2], v[3]
+		out += "100 22 " + device + " / " + staging + name + "/globalmount " + mountOptions + " shared:50 - " + filesystem + "\n"
+		out += "101 22 " + device + " / " + pod + "uid-" + name + "/volumes/kubernetes.io~csi/pv-" + name + "/mount " + mountOptions + " shared:50 - " + filesystem + "\n"
+	}
+	return out
+}
+
+const (
+	testStagingDir = "/var/lib/kubelet/plugins/kubernetes.io/csi/" + DriverName + "/"
+	testPodsDir    = "/var/lib/kubelet/pods/"
+)
+
+// Which mounts are of a filesystem that stopped: an XFS whose root answers
+// EIO, an ext4 that the kernel made read-only. Not one that was asked to be
+// read-only, one that answers, or that of another driver.
+func TestPodsOnDeadFilesystems(t *testing.T) {
+	info := deadFilesystemMountinfo(testStagingDir, testPodsDir,
+		[4]string{"xfs", "8:0", "rw,relatime", "xfs /dev/sda rw,attr2"},
+		[4]string{"xfs-down", "8:16", "rw,relatime", "xfs /dev/sdb rw,attr2"},
+		[4]string{"ext4", "8:32", "rw,relatime", "ext4 /dev/sdc rw,stripe=8"},
+		[4]string{"ext4-ro", "8:48", "rw,relatime", "ext4 /dev/sdd ro,stripe=8"},
+		[4]string{"ext4-emergency", "8:64", "rw,relatime", "ext4 /dev/sde rw,emergency_ro"},
+		[4]string{"ext4-shutdown", "8:80", "rw,relatime", "ext4 /dev/sdf rw,shutdown"},
+		[4]string{"asked-ro", "8:96", "ro,relatime", "ext4 /dev/sdg ro"},
+		[4]string{"absent", "8:112", "rw,relatime", "ext4 /dev/sdh rw"},
+	) + deadFilesystemMountinfo("/var/lib/kubelet/plugins/kubernetes.io/csi/other.example.com/", testPodsDir,
+		[4]string{"other", "9:0", "rw", "ext4 /dev/x ro"}) + "short line\n"
+	got := podsOnDeadFilesystems(info, func(path string) error {
+		switch {
+		case strings.Contains(path, "/xfs-down/"):
+			return &os.PathError{Op: "lstat", Path: path, Err: syscall.EIO}
+		case strings.Contains(path, "/absent/"):
+			return &os.PathError{Op: "lstat", Path: path, Err: syscall.ENOENT}
+		}
+		return nil
+	})
+	want := []string{"uid-ext4-emergency", "uid-ext4-ro", "uid-ext4-shutdown", "uid-xfs-down"}
+	if uids := slices.Sorted(maps.Keys(got)); !slices.Equal(uids, want) {
+		t.Fatalf("pods %v, want %v", uids, want)
+	}
+}
+
+// kubernetesPods answers as the API does, with the pods that it has.
+type kubernetesPods struct {
+	items    string
+	requests []string
+	fail     int // status of a delete; 0: 200
+}
+
+func (k *kubernetesPods) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	line := r.Method + " " + r.URL.Path
+	if r.Method == http.MethodGet {
+		line += "?" + r.URL.Query().Get("fieldSelector")
+	} else {
+		var o struct {
+			Preconditions struct{ UID string }
+		}
+		_ = json.Unmarshal(body, &o)
+		line += " " + o.Preconditions.UID
+	}
+	k.requests = append(k.requests, line+" "+r.Header.Get("Authorization"))
+	if r.Method == http.MethodGet {
+		_, _ = io.WriteString(w, `{"items":[`+k.items+`]}`)
+	} else if k.fail != 0 {
+		http.Error(w, "no", k.fail)
+	}
+}
+
+// Only the pods of this node that have such a mount, that are not ending and
+// that a controller replaces are deleted, by UID. Another is named once.
+func TestDeadFilesystemPodsAreDeletedWhenAControllerReplacesThem(t *testing.T) {
+	pod := func(name, more string) string {
+		return `{"metadata":{"name":"` + name + `","namespace":"db","uid":"uid-` + name + `"` + more + `}}`
+	}
+	owned := `,"ownerReferences":[{"kind":"StatefulSet","controller":true}]`
+	k := &kubernetesPods{items: strings.Join([]string{
+		pod("healthy", owned), pod("dead", owned), pod("dead-ending", owned+`,"deletionTimestamp":"2026-01-01T00:00:00Z"`),
+		pod("dead-bare", ""), pod("dead-owned-not-controlled", `,"ownerReferences":[{"kind":"Thing"}]`),
+		pod("dead-static", `,"ownerReferences":[{"kind":"Node","controller":true}]`),
+	}, ",")}
+	srv := httptest.NewServer(k)
+	defer srv.Close()
+	token := "one"
+	pods := &InClusterNodePods{client: srv.Client(), host: srv.URL, node: "node-a", token: func() (string, error) { return token, nil }}
+	info := filepath.Join(t.TempDir(), "mountinfo")
+	write := func(state string, names ...string) {
+		t.Helper()
+		var v [][4]string
+		for _, n := range names {
+			v = append(v, [4]string{n, "8:" + n, "rw", "ext4 /dev/" + n + " " + state})
+		}
+		v = append(v, [4]string{"healthy", "8:healthy", "rw", "ext4 /dev/healthy rw"})
+		if err := os.WriteFile(info, []byte(deadFilesystemMountinfo(testStagingDir, testPodsDir, v...)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	buf := &strings.Builder{}
+	d := &DeadFilesystemPods{Pods: pods, Logger: log.New(buf, "", 0), mountinfo: info, lstat: func(string) error { return nil }}
+	look := func() error { k.requests = nil; return d.look(context.Background()) }
+
+	write("rw", "dead", "dead-bare")
+	if err := look(); err != nil || len(k.requests) != 0 {
+		t.Fatalf("with no dead filesystem: %v, requests %v", err, k.requests)
+	}
+	write("ro", "dead", "dead-ending", "dead-bare", "dead-owned-not-controlled", "dead-static")
+	token = "two" // kubelet renewed it
+	if err := look(); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"GET /api/v1/pods?spec.nodeName=node-a Bearer two", "DELETE /api/v1/namespaces/db/pods/dead uid-dead Bearer two"}
+	if !slices.Equal(k.requests, want) {
+		t.Fatalf("requests %q, want %q", k.requests, want)
+	}
+	if err := look(); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(buf.String(), "pod db/dead-bare: "); got != 1 {
+		t.Errorf("a pod that nothing replaces is named %d times, want once:\n%s", got, buf.String())
+	}
+	if got := strings.Count(buf.String(), "deleted pod db/dead: "); got != 2 {
+		t.Errorf("deletions logged %d times, want 2:\n%s", got, buf.String())
+	}
+	for status, ok := range map[int]bool{http.StatusNotFound: true, http.StatusConflict: true, http.StatusForbidden: false} {
+		k.fail = status
+		if err := look(); (err == nil) != ok {
+			t.Errorf("a delete that answers %d: %v", status, err)
+		}
+	}
+	k.fail = 0
+	pods.token = func() (string, error) { return "", errors.New("no token") }
+	if err := look(); err == nil {
+		t.Error("no error without a token")
+	}
+}
