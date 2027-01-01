@@ -156,6 +156,23 @@ root:
 4. Disconnect its target: `nvme disconnect -n <NQN>` or `iscsiadm -m node -T <IQN> --logout`.
 5. Remove `<file>`, the record named in the error. kubelet then stages the volume again when a workload needs it.
 
+### Updating The CSI Driver
+
+Update the node plugin (`ds/sw-block-csi-node`) before blockmaster, blockvolume and the CSI controller, or together
+with them, as the chart does. A node plugin of release 1.3.1 or older logs in to every NVMe/TCP volume with the same
+host identity on all nodes, and a newer target lets only the identity of the node in that blockmaster has on record.
+
+With an older node plugin, a pod with an NVMe/TCP volume that is published after the rest was updated does not start:
+it stays in `ContainerCreating`, and blockvolume answers the connect with status 0x184 (Connect Invalid Host). No data
+is at risk. Update the node plugin on that node; kubelet tries again, and the pod starts. A volume that an older
+driver has attached goes on as it is until it is attached the next time.
+
+If a pod stays in `ContainerCreating` because `volume ... is attached to node ...`, Kubernetes still has a
+VolumeAttachment of the volume for that node (`kubectl get volumeattachment`), or the CSI controller could not ask for
+it: its log says which. Once that VolumeAttachment is gone, the next try attaches the volume, also when it was removed
+by hand. If the CSI controller was rolled back to a release that does not record the node, update it again and then
+delete the pod that waits.
+
 ### Same-Node Placement Control
 
 The alpha iSCSI frontend is loopback by default:

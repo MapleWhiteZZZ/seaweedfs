@@ -147,7 +147,9 @@ service LifecycleService {
     rpc RetireHost(RetireHostRequest) returns (RetireHostResponse);
     // AttachVolume records the one node (of the CSI driver, not a server id)
     // that may use the volume. Refused (FAILED_PRECONDITION) while another
-    // node has it. For the node that has it, nothing changes.
+    // node has it. For the node that has it, nothing changes. It answers once
+    // the primary's frontend goes by the record (attachment_in_force), or
+    // UNAVAILABLE, and the call can be made again.
     rpc AttachVolume(AttachVolumeRequest) returns (AttachVolumeResponse);
     // DetachVolume takes the volume from the node. A node that does not have
     // it is answered OK and changes nothing, so a late or repeated call never
@@ -270,6 +272,11 @@ message HeartbeatSlot {
     // role_admission_failed for the G1 latch. Set together with
     // eligible=false; empty when healthy.
     string unhealthy_reason = 13;
+    // attachment_in_force is the number of the node attachment that this
+    // replica's frontend goes by: no command of another node runs any more,
+    // and none gets in. 0: none yet. Absent: the frontend does not go by it
+    // (an older binary, iSCSI), and nobody waits for it.
+    optional uint64 attachment_in_force = 17;
 }
 
 // FrontendTarget — read-only frontend publication fact reported by
@@ -403,6 +410,16 @@ message AssignmentFact {
     // only at level 1; absent (an older master, or no assignment yet) means
     // level 0.
     uint32 format_level = 19;
+    // The node that has the volume (AttachVolume). Absent: there is no record,
+    // and the frontend takes every node. A change is sent at the same
+    // generation, to every replica of the volume.
+    NodeAttachment attached_node = 22;
+}
+
+// NodeAttachment is blockmaster's record of the one node that has a volume.
+message NodeAttachment {
+    string node_id = 1; // empty: detached, no node has it
+    uint64 number = 2;  // grows with every change of the record
 }
 
 // PrimaryKind is how a line made its primary the primary.

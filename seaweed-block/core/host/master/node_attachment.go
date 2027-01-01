@@ -43,6 +43,8 @@ type nodeAttachments struct {
 	dir  string // "": memory only
 	last uint64
 	vols map[string]nodeAttachment
+	// changed[volume] is closed (and dropped) when the volume's record changes.
+	changed map[string]chan struct{}
 	// unsure: a write of the file failed, and it may have gone to the disk all
 	// the same. The next call writes the file again before it answers.
 	unsure bool
@@ -54,7 +56,7 @@ var errAttachedElsewhere = errors.New("the volume is attached to another node")
 func loadNodeAttachments(dir string) (*nodeAttachments, error) {
 	// From the clock: a file that is lost, or is an older copy, gives no number
 	// a second time.
-	a := &nodeAttachments{dir: dir, last: uint64(time.Now().UnixMicro()), vols: map[string]nodeAttachment{}}
+	a := &nodeAttachments{dir: dir, last: uint64(time.Now().UnixMicro()), vols: map[string]nodeAttachment{}, changed: map[string]chan struct{}{}}
 	if dir == "" {
 		return a, nil
 	}
@@ -114,7 +116,46 @@ func (a *nodeAttachments) detach(volume, node string) error {
 func (a *nodeAttachments) setLocked(volume, node string) error {
 	vols, next := maps.Clone(a.vols), a.last+1
 	vols[volume] = nodeAttachment{Node: node, Number: next}
-	return a.storeLocked(next, vols)
+	if err := a.storeLocked(next, vols); err != nil {
+		return err
+	}
+	a.notifyLocked(volume)
+	return nil
+}
+
+// watch returns a channel closed at the next change of the volume's record.
+func (a *nodeAttachments) watch(volume string) <-chan struct{} {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	ch, ok := a.changed[volume]
+	if !ok {
+		ch = make(chan struct{})
+		a.changed[volume] = ch
+	}
+	return ch
+}
+
+func (a *nodeAttachments) notifyLocked(volume string) {
+	if ch, ok := a.changed[volume]; ok {
+		close(ch)
+		delete(a.changed, volume)
+	}
+}
+
+func (a *nodeAttachments) get(volume string) (nodeAttachment, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	r, ok := a.vols[volume]
+	return r, ok
+}
+
+// wire is the volume's record as an assignment carries it, nil without one.
+func (a *nodeAttachments) wire(volume string) *control.NodeAttachment {
+	r, ok := a.get(volume)
+	if !ok {
+		return nil
+	}
+	return &control.NodeAttachment{NodeId: r.Node, Number: r.Number}
 }
 
 // forget drops the record of a deleted volume.
@@ -129,7 +170,11 @@ func (a *nodeAttachments) forget(volume string) error {
 	}
 	vols := maps.Clone(a.vols)
 	delete(vols, volume)
-	return a.storeLocked(a.last, vols)
+	if err := a.storeLocked(a.last, vols); err != nil {
+		return err
+	}
+	a.notifyLocked(volume)
+	return nil
 }
 
 // settleLocked makes the file say what is in memory again after a failed write.
@@ -159,31 +204,76 @@ func (a *nodeAttachments) storeLocked(last uint64, vols map[string]nodeAttachmen
 	return nil
 }
 
-// AttachVolume records the node that may use the volume.
+// attachWait bounds how long an attach waits for the primary. The CSI attacher
+// gives a call 15 s by default, and calls again.
+const attachWait = 10 * time.Second
+
+// attachPoll is how often the wait looks at the primary's last heartbeat.
+const attachPoll = 50 * time.Millisecond
+
+// AttachVolume records the node that may use the volume, and answers once the
+// primary goes by the record: from then on no write of a node before can reach
+// the volume. Only the attach waits, never the detach: a volume whose primary is
+// gone can still be detached from a node that is taken down.
 func (s *services) AttachVolume(ctx context.Context, req *control.AttachVolumeRequest) (*control.AttachVolumeResponse, error) {
 	volume, node := req.GetVolumeId(), req.GetNodeId()
 	if volume == "" || node == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume_id and node_id are required")
 	}
+	if err := s.recordAttach(ctx, volume, node); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, attachWait)
+	defer cancel()
+	tick := time.NewTicker(attachPoll)
+	defer tick.Stop()
+	for {
+		r, _ := s.host.nodes.get(volume)
+		if r.Node != node {
+			return nil, status.Errorf(codes.Aborted, "volume %q was detached from node %q during the attach", volume, node)
+		}
+		if s.attachmentInForce(volume, r.Number) {
+			return &control.AttachVolumeResponse{}, nil
+		}
+		select {
+		case <-tick.C:
+		case <-ctx.Done():
+			return nil, status.Errorf(codes.Unavailable, "volume %q: its primary has not confirmed yet that only node %q gets in", volume, node)
+		}
+	}
+}
+
+// attachmentInForce: the frontend of the volume's primary goes by record number,
+// or does not go by any.
+func (s *services) attachmentInForce(volume string, number uint64) bool {
+	line, ok := s.host.Publisher().VolumeAuthorityLine(volume)
+	if !ok || !line.Assigned {
+		return false
+	}
+	_, slot, ok := s.host.holderSlotFact(volume, line.ReplicaID, line.Epoch)
+	return ok && (slot.AttachmentInForce == nil || *slot.AttachmentInForce == number)
+}
+
+func (s *services) recordAttach(ctx context.Context, volume, node string) error {
 	// A delete forgets the record under the same lock.
 	s.host.workspaceMu.Lock()
 	defer s.host.workspaceMu.Unlock()
 	if ctx.Err() != nil {
 		// The caller has given up, and may have detached the node since.
-		return nil, status.FromContextError(ctx.Err()).Err()
+		return status.FromContextError(ctx.Err()).Err()
 	}
 	if line, ok := s.host.Publisher().VolumeAuthorityLine(volume); !ok || !line.Assigned {
-		return nil, status.Errorf(codes.NotFound, "volume %q has no primary", volume)
+		return status.Errorf(codes.NotFound, "volume %q has no primary", volume)
 	}
 	holder, err := s.host.nodes.attach(volume, node)
 	if errors.Is(err, errAttachedElsewhere) {
-		return nil, lifecycleclient.WithReasonMetadata(status.New(codes.FailedPrecondition, err.Error()),
+		return lifecycleclient.WithReasonMetadata(status.New(codes.FailedPrecondition, err.Error()),
 			lifecycleclient.ReasonAttachedElsewhere, map[string]string{lifecycleclient.NodeMetadata: holder}).Err()
 	}
 	if err != nil {
-		return nil, status.Errorf(codes.Unavailable, "attach volume %q to node %q: %v", volume, node, err)
+		return status.Errorf(codes.Unavailable, "attach volume %q to node %q: %v", volume, node, err)
 	}
-	return &control.AttachVolumeResponse{}, nil
+	return nil
 }
 
 // DetachVolume takes the volume from the node.

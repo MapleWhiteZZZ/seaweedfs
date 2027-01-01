@@ -246,6 +246,7 @@ core/host/master/host.go	New	http.Server.ReadTimeout	1	per-call	NONE: no model r
 core/host/master/host.go	New	http.Server.WriteTimeout	1	per-call	NONE: no model row maps this file yet	one HTTP request or connection
 core/host/master/host.go	New	http.Server.IdleTimeout	1	per-call	NONE: no model row maps this file yet	one HTTP request or connection
 core/host/master/lifecycle_failure.go	lifecycleFailStop	time.AfterFunc	1	availability-contract	NONE: process-fault exit projection of INV-LIFECYCLE-FAILSTOP-001, no wire state	one-second exit deadline armed before logger; independent of blocked sink
+core/host/master/node_attachment.go	services.AttachVolume	context.WithTimeout	1	per-call	NONE: outside-model-scope: no model has the frontend's admission of a node.	the wait for the primary's heartbeat, 10 s; the CSI attacher calls again
 core/host/master/probe_round.go	roundEvidenceProvider.round	time.NewTimer	1	per-call	FencingRound.Deliver; FencingRound.Open	one probe round's evidence wait
 core/host/master/product_loop.go	decideEach	time.AfterFunc	1	control-timer	FencingRound.Decide; PromoSelect.Promote; Promotion.Decide	a volume's turn at the promotion gates: after it the next volume is decided beside it
 core/host/master/services.go	services.deleteHolderEvidence	context.WithTimeout	1	per-call	NONE: outside-model-scope: Startup, host, status or operator deadline is an implementation operation outside the signed record path.	one RPC or request
@@ -282,6 +283,7 @@ core/host/volume/chunk_control.go	chunkControl.deleteSnapshotOperation	time.Afte
 core/host/volume/chunk_sync.go	chunkControl.runSyncs	time.After	1	control-timer	CutTime.Admit	pause between two tries for a slot of the server; no try is given up while the process lives
 core/host/volume/chunk_sync.go	chunkControl.syncTurn	time.After	1	control-timer	CutTime.Admit	pause between two looks at the volume capture; a stop ends the wait
 core/host/volume/host.go	Host.runRoleRetry	time.After	1	control-timer	NONE: outside-model-scope: Startup, host, status or operator deadline is an implementation operation outside the signed record path.	role retry delay
+core/host/volume/attachment_gate.go	Host.settleAttachment	context.WithTimeout	1	per-call	NONE: outside-model-scope: no model has the frontend's admission of a node.	the wait before a replica becomes the primary for the last command of the node before, 5 s; the fact comes again with the next stream
 core/host/volume/host.go	Host.runHeartbeat	context.WithTimeout	1	per-call	NONE: outside-model-scope: Startup, host, status or operator deadline is an implementation operation outside the signed record path.	one RPC or request
 core/host/volume/host.go	Host.runSubscribe	time.After	1	control-timer	NONE: outside-model-scope: Startup, host, status or operator deadline is an implementation operation outside the signed record path.	subscribe retry backoff
 core/host/volume/host.go	Host.applyFactAt	context.WithTimeout	1	per-call	NONE: outside-model-scope: Startup, host, status or operator deadline is an implementation operation outside the signed record path.	one epoch-start write and its ship
