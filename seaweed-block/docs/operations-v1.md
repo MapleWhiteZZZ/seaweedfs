@@ -660,7 +660,10 @@ volume has an XFS that shut down or an ext4 that the kernel made read-only or
 that refuses each write since its journal aborted, or whose disk the kernel took
 away. It deletes only a pod that a controller (a StatefulSet, a Deployment)
 replaces; another one it names in its log. So it does with the pod of a Job: the
-Job counts the deletion as a failure, and with `backoffLimit: 0` it ends. The value is off by default, because
+Job counts the deletion as a failure, and with `backoffLimit: 0` it ends. It
+also deletes a pod that could not start for 30 s, because its volume is still
+mounted on the node and that mount has no live path: after a forced deletion the
+new pod can be there before the old mount is gone. The value is off by default, because
 it gives the CSI service account the right to list and delete pods in every
 namespace. Kubelet keeps a mount as long as a pod on the
 node wants the volume. A StatefulSet makes its new pod when the old one is gone.
