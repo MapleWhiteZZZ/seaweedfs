@@ -71,6 +71,10 @@ blockmaster:
     kubernetes.io/hostname: node-a   # the node label of the node that keeps blockmaster's stores
 ```
 
+With one blockmaster, no volume gets another primary while that node is down. With three nodes,
+`blockmaster.peers` runs it on all of them, and another one takes over:
+[Several blockmasters](../../docs/blockmaster-peers.md#on-kubernetes).
+
 Install into the namespace that holds the TLS Secrets:
 
 ```bash

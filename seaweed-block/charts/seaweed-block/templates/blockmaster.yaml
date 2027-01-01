@@ -16,7 +16,28 @@
 {{- if and (ne (.Values.replication.ackProfile | default "best-effort") "best-effort") (not .Values.compat.launcherReplicationAckFlag) -}}
 {{- fail "replication.ackProfile other than best-effort requires compat.launcherReplicationAckFlag=true: without it the volumes run best-effort, which acknowledges a flush that no replica holds. A release that has volumes keeps replication.ackProfile=best-effort: the flag does not change them, and their primaries then stop serving" -}}
 {{- end -}}
-{{- if and .Values.blockmaster.stateHostPath (not (index (.Values.blockmaster.nodeSelector | default dict) "kubernetes.io/hostname")) -}}
+{{- $peers := .Values.blockmaster.peers -}}
+{{- $peerNodes := include "seaweed-block.blockmasterPeerNodes" . -}}
+{{- $hostname := index (.Values.blockmaster.nodeSelector | default dict) "kubernetes.io/hostname" -}}
+{{- if $peers -}}
+{{- if lt (len $peers) 3 -}}
+{{- fail "blockmaster.peers needs three nodes (or five): two stop as soon as one of them is gone" -}}
+{{- end -}}
+{{- if not .Values.blockmaster.stateHostPath -}}
+{{- fail "blockmaster.peers needs blockmaster.stateHostPath: with ephemeral state a peer forgets what it has confirmed whenever its pod restarts" -}}
+{{- end -}}
+{{- $running := lookup "apps/v1" "Deployment" .Release.Namespace "sw-blockmaster" -}}
+{{- if $running -}}
+{{- /* Peers that run already (they have an affinity) all have the state. */ -}}
+{{- if $running.spec.template.spec.affinity -}}{{- $hostname = "" -}}
+{{- else if not $hostname -}}{{- $hostname = index ($running.spec.template.spec.nodeSelector | default dict) "kubernetes.io/hostname" -}}
+{{- end -}}
+{{- end -}}
+{{- if and $hostname (not (hasPrefix (printf "- %q\n" $hostname) $peerNodes)) -}}
+{{- fail (printf "blockmaster.peers must start with the node that has blockmaster's stores, %s: the peers take over the state of the first one" $hostname) -}}
+{{- end -}}
+{{- end -}}
+{{- if and .Values.blockmaster.stateHostPath (not $peers) (not $hostname) -}}
 {{- fail "blockmaster.stateHostPath keeps blockmaster's stores on one node: set blockmaster.nodeSelector.kubernetes.io/hostname to that node (a broader selector can start it on another node, on an empty state path)" -}}
 {{- end -}}
 {{- $volumeState := include "seaweed-block.volumeStatePath" . -}}
@@ -47,12 +68,24 @@ metadata:
     {{- include "seaweed-block.labels" . | nindent 4 }}
     app: sw-blockmaster
 spec:
+  {{- if $peers }}
+  # One on each node of blockmaster.peers (two on one node would need the same
+  # host ports), replaced one by one: the other two go on meanwhile.
+  replicas: {{ len $peers }}
+  minReadySeconds: 10
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 0
+  {{- else }}
   replicas: {{ .Values.blockmaster.replicas }}
   # blockmaster uses the host network and, with a state path, is pinned to
   # one node: a rolling update's new pod can never start beside the old one
   # (same host ports, only that node). An upgrade stops the old pod first.
   strategy:
     type: Recreate
+  {{- end }}
   selector:
     matchLabels:
       app: sw-blockmaster
@@ -65,9 +98,21 @@ spec:
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
       serviceAccountName: {{ include "seaweed-block.fullname" . }}-master
+      {{- if $peers }}
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/hostname
+                    operator: In
+                    values:
+                      {{- $peerNodes | nindent 22 }}
+      {{- else }}
       {{- with .Values.blockmaster.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
+      {{- end }}
       {{- end }}
       {{- if .Values.blockmaster.stateHostPath }}
       initContainers:
@@ -140,6 +185,10 @@ spec:
             - "--tls-client-ca=/etc/sw-block/tls/ca.crt"
             - "--role-file=/etc/sw-block/roles/roles"
             - "--audit-log=/var/lib/sw-block/audit.log"
+            {{- if $peers }}
+            - "--peers={{ include "seaweed-block.blockmasterPeers" . }}"
+            - "--peer-dir=/var/lib/sw-block/peer"
+            {{- end }}
             - "--launcher-master-tls-secret-prefix={{ .Values.tls.nodeSecretPrefix }}"
             {{- if .Values.blockmaster.failbackRuntimeRPC }}
             - "--failback-runtime-rpc"
@@ -152,6 +201,10 @@ spec:
           ports:
             - name: grpc
               containerPort: {{ .Values.blockmaster.listenPort }}
+            {{- if $peers }}
+            - name: peers
+              containerPort: {{ .Values.blockmaster.peerPort }}
+            {{- end }}
             {{- if .Values.blockmaster.frontendPublicationRuntimeHTTP }}
             - name: frontend-http
               containerPort: {{ .Values.blockmaster.frontendPublicationRuntimePort }}

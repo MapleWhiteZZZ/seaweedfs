@@ -40,6 +40,28 @@ helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
 {{- printf "%s.%s.svc.cluster.local:%v" .Values.blockmaster.serviceName .Release.Namespace .Values.blockmaster.listenPort -}}
 {{- end -}}
 
+{{/* blockmaster's --peers: the nodes named in blockmaster.peers, at their internalIP. "" without peers. */}}
+{{- define "seaweed-block.blockmasterPeers" -}}
+{{- $values := .Values -}}
+{{- range $i, $name := .Values.blockmaster.peers -}}
+{{- $ip := "" -}}
+{{- range $values.blockNodes -}}{{- if eq .name $name -}}{{- $ip = .internalIP -}}{{- end -}}{{- end -}}
+{{- if not $ip -}}{{- fail (printf "blockmaster.peers: %q is not the name of one of blockNodes" $name) -}}{{- end -}}
+{{- if $i -}},{{- end -}}
+{{- printf "%s:%v" $ip $values.blockmaster.peerPort -}}
+{{- end -}}
+{{- end -}}
+
+{{/* The Kubernetes nodes of blockmaster.peers, one per line. */}}
+{{- define "seaweed-block.blockmasterPeerNodes" -}}
+{{- $values := .Values -}}
+{{- range $i, $name := .Values.blockmaster.peers -}}
+{{- if $i }}
+{{ end -}}
+{{- range $values.blockNodes -}}{{- if eq .name $name -}}- {{ default .name .kubernetesNode | quote }}{{- end -}}{{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "seaweed-block.expectedSlotsPerVolume" -}}
 {{- if gt (int .Values.replication.expectedSlotsPerVolume) 0 -}}
 {{- .Values.replication.expectedSlotsPerVolume -}}

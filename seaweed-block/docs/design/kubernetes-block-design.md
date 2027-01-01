@@ -282,7 +282,7 @@ Status per feature is in [Kubernetes status](../kubernetes-status.md) and [what 
 - **Not implemented:** snapshots, clones and restore (`VolumeContentSource` is not read), expansion (no `EXPAND_VOLUME`; the StorageClass sets `allowVolumeExpansion: false`), `ListVolumes`, `GetCapacity`. They fall through to the CSI "unimplemented" stubs.
 - **Access modes:** `ReadWriteOnce` only (`SINGLE_NODE_WRITER`); RWX and ROX are refused.
 - **Raw block volumes** are refused: create and stage answer InvalidArgument before anything is provisioned or attached.
-- **No topology-aware provisioning**, one RF per cluster on the failover path, and a single blockmaster (no master high availability).
+- **No topology-aware provisioning**, one RF per cluster on the failover path, and by default a single blockmaster (with `blockmaster.peers`, [three](../blockmaster-peers.md#on-kubernetes)).
 - **Security:** the chart's clients that call blockmaster (the CSI controller and node plugin, the status operator, the failback executor and the volume hosts) use mutual TLS, using client certificates mapped to roles; volume hosts have one certificate per host, not per volume. The chart runs blockmaster on the pod network only with mutual TLS. On the data path, iSCSI can use CHAP (off by default); NVMe/TCP has no authentication. Neither is encrypted.
 
 ## 10. Invariants and tests

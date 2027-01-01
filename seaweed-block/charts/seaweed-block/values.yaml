@@ -30,6 +30,13 @@ appNamespace: default
 blockmaster:
   replicas: 1
   nodeSelector: {}
+  # Three names (or five) of blockNodes: blockmaster then runs on each of them,
+  # one decides, and another one takes over when its node is gone. Empty: one
+  # blockmaster, and while its node is down no volume gets another primary.
+  # The first one must be the node that has the stores of a release that runs
+  # already. replicas and nodeSelector do not apply.
+  peers: []
+  peerPort: 9335
   serviceName: blockmaster
   listenPort: 9333
   failbackRuntimeRPC: false
