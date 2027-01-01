@@ -71,6 +71,13 @@ type SCSIResult struct {
 	ASCQ     uint8
 	// Reason is diagnostic only; carried forward to SCSIError.
 	Reason string
+
+	refused bool // BUSY for lack of replicas, not of room: see frontend.Refusals
+}
+
+// notServed reports whether r says that this replica does not serve the volume.
+func (r SCSIResult) notServed() bool {
+	return r.Status == StatusCheckCondition && r.SenseKey == SenseNotReady
 }
 
 // AsError returns a non-nil *SCSIError iff r.Status != Good.
@@ -836,13 +843,13 @@ func absentLUN(cdb [16]byte) SCSIResult {
 // mapBackendError only maps the shared retry class to SCSI status/sense.
 func mapBackendError(ctx context.Context, err error, op string) SCSIResult {
 	result := SCSIResult{Status: StatusCheckCondition, SenseKey: SenseNotReady, ASC: ASCNotReady, Reason: "backend error on " + op + ": " + err.Error()}
-	switch frontend.ClassifyBackendError(ctx, err) {
+	switch class := frontend.ClassifyBackendError(ctx, err); class {
 	case frontend.BackendErrorBusy, frontend.BackendErrorNotReady:
 		// A transient refusal is BUSY and not NOT READY, which the initiator inside
 		// QEMU gives its guest as an I/O error. Linux waits after either, but NOT
 		// READY also uses up the command's retries: if the connection is lost after
 		// that, the command fails.
-		return SCSIResult{Status: StatusBusy, Reason: result.Reason}
+		return SCSIResult{Status: StatusBusy, Reason: result.Reason, refused: class == frontend.BackendErrorNotReady}
 	case frontend.BackendErrorStale:
 		result.ASC, result.ASCQ = ASCStaleLineage, ASCQStaleLineage
 	case frontend.BackendErrorClosed:

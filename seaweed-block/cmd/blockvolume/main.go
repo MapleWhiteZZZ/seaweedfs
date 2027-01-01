@@ -377,6 +377,7 @@ func parseFlagsWithOutput(args []string, readFile func(string) ([]byte, error), 
 			"Use it if a host has to go on with the volume when the primary's machine fails: no write that it saw complete is missing at the next primary. "+
 			"The price: a write without a Flush waits for those disks too. "+
 			"An NVMe/TCP or iSCSI host sees a disk without a volatile write cache. Give it to every replica of the volume. "+
+			"A replica that is not the primary, or whose writes do not complete, ends the connection of such a host and takes none: the host keeps the guest's I/O, connects again and finds the new primary. "+
 			"Requires --durable-root and --replication-ack sync-quorum or sync-all")
 	fs.BoolVar(&f.version, "version", false, "print build provenance and exit")
 	fs.StringVar(&f.volumeLockDirTestOnly, volumeLockDirTestOnlyFlag, "", "")

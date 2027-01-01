@@ -281,6 +281,16 @@ func (s *Session) watchANAChangeNotice(ana ANAProvider) {
 	for {
 		select {
 		case <-ticker.C:
+			if s.handler.writeThrough() && ana.ANAState() != ANAOptimized {
+				// The host is not told: it would send no I/O here, and wait for this
+				// path as long as it is connected. What it sends ends the connection.
+				if s.notActive.Note(true) {
+					s.closeNotServed()
+					return
+				}
+				continue
+			}
+			s.notActive.Note(false)
 			cid, ok := s.ctrl.completeAERForANA(ana)
 			if !ok {
 				continue
