@@ -7,6 +7,7 @@ import (
 	"log"
 	"net"
 	"sync"
+	"sync/atomic"
 
 	"github.com/seaweedfs/seaweed-block/core/storage"
 )
@@ -64,6 +65,7 @@ type BridgeDurableAckCallback func(replicaID ReplicaID, sessionID, acknowledgedL
 // sink.DrainBacklog returns (P2c-slice B-2 lifecycle).
 type PrimaryBridge struct {
 	epochRows func() []byte // see SetEpochRows
+	asksHeld  bool          // see AskForHeldChunks
 
 	store storage.LogicalStorage
 	coord *PeerShipCoordinator
@@ -132,6 +134,16 @@ func NewPrimaryBridge(store storage.LogicalStorage, coord *PeerShipCoordinator, 
 func (b *PrimaryBridge) SetEpochRows(fn func() []byte) {
 	b.mu.Lock()
 	b.epochRows = fn
+	b.mu.Unlock()
+}
+
+// AskForHeldChunks says whether the replica answers which chunks it holds: a
+// session then sends only the others. It takes effect with epoch rows, on a
+// store that records the last write of each chunk.
+func (b *PrimaryBridge) AskForHeldChunks(answers bool) {
+	_, records := b.store.(storage.LastWriteRecorder)
+	b.mu.Lock()
+	b.asksHeld = answers && records
 	b.mu.Unlock()
 }
 
@@ -233,6 +245,7 @@ func (b *PrimaryBridge) startRebuildSessionLocked(ctx context.Context, conn net.
 	}
 	sender.epoch = epoch
 	sender.epochRows = b.epochRows
+	sender.asksHeld = b.asksHeld && b.epochRows != nil
 	sender.holdFloor = true // released once onClose returned, below
 	sender.SetOnDurableAck(func(rid ReplicaID, sid, acknowledgedLSN, primaryS, primaryH uint64) {
 		b.mu.Lock()
@@ -434,6 +447,8 @@ func (b *PrimaryBridge) PushLiveWrite(replicaID ReplicaID, lba uint32, lsn uint6
 type ReplicaBridge struct {
 	store storage.LogicalStorage
 	gate  DualLaneGate
+
+	broken atomic.Pointer[heldSoFar] // what a session that broke off has left
 }
 
 // NewReplicaBridge constructs a bridge bound to the replica's substrate.
@@ -454,7 +469,7 @@ func NewReplicaBridgeWithGate(store storage.LogicalStorage, gate DualLaneGate) *
 // Caller spawns this in a goroutine per accepted connection.
 func (b *ReplicaBridge) Serve(ctx context.Context, conn net.Conn) (uint64, error) {
 	receiver := NewReceiver(b.store, conn)
-	receiver.gate = b.gate
+	receiver.gate, receiver.broken = b.gate, &b.broken
 	// Caller is responsible for closing conn on return; wire the
 	// ctx through a goroutine that closes the conn on cancel so
 	// receiver.Run returns from its blocking read.
