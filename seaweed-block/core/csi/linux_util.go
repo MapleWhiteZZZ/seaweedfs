@@ -407,7 +407,10 @@ func (r *realNVMeUtil) Connect(ctx context.Context, transport FrontendTransport,
 	}
 	identity := nodeNVMeHostIdentity(r.nodeID)
 	cmd := exec.CommandContext(ctx, "nvme", "connect", "-t", string(transport), "-a", host, "-s", port, "-n", nqn,
-		"--hostnqn", identity.nqn, "--hostid", identity.id)
+		"--hostnqn", identity.nqn, "--hostid", identity.id,
+		// docs/operator-guide.md, "Host connect settings", says why. The
+		// kernel's own are 600 and 10.
+		"--ctrl-loss-tmo=180", "--reconnect-delay=2")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		if nvmeConnectAlreadyConnected(string(out)) {
