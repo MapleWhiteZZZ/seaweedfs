@@ -71,6 +71,18 @@ var serial = big.NewInt(100)
 // localhost and any extra IP addresses.
 func (ca *CA) Issue(t testing.TB, cn string, notAfter time.Time, extraIPs ...net.IP) *Leaf {
 	t.Helper()
+	return ca.issue(t, cn, notAfter, []string{"localhost"}, append([]net.IP{net.ParseIP("127.0.0.1")}, extraIPs...))
+}
+
+// IssueNamed signs a leaf certificate that is valid for an hour and for these
+// DNS names only.
+func (ca *CA) IssueNamed(t testing.TB, cn string, names ...string) *Leaf {
+	t.Helper()
+	return ca.issue(t, cn, time.Now().Add(time.Hour), names, nil)
+}
+
+func (ca *CA) issue(t testing.TB, cn string, notAfter time.Time, names []string, ips []net.IP) *Leaf {
+	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -83,8 +95,8 @@ func (ca *CA) Issue(t testing.TB, cn string, notAfter time.Time, extraIPs ...net
 		NotAfter:     notAfter,
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
-		DNSNames:     []string{"localhost"},
-		IPAddresses:  append([]net.IP{net.ParseIP("127.0.0.1")}, extraIPs...),
+		DNSNames:     names,
+		IPAddresses:  ips,
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.Cert, &key.PublicKey, ca.key)
 	if err != nil {
