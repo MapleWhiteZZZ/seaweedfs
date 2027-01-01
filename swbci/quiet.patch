@@ -1,0 +1,43 @@
+diff --git a/seaweed-block/core/authority/primary_boot_grace.go b/seaweed-block/core/authority/primary_boot_grace.go
+index dc6176a2d3..315aaddca2 100644
+--- a/seaweed-block/core/authority/primary_boot_grace.go
++++ b/seaweed-block/core/authority/primary_boot_grace.go
+@@ -267,16 +267,20 @@ func (c *TopologyController) PrimaryBootGrace() time.Duration {
+ // FreshSlotCandidate returns the replica's own fresh heartbeat slot for
+ // the volume, with the reporting server's reachability and eligibility
+ // folded in. It reports false when no fresh slot exists, or when more
+-// than one fresh server claims the replica.
+-func (ss storeSnapshot) FreshSlotCandidate(volumeID, replicaID string) (ReplicaCandidate, bool) {
++// than one fresh server claims the replica. The promotion gate reads
++// several slots of each volume on every tick, so the store is not copied.
++func (st *ObservationStore) FreshSlotCandidate(volumeID, replicaID string) (ReplicaCandidate, bool) {
++	st.mu.Lock()
++	defer st.mu.Unlock()
++	now := st.now()
+ 	var out ReplicaCandidate
+ 	found := false
+-	for id, obs := range ss.observations {
+-		if ss.serverFreshness[id] != ServerFresh {
++	for _, obs := range st.observations {
++		if now.After(obs.ExpiresAt) {
+ 			continue
+ 		}
+ 		for _, s := range obs.Slots {
+-			if s.VolumeID != volumeID || s.ReplicaID != replicaID || slotExpired(s, obs, ss.evaluatedAt) {
++			if s.VolumeID != volumeID || s.ReplicaID != replicaID || slotExpired(s, obs, now) {
+ 				continue
+ 			}
+ 			if found {
+diff --git a/seaweed-block/core/host/master/product_loop.go b/seaweed-block/core/host/master/product_loop.go
+index f1236709f7..f6b053f668 100644
+--- a/seaweed-block/core/host/master/product_loop.go
++++ b/seaweed-block/core/host/master/product_loop.go
+@@ -1496,7 +1496,7 @@ func (h *Host) freshCurrentSlot(volumeID, replicaID string) (authority.ReplicaCa
+ 	if h.obs == nil {
+ 		return authority.ReplicaCandidate{}, false
+ 	}
+-	return h.obs.Store().Snapshot().FreshSlotCandidate(volumeID, replicaID)
++	return h.obs.Store().FreshSlotCandidate(volumeID, replicaID)
+ }
+ 
+ // inCreationPhase is the one decision of the creation phase, which every
