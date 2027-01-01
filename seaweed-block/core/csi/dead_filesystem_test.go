@@ -15,6 +15,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // deadFilesystemMountinfo has one volume per line pair: its staging mount and
@@ -47,9 +48,11 @@ func TestPodsOnDeadFilesystems(t *testing.T) {
 		[4]string{"ext4-shutdown", "8:80", "rw,relatime", "ext4 /dev/sdf rw,shutdown"},
 		[4]string{"asked-ro", "8:96", "ro,relatime", "ext4 /dev/sdg ro"},
 		[4]string{"absent", "8:112", "rw,relatime", "ext4 /dev/sdh rw"},
+		[4]string{"ext4-aborted", "8:128", "rw,relatime", "ext4 /dev/sdi rw"},
+		[4]string{"xfs-not-asked", "8:144", "rw,relatime", "xfs /dev/sdi rw"},
 	) + deadFilesystemMountinfo("/var/lib/kubelet/plugins/kubernetes.io/csi/other.example.com/", testPodsDir,
 		[4]string{"other", "9:0", "rw", "ext4 /dev/x ro"}) + "short line\n"
-	got := podsOnDeadFilesystems(info, func(path string) error {
+	dead, got := podsOnDeadFilesystems(info, func(path string) error {
 		switch {
 		case strings.Contains(path, "/xfs-down/"):
 			return &os.PathError{Op: "lstat", Path: path, Err: syscall.EIO}
@@ -57,11 +60,66 @@ func TestPodsOnDeadFilesystems(t *testing.T) {
 			return &os.PathError{Op: "lstat", Path: path, Err: syscall.ENOENT}
 		}
 		return nil
-	})
-	want := []string{"uid-ext4-emergency", "uid-ext4-ro", "uid-ext4-shutdown", "uid-xfs-down"}
+	}, func(device string) bool { return device == "8:128" || device == "8:144" })
+	want := []string{"uid-ext4-aborted", "uid-ext4-emergency", "uid-ext4-ro", "uid-ext4-shutdown", "uid-xfs-down"}
 	if uids := slices.Sorted(maps.Keys(got)); !slices.Equal(uids, want) {
 		t.Fatalf("pods %v, want %v", uids, want)
 	}
+	if got["uid-xfs-down"] != "8:16" || dead["8:16"] == "" || len(dead) != len(want) {
+		t.Fatalf("dead %v, pods on them %v", dead, got)
+	}
+}
+
+// An ext4 whose mount says nothing has stopped when its count of errors grew
+// since it was first seen and the last one is a write that it refused. The
+// superblock keeps the errors of earlier mounts: those do not count.
+func TestExt4RefusesWritesSinceItsJournalAborted(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "fs/ext4")
+	set := func(disk, count, function, code string) {
+		t.Helper()
+		for name, v := range map[string]string{"errors_count": count, "last_error_func": function, "last_error_errcode": code} {
+			if err := os.MkdirAll(filepath.Join(dir, disk), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, disk, name), []byte(v+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	sys := filepath.Dir(filepath.Dir(dir))
+	if err := os.MkdirAll(filepath.Join(sys, "dev/block"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../../devices/pci/block/sdb", filepath.Join(sys, "dev/block/8:16")); err != nil {
+		t.Fatal(err)
+	}
+	e := &ext4Errors{sysfs: sys}
+	expect := func(want bool, when string) {
+		t.Helper()
+		if got := e.journalAborted("8:16"); got != want {
+			t.Fatalf("%s: aborted %v, want %v", when, got, want)
+		}
+	}
+	expect(false, "not in sysfs")
+	set("sdb", "3", "ext4_journal_check_start", "2")
+	expect(false, "errors of an earlier mount")
+	expect(false, "errors of an earlier mount, seen again")
+	set("sdb", "4", "ext4_lookup", "5")
+	expect(false, "another error, with which it goes on")
+	set("sdb", "5", "ext4_journal_check_start", "2")
+	expect(true, "a write refused")
+	set("sdb", "6", "__ext4_new_inode", "8")
+	expect(true, "a write refused further up")
+	expect(true, "no more writes since")
+
+	// The next mount has another directory, and the count that the disk keeps.
+	if err := os.Rename(filepath.Join(dir, "sdb"), filepath.Join(dir, "old")); err != nil {
+		t.Fatal(err)
+	}
+	set("sdb", "7", "ext4_journal_check_start", "2")
+	expect(false, "mounted again")
+	set("sdb", "8", "ext4_journal_check_start", "2")
+	expect(true, "a write refused after it was mounted again")
 }
 
 // kubernetesPods answers as the API does, with the pods that it has.
@@ -121,7 +179,8 @@ func TestDeadFilesystemPodsAreDeletedWhenAControllerReplacesThem(t *testing.T) {
 	}
 	buf := &strings.Builder{}
 	d := &DeadFilesystemPods{Pods: pods, Logger: log.New(buf, "", 0), mountinfo: info, lstat: func(string) error { return nil }}
-	look := func() error { k.requests = nil; return d.look(context.Background()) }
+	now := time.Unix(1, 0)
+	look := func() error { k.requests = nil; now = now.Add(time.Hour); return d.look(context.Background(), now) }
 
 	write("rw", "dead", "dead-bare")
 	if err := look(); err != nil || len(k.requests) != 0 {
@@ -156,4 +215,88 @@ func TestDeadFilesystemPodsAreDeletedWhenAControllerReplacesThem(t *testing.T) {
 	if err := look(); err == nil {
 		t.Error("no error without a token")
 	}
+}
+
+// A new pod that is on the node before the last one is gone gets the same dead
+// mount. It is deleted too, after a pause that doubles up to five minutes, and
+// the log says what to do. A mount that works again ends the count.
+func TestPodsThatGetTheSameDeadMountAreDeletedEverMoreRarely(t *testing.T) {
+	info := filepath.Join(t.TempDir(), "mountinfo")
+	write := func(state, pod string, more ...string) {
+		t.Helper()
+		out := "100 22 8:16 / " + testStagingDir + "v/globalmount rw - ext4 /dev/sdb " + state + "\n"
+		for _, name := range append(more, pod) {
+			out += "101 22 8:16 / " + testPodsDir + name + "/volumes/kubernetes.io~csi/pv/mount rw - ext4 /dev/sdb " + state + "\n"
+		}
+		if err := os.WriteFile(info, []byte(out), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pods := &fakeNodePods{}
+	buf := &strings.Builder{}
+	d := &DeadFilesystemPods{Pods: pods, Logger: log.New(buf, "", 0), Interval: 10 * time.Second, mountinfo: info, lstat: func(string) error { return nil }}
+	var now time.Time
+	run := func(seconds int) (at []int) {
+		t.Helper()
+		for s := 0; s < seconds; s += 10 {
+			n := len(pods.deleted)
+			if err := d.look(context.Background(), now.Add(time.Duration(s)*time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if len(pods.deleted) > n {
+				at = append(at, s)
+			}
+		}
+		now = now.Add(time.Duration(seconds) * time.Second)
+		return at
+	}
+	write("ro", "a")
+	if got, want := run(1300), []int{0, 10, 30, 70, 150, 310, 610, 910, 1210}; !slices.Equal(got, want) {
+		t.Fatalf("deleted at %v s, want %v", got, want)
+	}
+	if got := strings.Count(buf.String(), "Scale what owns it to 0 and back"); got != 7 {
+		t.Errorf("the log says %d times what to do, want from the third deletion on, 7:\n%s", got, buf.String())
+	}
+	// Between two pods only the staging mount is there: the count stays.
+	if err := os.WriteFile(info, []byte("100 22 8:16 / "+testStagingDir+"v/globalmount rw - ext4 /dev/sdb ro\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run(10)
+	write("ro", "b")
+	if got := run(100); len(got) != 0 {
+		t.Errorf("deleted at %v s although the pause is not over", got)
+	}
+	write("rw", "b")
+	run(10)
+	write("ro", "b", "a")
+	pods.deleted = nil
+	if got := run(20); !slices.Equal(got, []int{0, 10}) {
+		t.Errorf("after a mount that worked: deleted at %v s, want 0 and 10", got)
+	}
+	if want := []string{"a", "b", "a", "b"}; !slices.Equal(pods.deleted, want) {
+		t.Errorf("two pods on one mount: deleted %v, want %v", pods.deleted, want)
+	}
+	pods.fail = errors.New("no")
+	now = now.Add(time.Hour)
+	for range 2 {
+		if err := d.look(context.Background(), now); err == nil {
+			t.Error("a deletion that failed is taken for one that was done")
+		}
+	}
+}
+
+type fakeNodePods struct {
+	deleted []string
+	fail    error
+}
+
+func (f *fakeNodePods) List(context.Context) ([]NodePod, error) {
+	return []NodePod{{Name: "a", UID: "a", Replaced: true}, {Name: "b", UID: "b", Replaced: true}}, nil
+}
+
+func (f *fakeNodePods) Delete(_ context.Context, pod NodePod) error {
+	if f.fail == nil {
+		f.deleted = append(f.deleted, pod.UID)
+	}
+	return f.fail
 }

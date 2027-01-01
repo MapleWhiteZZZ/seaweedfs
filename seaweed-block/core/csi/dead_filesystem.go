@@ -5,8 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"os"
+	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -26,8 +29,21 @@ type DeadFilesystemPods struct {
 
 	mountinfo string             // /proc/self/mountinfo; tests replace it
 	lstat     func(string) error // tests replace it
-	told      map[string]bool    // pods without an owner that were logged
+	ext4      ext4Errors
+	told      map[string]bool         // pods without an owner that were logged
+	deleted   map[string]podDeletions // by device number, while it is dead
 }
+
+// podDeletions counts the deletions for one dead filesystem. Kubelet keeps a
+// mount as long as a pod on the node wants the volume, so a new pod that comes
+// to the node before the last one is gone gets the dead mount again. A
+// ReplicaSet makes such pods. They are deleted ever more rarely.
+type podDeletions struct {
+	n    int
+	next time.Time // none before
+}
+
+const maxPodDeletionPause = 5 * time.Minute
 
 // NodePod is what is needed of a pod to decide on it.
 type NodePod struct {
@@ -47,25 +63,24 @@ type NodePods interface {
 
 // Run looks each Interval until ctx ends.
 func (d *DeadFilesystemPods) Run(ctx context.Context) {
-	interval := d.Interval
-	if interval <= 0 {
-		interval = 10 * time.Second
+	if d.Interval <= 0 {
+		d.Interval = 10 * time.Second
 	}
-	ticker := time.NewTicker(interval)
+	ticker := time.NewTicker(d.Interval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if err := d.look(ctx); err != nil {
+			if err := d.look(ctx, time.Now()); err != nil {
 				d.Logger.Printf("DeadFilesystemPods: %v", err)
 			}
 		}
 	}
 }
 
-func (d *DeadFilesystemPods) look(ctx context.Context) error {
+func (d *DeadFilesystemPods) look(ctx context.Context, now time.Time) error {
 	path, lstat := d.mountinfo, d.lstat
 	if path == "" {
 		path = "/proc/self/mountinfo"
@@ -77,8 +92,9 @@ func (d *DeadFilesystemPods) look(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	dead := podsOnDeadFilesystems(string(raw), lstat)
-	if len(dead) == 0 {
+	dead, on := podsOnDeadFilesystems(string(raw), lstat, d.ext4.journalAborted)
+	maps.DeleteFunc(d.deleted, func(device string, _ podDeletions) bool { return dead[device] == "" })
+	if len(on) == 0 {
 		d.told = nil
 		return nil
 	}
@@ -89,11 +105,16 @@ func (d *DeadFilesystemPods) look(ctx context.Context) error {
 	if d.told == nil {
 		d.told = map[string]bool{}
 	}
+	if d.deleted == nil {
+		d.deleted = map[string]podDeletions{}
+	}
+	before := maps.Clone(d.deleted) // two pods can share a mount
 	var errs []error
 	for _, pod := range pods {
-		why, ok := dead[pod.UID]
+		device, ok := on[pod.UID]
+		why, last := dead[device], before[device]
 		switch {
-		case !ok || pod.Ending:
+		case !ok || pod.Ending || now.Before(last.next):
 		case !pod.Replaced:
 			if !d.told[pod.UID] {
 				d.told[pod.UID] = true
@@ -104,21 +125,26 @@ func (d *DeadFilesystemPods) look(ctx context.Context) error {
 				errs = append(errs, fmt.Errorf("delete pod %s/%s: %w", pod.Namespace, pod.Name, err))
 				continue
 			}
-			d.Logger.Printf("DeadFilesystemPods: deleted pod %s/%s: %s; the new pod gets a new mount", pod.Namespace, pod.Name, why)
+			d.deleted[device] = podDeletions{n: last.n + 1, next: now.Add(min(d.Interval<<min(last.n, 10), maxPodDeletionPause))}
+			d.Logger.Printf("DeadFilesystemPods: deleted pod %s/%s: %s", pod.Namespace, pod.Name, why)
+			if last.n >= 2 {
+				d.Logger.Printf("DeadFilesystemPods: that was deletion %d for this mount: each new pod is on this node before the last one is gone, and gets the same mount. Scale what owns it to 0 and back", last.n+1)
+			}
 		}
 	}
 	return errors.Join(errs...)
 }
 
-// podsOnDeadFilesystems returns, per pod UID, why the filesystem of a volume
-// of this driver that the pod has mounted is dead. Kubelet mounts a volume at
+// podsOnDeadFilesystems returns, per device number, why the filesystem of a
+// volume of this driver is dead, and per pod UID the dead one that it has
+// mounted. Kubelet mounts a volume at
 // plugins/kubernetes.io/csi/<driver>/<hash>/globalmount and binds that to
 // pods/<uid>/volumes/kubernetes.io~csi/<pv>/mount.
-func podsOnDeadFilesystems(mountinfo string, lstat func(string) error) map[string]string {
+func podsOnDeadFilesystems(mountinfo string, lstat func(string) error, journalAborted func(device string) bool) (dead, on map[string]string) {
 	const podVolume = "/volumes/kubernetes.io~csi/"
 	type mount struct{ device, point string }
 	var mounts []mount
-	dead := map[string]string{} // by device number
+	dead, on = map[string]string{}, map[string]string{}
 	for _, line := range strings.Split(mountinfo, "\n") {
 		f := strings.Fields(line)
 		sep := slices.Index(f, "-")
@@ -130,24 +156,28 @@ func podsOnDeadFilesystems(mountinfo string, lstat func(string) error) map[strin
 		if !strings.Contains(m.point, "/plugins/kubernetes.io/csi/"+DriverName+"/") {
 			continue
 		}
-		if why := deadFilesystem(m.point, strings.Split(f[5], ","), strings.Split(f[sep+3], ","), lstat); why != "" {
+		why := deadFilesystem(m.point, strings.Split(f[5], ","), strings.Split(f[sep+3], ","), lstat)
+		if f[sep+1] == "ext4" && journalAborted(m.device) && why == "" {
+			why = "its filesystem takes no more writes after an error of the disk"
+		}
+		if why != "" {
 			dead[m.device] = why
 		}
 	}
-	pods := map[string]string{}
 	for _, m := range mounts {
 		before, _, ok := strings.Cut(m.point, podVolume)
-		if why := dead[m.device]; ok && why != "" {
-			pods[before[strings.LastIndex(before, "/")+1:]] = why
+		if ok && dead[m.device] != "" {
+			on[before[strings.LastIndex(before, "/")+1:]] = m.device
 		}
 	}
-	return pods
+	return dead, on
 }
 
 // deadFilesystem says why the filesystem mounted at point has stopped for
 // good, or "". XFS shuts down: its root answers no lstat. ext4 goes read-only,
 // the filesystem and not the mount: a mount that was asked to be read-only has
-// both. Newer kernels leave it writable and say emergency_ro, or shutdown.
+// both. Newer kernels leave it writable and say emergency_ro, or shutdown; those
+// in between say neither, see ext4Errors.
 func deadFilesystem(point string, mountOptions, superOptions []string, lstat func(string) error) string {
 	if err := lstat(point); errors.Is(err, syscall.EIO) {
 		return "its filesystem has shut down after an error of the disk"
@@ -157,4 +187,55 @@ func deadFilesystem(point string, mountOptions, superOptions []string, lstat fun
 		return "its filesystem went read-only after an error of the disk"
 	}
 	return ""
+}
+
+// ext4Errors finds an ext4 that refuses each write since its journal aborted
+// while its mount still says rw and nothing else. The kernel of Rocky Linux 9.7
+// has such an ext4. Each refused write counts as an error in /sys/fs/ext4.
+type ext4Errors struct {
+	sysfs string // /sys; tests replace it
+	first map[string]ext4Seen
+}
+
+// ext4Seen is a filesystem when it was first seen: its directory in sysfs,
+// which another mount of the same disk does not have, and its errors by then.
+// The superblock keeps those of the mounts before.
+type ext4Seen struct {
+	dir    os.FileInfo
+	errors uint64
+}
+
+// journalAborted tells whether the ext4 on the disk with this number, as 8:16,
+// refused a write since it was first seen.
+func (e *ext4Errors) journalAborted(device string) bool {
+	sysfs := e.sysfs
+	if sysfs == "" {
+		sysfs = "/sys"
+	}
+	// The mount can name the disk by another path, the directory has the kernel's name.
+	disk, err := os.Readlink(filepath.Join(sysfs, "dev/block", device))
+	if err != nil {
+		return false
+	}
+	dir := filepath.Join(sysfs, "fs/ext4", filepath.Base(disk))
+	read := func(name string) string {
+		raw, _ := os.ReadFile(filepath.Join(dir, name))
+		return strings.TrimSpace(string(raw))
+	}
+	info, err := os.Stat(dir)
+	count, countErr := strconv.ParseUint(read("errors_count"), 10, 64)
+	if err != nil || countErr != nil {
+		return false
+	}
+	first, ok := e.first[device]
+	if !ok || !os.SameFile(first.dir, info) {
+		if e.first == nil {
+			e.first = map[string]ext4Seen{}
+		}
+		e.first[device] = ext4Seen{dir: info, errors: count}
+		return false
+	}
+	// 8 is the kernel's EXT4_ERR_EROFS: an operation failed on a read-only filesystem.
+	return count > first.errors &&
+		(read("last_error_func") == "ext4_journal_check_start" || read("last_error_errcode") == "8")
 }
