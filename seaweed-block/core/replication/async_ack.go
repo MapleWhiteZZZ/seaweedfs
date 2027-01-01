@@ -6,6 +6,11 @@ import (
 	"fmt"
 )
 
+var errNoPeerYet = errors.New("a replica of the volume is no peer yet: the master has not heard from it")
+
+// waitForPeerAcks waits for the answers of peerCount peers. rf is how many
+// replicas the volume has, the primary included: it is more than peerCount+1
+// while a replica is no peer yet, and such a replica acknowledges nothing.
 func waitForPeerAcks(
 	ctx context.Context,
 	mode DurabilityMode,
@@ -14,12 +19,18 @@ func waitForPeerAcks(
 	results <-chan peerWorkResult,
 	operation string,
 ) error {
-	if peerCount == 0 {
+	requiredPeerSuccesses := rf - 1
+	switch mode {
+	case DurabilitySyncQuorum:
+		requiredPeerSuccesses = rf / 2
+	case DurabilityBestEffort:
+		requiredPeerSuccesses = 0
+	}
+	if peerCount == 0 && requiredPeerSuccesses == 0 {
 		return nil
 	}
-	requiredPeerSuccesses := peerCount
-	if mode == DurabilitySyncQuorum {
-		requiredPeerSuccesses = rf / 2
+	if mode == DurabilitySyncQuorum && peerCount < requiredPeerSuccesses {
+		return durabilityAckError(ErrDurabilityQuorumLost, operation, 1, rf/2+1, errNoPeerYet)
 	}
 
 	successes := 0
@@ -61,7 +72,10 @@ func waitForPeerAcks(
 
 	switch mode {
 	case DurabilitySyncAll:
-		if failures > 0 {
+		if successes < requiredPeerSuccesses {
+			if failures == 0 {
+				firstErr = errNoPeerYet
+			}
 			return durabilityAckError(ErrDurabilityBarrierFailed, operation, successes+1, rf, firstErr)
 		}
 	case DurabilityBestEffort:
@@ -72,16 +86,18 @@ func waitForPeerAcks(
 	return nil
 }
 
+// waitForSyncAcks waits for the local fsync and the answers of peerCount
+// peers; rf as for waitForPeerAcks.
 func waitForSyncAcks(
 	ctx context.Context,
 	mode DurabilityMode,
 	targetLSN uint64,
+	rf int,
 	peerCount int,
 	localResult <-chan localSyncResult,
 	results <-chan peerWorkResult,
 ) error {
-	rf := peerCount + 1
-	requiredPeerSuccesses := peerCount
+	requiredPeerSuccesses := rf - 1
 	if mode == DurabilitySyncQuorum {
 		requiredPeerSuccesses = rf / 2
 	}
@@ -90,6 +106,9 @@ func waitForSyncAcks(
 	peerReceived := 0
 	peerSuccesses := 0
 	var firstPeerErr error
+	if peerCount < requiredPeerSuccesses {
+		firstPeerErr = errNoPeerYet
+	}
 	for !localDone || peerReceived < peerCount {
 		select {
 		case <-ctx.Done():

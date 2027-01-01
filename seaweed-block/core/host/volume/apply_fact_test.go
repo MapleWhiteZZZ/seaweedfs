@@ -72,12 +72,16 @@ type stubReplication struct {
 	callCount      atomic.Int64
 	lastGeneration uint64
 	lastTargetIDs  []string
+	replicas       int // as set last
+	lastReplicas   int // replicas at the last UpdateReplicaSet
 	returnErr      error
 }
 
+func (s *stubReplication) SetReplicaCount(replicas int) { s.replicas = replicas }
+
 func (s *stubReplication) UpdateReplicaSet(generation uint64, targets []replication.ReplicaTarget) error {
 	s.callCount.Add(1)
-	s.lastGeneration = generation
+	s.lastGeneration, s.lastReplicas = generation, s.replicas
 	s.lastTargetIDs = nil
 	for _, t := range targets {
 		s.lastTargetIDs = append(s.lastTargetIDs, t.ReplicaID)
@@ -130,6 +134,7 @@ func TestHost_ApplyFact_Self_InstallsReplicaSetBeforeAssignment(t *testing.T) {
 			CtrlAddr:        "127.0.0.1:2001",
 		}},
 		PeerSetGeneration: 42,
+		ReplicaCount:      3,
 	}
 
 	h.applyFixtureFact(fact)
@@ -157,6 +162,9 @@ func TestHost_ApplyFact_Self_InstallsReplicaSetBeforeAssignment(t *testing.T) {
 	}
 	if len(r.lastTargetIDs) != 1 || r.lastTargetIDs[0] != "r2" {
 		t.Fatalf("replication targets: got %v want [r2]", r.lastTargetIDs)
+	}
+	if r.lastReplicas != 3 {
+		t.Fatalf("replicas of the volume when the peers were installed: got %d want 3", r.lastReplicas)
 	}
 
 	// Adapter received the right identity.

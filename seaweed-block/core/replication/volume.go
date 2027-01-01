@@ -114,6 +114,7 @@ type ReplicationVolume struct {
 	membershipUpdating    bool
 	lastAppliedGeneration uint64         // monotonic guard; 0 means "no generation applied yet"
 	durabilityMode        DurabilityMode // set via SetDurabilityMode; default is BestEffort
+	replicas              int            // set via SetReplicaCount; 0: not known
 
 	// replayedGens counts UpdateReplicaSet calls dropped as stale
 	// (generation > 0 && generation <= lastAppliedGeneration).
@@ -665,6 +666,22 @@ func (v *ReplicationVolume) SetDurabilityMode(mode DurabilityMode) {
 	v.mu.Unlock()
 }
 
+// SetReplicaCount tells how many replicas the volume has, this one included. An
+// acknowledgement is counted over all of them, so also over those that are no
+// peers yet, because the master has not heard from them. 0: not known, the peers
+// are all there is.
+func (v *ReplicationVolume) SetReplicaCount(replicas int) {
+	v.mu.Lock()
+	v.replicas = replicas
+	v.mu.Unlock()
+}
+
+// replicaCountLocked is the number that an acknowledgement is counted over.
+// Caller holds v.mu.
+func (v *ReplicationVolume) replicaCountLocked() int {
+	return max(len(v.peerQueues)+1, v.replicas)
+}
+
 // DurabilityMode returns the currently-configured mode. Read-only
 // accessor for tests and diagnostics.
 func (v *ReplicationVolume) DurabilityMode() DurabilityMode {
@@ -730,7 +747,7 @@ func (v *ReplicationVolume) Sync(ctx context.Context, targetLSN uint64) error {
 		localResult <- localSyncResult{err: err}
 	}()
 
-	peerCount := len(v.peerQueues)
+	peerCount, rf := len(v.peerQueues), v.replicaCountLocked()
 	results := make(chan peerWorkResult, peerCount)
 	work := peerWork{kind: peerWorkBarrier, targetLSN: targetLSN, result: results}
 	onErr := func(q *peerWorkQueue, err error) { // under v.mu
@@ -744,7 +761,7 @@ func (v *ReplicationVolume) Sync(ctx context.Context, targetLSN uint64) error {
 	defer func() {
 		v.syncDuration.Add(replicationDurationNanos(time.Since(start)))
 	}()
-	if err := waitForSyncAcks(ctx, mode, targetLSN, peerCount, localResult, results); err != nil {
+	if err := waitForSyncAcks(ctx, mode, targetLSN, rf, peerCount, localResult, results); err != nil {
 		return err
 	}
 	v.releaseAfterAck(targetLSN, mode, peerCount, membership)
@@ -1464,7 +1481,7 @@ func (v *ReplicationVolume) dispatchLocalWrite(w LocalWrite) writeAckSet {
 		return writeAckSet{directErr: refuseForNow("replication: OnLocalWrite: volume %s membership transition in progress", v.volumeID)}
 	}
 	mode := v.durabilityMode
-	peerCount := len(v.peerQueues)
+	peerCount, rf := len(v.peerQueues), v.replicaCountLocked()
 	results := make(chan peerWorkResult, peerCount)
 	work := peerWork{kind: peerWorkWrite, write: w, result: results}
 	onErr := func(q *peerWorkQueue, err error) { // under v.mu
@@ -1493,7 +1510,7 @@ func (v *ReplicationVolume) dispatchLocalWrite(w LocalWrite) writeAckSet {
 	v.writeFanout.Add(replicationDurationNanos(time.Since(start)))
 	return writeAckSet{
 		mode:      mode,
-		rf:        peerCount + 1,
+		rf:        rf,
 		peerCount: peerCount,
 		results:   results,
 	}

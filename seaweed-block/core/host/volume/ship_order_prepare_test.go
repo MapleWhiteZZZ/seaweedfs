@@ -16,6 +16,7 @@ type shipRebaser struct {
 	fail  int
 }
 
+func (r *shipRebaser) SetReplicaCount(int)                                        {}
 func (r *shipRebaser) UpdateReplicaSet(uint64, []replication.ReplicaTarget) error { return nil }
 func (r *shipRebaser) RebaseShipToStore() error {
 	r.calls++
