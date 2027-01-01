@@ -19,6 +19,15 @@ spec:
         {{- include "seaweed-block.labels" . | nindent 8 }}
     spec:
       serviceAccountName: {{ include "seaweed-block.fullname" . }}-csi
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app: sw-block-csi-controller
       containers:
         - name: block-csi
           image: {{ include "seaweed-block.csiImage" . | quote }}
