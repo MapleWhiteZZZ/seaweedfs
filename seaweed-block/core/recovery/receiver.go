@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"sync/atomic"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/storage"
@@ -57,6 +58,9 @@ type Receiver struct {
 
 	gate  DualLaneGate // nil only in tests that exercise the protocol alone
 	epoch uint64       // from SessionStart; checked by gate on every mutating frame
+
+	held   *heldSoFar                 // nil: the primary did not ask
+	broken *atomic.Pointer[heldSoFar] // of the last session, until it completes
 }
 
 // DualLaneGate applies the replica's epoch and role rules to the dual-lane
@@ -122,6 +126,7 @@ func NewReceiverWithCadence(store storage.LogicalStorage, conn io.ReadWriter, k 
 		conn:     conn,
 		cadenceK: k,
 		cadenceT: t,
+		broken:   new(atomic.Pointer[heldSoFar]),
 	}
 }
 
@@ -234,10 +239,14 @@ func (r *Receiver) Run() (achievedLSN uint64, err error) {
 			r.session.SeedWalApplied(s.FromLSN)
 			r.recvFromLSN = s.FromLSN
 			r.appliedWalLSN = s.FromLSN
+			broken := r.broken.Swap(nil)
 			if s.EpochRows != nil { // the primary waits for the answer before its base lane
-				held := heldChunks(r.store, install, shared)
-				held.SessionID = s.SessionID
-				if err := writeFrame(r.conn, frameBaseHeld, encodeBaseHeld(held)); err != nil {
+				r.held = &heldSoFar{epoch: s.Epoch, base: s.FromLSN, numBlocks: s.NumBlocks, held: heldChunks(r.store, install, shared)}
+				r.held.held.SessionID = s.SessionID
+				r.held.goOnFrom(broken)
+				answer := encodeBaseHeld(r.held.held)
+				r.broken.Store(r.held)
+				if err := writeFrame(r.conn, frameBaseHeld, answer); err != nil {
 					return 0, newFailure(FailureWire, PhaseRecvDispatch, err)
 				}
 			}
@@ -263,6 +272,7 @@ func (r *Receiver) Run() (achievedLSN uint64, err error) {
 				return 0, newFailure(FailureSubstrate, PhaseRecvApply,
 					fmt.Errorf("apply base lba=%d: %w", lba, applyErr))
 			}
+			r.held.arrived(lba)
 			if lba+1 > r.baseInstalledUpper {
 				r.baseInstalledUpper = lba + 1
 			}
@@ -386,6 +396,7 @@ func (r *Receiver) Run() (achievedLSN uint64, err error) {
 					return 0, newFailure(FailureSubstrate, PhaseRecvSync, fmt.Errorf("epoch table: %w", err))
 				}
 			}
+			r.broken.CompareAndSwap(r.held, nil) // complete: the store and the epoch table say what it holds
 			log.Printf("g7-debug: Receiver.Run TryComplete=true achieved=%d frontier=%d durableAchieved=%d", achieved, frontier, durableAchieved)
 			if writeErr := writeFrame(r.conn, frameBarrierResp, encodeBarrierResp(durableAchieved)); writeErr != nil {
 				log.Printf("g7-debug: Receiver.Run BarrierResp write err err=%v", writeErr)

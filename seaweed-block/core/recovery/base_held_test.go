@@ -69,6 +69,41 @@ func TestMissingBlocks(t *testing.T) {
 	}
 }
 
+// A chunk is at the base once its blocks have arrived in a row from its first
+// to its last; a primary with smaller chunks may send a part of one.
+func TestAChunkIsAtTheBaseOnceItArrived(t *testing.T) {
+	const at, base = 3, 7
+	for _, tc := range []struct {
+		name string
+		runs []blockRange // of a volume of 20 blocks in chunks of 8
+		want []uint64
+	}{
+		{"nothing", nil, []uint64{at, notHeld, at}},
+		{"all, the last chunk is short", []blockRange{{0, 20}}, []uint64{base, base, base}},
+		{"one that broke off a block early", []blockRange{{8, 15}}, []uint64{at, notHeld, at}},
+		{"two that are not neighbours", []blockRange{{0, 8}, {16, 20}}, []uint64{base, notHeld, base}},
+		{"the end of one only", []blockRange{{12, 16}}, []uint64{at, notHeld, at}},
+		{"one with a gap", []blockRange{{8, 10}, {12, 16}}, []uint64{at, notHeld, at}},
+		{"the end of one, and the next", []blockRange{{4, 16}}, []uint64{at, base, at}},
+	} {
+		h := &heldSoFar{epoch: 1, base: base, numBlocks: 20, held: baseHeldPayload{ChunkBlocks: 8, At: []uint64{at, notHeld, at}}}
+		for _, r := range tc.runs {
+			for lba := r.from; lba < r.to; lba++ {
+				h.arrived(lba)
+			}
+		}
+		for _, epoch := range []uint64{1, 2} { // what the next session answers
+			next, want := &heldSoFar{epoch: epoch, held: baseHeldPayload{ChunkBlocks: 8, At: []uint64{notHeld, notHeld, notHeld}}}, tc.want
+			if next.goOnFrom(h); epoch != 1 {
+				want = []uint64{notHeld, notHeld, notHeld}
+			}
+			if !reflect.DeepEqual(next.held.At, want) {
+				t.Errorf("%s: a session of epoch %d answers %v; want %v", tc.name, epoch, next.held.At, want)
+			}
+		}
+	}
+}
+
 // A SessionStart that asks nothing is what a replica from before the question
 // reads. An answer names every chunk of the volume or is refused.
 func TestBaseHeldWire(t *testing.T) {

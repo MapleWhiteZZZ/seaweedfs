@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
 	"math/rand"
+	"net"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -25,16 +28,19 @@ const (
 // heldNode is one replica of a volume with its store on disk, its epoch table
 // and its two ports. log is what its store must hold: entry i has LSN i+1.
 type heldNode struct {
-	t      *testing.T
-	path   string
-	store  *storage.WALStore
-	epochs *EpochTable
-	log    []heldEntry
-	reads  atomic.Uint64 // blocks read as a primary: those that a rebuild sends
-	gate   *ReplicaListener
-	dual   string // address of the rebuild port
-	stop   func() // closes both ports
-	old    bool   // its probe answer does not say that it answers which chunks it holds
+	t       *testing.T
+	path    string
+	store   *storage.WALStore
+	epochs  *EpochTable
+	log     []heldEntry
+	reads   atomic.Uint64 // blocks read as a primary: those that a rebuild sends
+	gate    *ReplicaListener
+	dual    string           // address of the rebuild port
+	stop    func()           // closes both ports
+	old     bool             // its probe answer does not say that it answers which chunks it holds
+	flushes bool             // its store makes checkpoints as it goes
+	cut     atomic.Int64     // the rebuild connection breaks after this many bytes; 0: never
+	onRead  func(lba uint32) // the base lane is about to read a block of this primary
 }
 
 type heldEntry struct {
@@ -46,10 +52,45 @@ type heldEntry struct {
 // heldReads counts what the base lane reads of its primary's store.
 type heldReads struct {
 	*storage.WALStore
-	n *atomic.Uint64
+	node *heldNode
 }
 
-func (r heldReads) Read(lba uint32) ([]byte, error) { r.n.Add(1); return r.WALStore.Read(lba) }
+func (r heldReads) Read(lba uint32) ([]byte, error) {
+	r.node.reads.Add(1)
+	if r.node.onRead != nil {
+		r.node.onRead(lba)
+	}
+	return r.WALStore.Read(lba)
+}
+
+// cutListener gives connections that break after left bytes were read.
+type cutListener struct {
+	net.Listener
+	left *atomic.Int64
+}
+
+func (l cutListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	return cutConn{c, l.left}, err
+}
+
+type cutConn struct {
+	net.Conn
+	left *atomic.Int64
+}
+
+func (c cutConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if left := c.left.Load(); left > 0 {
+		if left <= int64(n) {
+			c.left.Store(0)
+			_ = c.Conn.Close()
+			return 0, io.ErrUnexpectedEOF
+		}
+		c.left.Store(left - int64(n))
+	}
+	return n, err
+}
 
 func newHeldNode(t *testing.T) *heldNode {
 	t.Helper()
@@ -65,7 +106,9 @@ func newHeldNode(t *testing.T) *heldNode {
 
 func (n *heldNode) serve(s *storage.WALStore) {
 	n.t.Helper()
-	s.DisableAutoFlushForRecoveryTest() // a checkpoint is made by restart only
+	if !n.flushes {
+		s.DisableAutoFlushForRecoveryTest() // a checkpoint is made by restart only
+	}
 	epochs, err := LoadEpochTable(n.path+".epochs", "v1")
 	if err != nil {
 		n.t.Fatal(err)
@@ -77,14 +120,14 @@ func (n *heldNode) serve(s *storage.WALStore) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		recovery.NewReplicaBridgeWithGate(s, gate).AcceptDualLaneLoop(ctx, dual)
+		recovery.NewReplicaBridgeWithGate(s, gate).AcceptDualLaneLoop(ctx, cutListener{dual, &n.cut})
 	}()
 	n.store, n.epochs, n.gate = s, epochs, gate
 	n.dual, n.stop = dual.Addr().String(), func() { cancel(); _ = dual.Close(); <-done; gate.Stop() }
 }
 
 // restart stops the node and starts it on the same files; its store is at a
-// checkpoint of its whole log then.
+// checkpoint of its whole log then, or its install has still not completed.
 func (n *heldNode) restart() {
 	n.t.Helper()
 	n.stop()
@@ -95,7 +138,7 @@ func (n *heldNode) restart() {
 	if err != nil {
 		n.t.Fatal(err)
 	}
-	if _, err := s.Recover(); err != nil {
+	if _, err := s.Recover(); err != nil && !errors.Is(err, storage.ErrBaseIncomplete) {
 		n.t.Fatal(err)
 	}
 	n.serve(s)
@@ -121,10 +164,20 @@ func (n *heldNode) apply(e heldEntry) {
 // number of blocks that it sent.
 func (n *heldNode) rebuildFrom(primary *heldNode, session, epoch uint64) uint64 {
 	n.t.Helper()
+	sent, r := n.tryRebuild(primary, session, epoch)
+	if !r.Success || r.AchievedLSN != uint64(len(primary.log)) {
+		n.t.Fatalf("rebuild: %+v; want success at LSN %d", r, len(primary.log))
+	}
+	n.log = append([]heldEntry(nil), primary.log...)
+	return sent
+}
+
+func (n *heldNode) tryRebuild(primary *heldNode, session, epoch uint64) (sent uint64, r adapter.SessionCloseResult) {
+	n.t.Helper()
 	if err := n.gate.AdmitAsReplica(epoch); err != nil {
 		n.t.Fatal(err)
 	}
-	exec := NewBlockExecutorWithDualLane(heldReads{primary.store, &primary.reads}, n.gate.Addr(), n.dual, recovery.NewPeerShipCoordinator(), "r2")
+	exec := NewBlockExecutorWithDualLane(heldReads{primary.store, primary}, n.gate.Addr(), n.dual, recovery.NewPeerShipCoordinator(), "r2")
 	defer exec.Stop()
 	exec.SetEpochTable(primary.epochs)
 	closed := make(chan adapter.SessionCloseResult, 1)
@@ -145,11 +198,7 @@ func (n *heldNode) rebuildFrom(primary *heldNode, session, epoch uint64) uint64 
 	if err != nil {
 		n.t.Fatal(err)
 	}
-	if !r.Success || r.AchievedLSN != uint64(len(primary.log)) {
-		n.t.Fatalf("rebuild: %+v; want success at LSN %d", r, len(primary.log))
-	}
-	n.log = append([]heldEntry(nil), primary.log...)
-	return primary.reads.Load() - before
+	return primary.reads.Load() - before, r
 }
 
 // check compares every block with what the node's log says.
@@ -288,6 +337,130 @@ func TestARebuildSendsWhatTheReplicaLacks(t *testing.T) {
 			r.check("after the rebuild")
 			if sent := r.rebuildFrom(p, 20, 2); sent != 0 {
 				t.Errorf("a second rebuild sent %d blocks; want none", sent)
+			}
+		})
+	}
+}
+
+// breakRebuild has the primary start a rebuild whose connection breaks after n
+// blocks have arrived.
+func (n *heldNode) breakRebuild(primary *heldNode, session, epoch uint64, blocks int) {
+	n.t.Helper()
+	const frame = 5 + 4 + 4096 // of a base block; what precedes the first is shorter
+	n.cut.Store(int64(blocks)*frame + frame/2)
+	if _, r := n.tryRebuild(primary, session, epoch); r.Success {
+		n.t.Fatalf("rebuild: %+v; want a failure after %d blocks", r, blocks)
+	}
+	if left := n.cut.Swap(0); left != 0 {
+		n.t.Fatalf("the rebuild ended %d bytes before its connection broke", left)
+	}
+}
+
+// A rebuild whose connection breaks goes on where it was: the next one sends
+// what had not arrived in whole chunks, and what the primary wrote since.
+func TestARebuildGoesOnAfterABreak(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		then  func(p, r *heldNode)
+		epoch uint64
+		sent  uint64
+	}{
+		{"what had not arrived", func(p, r *heldNode) {}, 1, heldBlocks - 96},
+		{"a chunk that was written since too", func(p, r *heldNode) { p.apply(heldEntry{1, 17, 1000}) }, 1, heldBlocks - 96 + heldChunk},
+		{"after a second break: what neither brought", func(p, r *heldNode) { r.breakRebuild(p, 14, 1, 50) }, 1, heldBlocks - 96 - 48},
+		{"a primary of the next epoch: the volume", func(p, r *heldNode) {}, 2, heldBlocks},
+		{"a replica that restarted: the volume", func(p, r *heldNode) { r.restart() }, 1, heldBlocks},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, r := newHeldNode(t), newHeldNode(t)
+			r.flushes = true
+			r.restart()
+			for lba := range uint32(heldBlocks) {
+				p.apply(heldEntry{1, lba, uint64(lba) + 1})
+			}
+			r.breakRebuild(p, 10, 1, 100) // 12 chunks and a half
+			tc.then(p, r)
+			if sent := r.rebuildFrom(p, 20, tc.epoch); sent != tc.sent {
+				t.Errorf("sent %d blocks; want %d", sent, tc.sent)
+			}
+			r.check("after the rebuild")
+			// It ended, so the store's own record counts from then on.
+			for _, n := range []*heldNode{p, r} {
+				n.apply(heldEntry{tc.epoch, 3, 2000})
+			}
+			if _, err := r.store.Sync(); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := waits.Deadline(t, t.Context(), 10*time.Second)
+			defer cancel()
+			if err := waits.Poll(ctx, "the replica's checkpoint", 10*time.Millisecond, func(context.Context) (bool, error) {
+				return r.store.CheckpointLSN() == uint64(len(r.log)), nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if sent := r.rebuildFrom(p, 30, tc.epoch); sent != 0 {
+				t.Errorf("a rebuild of a replica that lacks nothing sent %d blocks", sent)
+			}
+		})
+	}
+}
+
+// However often a rebuild breaks, and whatever is written meanwhile, the one
+// that ends leaves equal blocks: also if the next primary lacks the end of the
+// first one's log, of which the replica has got blocks.
+func TestRebuildsThatBreakLeaveEqualBlocks(t *testing.T) {
+	for seed := int64(1); seed <= 12; seed++ {
+		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			t.Parallel()
+			rnd := rand.New(rand.NewSource(seed))
+			p, q, r := newHeldNode(t), newHeldNode(t), newHeldNode(t)
+			r.flushes = seed%2 == 0
+			r.restart()
+			epoch, value, session := uint64(1), uint64(0), uint64(10)
+			write := func() heldEntry {
+				value++
+				return heldEntry{epoch, uint32(rnd.Intn(heldBlocks)), value}
+			}
+			breaks, sent := 0, uint64(0)
+			for range 8 {
+				for range rnd.Intn(40) {
+					e := write()
+					p.apply(e)
+					q.apply(e)
+				}
+				for range 1 + rnd.Intn(4) { // breaks, with writes that q does not get
+					p.onRead = func(uint32) {
+						if rnd.Intn(8) == 0 {
+							p.apply(write())
+						}
+					}
+					r.cut.Store(1 + rnd.Int63n(4105<<rnd.Intn(10))) // within the first block, or the first 2, 4 .. 512
+					session += 2
+					n, res := r.tryRebuild(p, session, epoch)
+					p.onRead, sent = nil, sent+n
+					if r.cut.Store(0); !res.Success {
+						breaks++
+					}
+					if rnd.Intn(8) == 0 {
+						r.restart()
+					}
+				}
+				if rnd.Intn(2) == 0 { // q takes over, without the writes that only p has
+					p, q, epoch = q, p, epoch+1
+				}
+				for len(p.log) <= len(q.log) {
+					p.apply(write()) // a base below the other's end is refused
+				}
+				session += 2
+				sent += r.rebuildFrom(p, session, epoch)
+				r.check("after the rebuild")
+				session += 2
+				sent += q.rebuildFrom(p, session, epoch)
+				q.check("the other one after its rebuild")
+			}
+			t.Logf("%d rebuilds broke, %d blocks were sent", breaks, sent)
+			if breaks == 0 {
+				t.Error("no rebuild broke")
 			}
 		})
 	}

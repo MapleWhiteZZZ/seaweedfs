@@ -1,6 +1,10 @@
 package recovery
 
-import "github.com/seaweedfs/seaweed-block/core/storage"
+import (
+	"sync"
+
+	"github.com/seaweedfs/seaweed-block/core/storage"
+)
 
 // A rebuild sends the blocks that the replica lacks. The primary's
 // SessionStart carries its history (epoch rows). The replica finds the last
@@ -18,24 +22,65 @@ func heldChunks(store storage.LogicalStorage, install storage.InstallHandle, sha
 	if !recorded || !holds {
 		return baseHeldPayload{}
 	}
-	image, ok := holder.HeldImage()
-	if !ok {
-		return baseHeldPayload{}
-	}
 	last, ok := recorder.LastWrites()
 	if !ok || baseHeldHeader+8*len(last.LSN) > maxFramePayload {
 		return baseHeldPayload{}
 	}
 	// A chunk with a later write is at no position: the write is not the
-	// primary's, or its record goes with the install.
+	// primary's, or its record goes with the install. So is every chunk over an
+	// install that did not complete.
+	image, whole := holder.HeldImage()
 	at := min(image, shared)
 	held := baseHeldPayload{ChunkBlocks: last.ChunkBlocks, At: last.LSN}
 	for i, lsn := range last.LSN {
-		if held.At[i] = at; lsn > at {
+		if held.At[i] = at; !whole || lsn > at {
 			held.At[i] = notHeld
 		}
 	}
 	return held
+}
+
+// heldSoFar is what the replica holds while a session sends it the base. If
+// the session breaks off, the next one goes on from there: a chunk is where it
+// was, or at the base once all its blocks have arrived. Entries and base
+// blocks of later writes may be in place too, or partly, but the primary has
+// those writes in its own record of the chunk and sends it again. This holds
+// for a primary with the same log, so within one epoch, and as long as the
+// process runs: the blocks are synced only when an install completes.
+type heldSoFar struct {
+	epoch, base uint64 // of the session
+	numBlocks   uint32
+
+	mu         sync.Mutex
+	held       baseHeldPayload
+	from, next uint32 // the base blocks [from, next) arrived last, in a row
+}
+
+// goOnFrom takes over what a session that broke off has left.
+func (h *heldSoFar) goOnFrom(broken *heldSoFar) {
+	if broken == nil || broken.epoch != h.epoch {
+		return
+	}
+	broken.mu.Lock()
+	defer broken.mu.Unlock()
+	copy(h.held.At, broken.held.At)
+}
+
+// arrived notes that base block lba is in place, or an entry of a later write.
+func (h *heldSoFar) arrived(lba uint32) {
+	if h == nil || h.held.ChunkBlocks == 0 {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if lba != h.next {
+		h.from = lba
+	}
+	h.next = lba + 1
+	size := h.held.ChunkBlocks
+	if chunk := lba / size; h.from <= chunk*size && (h.next%size == 0 || h.next == h.numBlocks) {
+		h.held.At[chunk] = h.base
+	}
 }
 
 // blockRange is the blocks [from, to).
