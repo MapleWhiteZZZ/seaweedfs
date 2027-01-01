@@ -22,7 +22,7 @@ func connectedAs(t *testing.T, nodeID string) nvmeHostIdentity {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin)
-	if err := NewDefaultNodeServer(nodeID, "").nvmeUtil.Connect(context.Background(), FrontendTransportTCP, "10.0.0.1:4420", nvmeSubsysNQN); err != nil {
+	if err := NewDefaultNodeServer(nodeID, "").nvmeUtil.Connect(context.Background(), FrontendTransportTCP, "192.0.2.1:4420", nvmeSubsysNQN); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := os.ReadFile(args)
@@ -30,7 +30,7 @@ func connectedAs(t *testing.T, nodeID string) nvmeHostIdentity {
 		t.Fatal(err)
 	}
 	got := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
-	want := []string{"connect", "-t", "tcp", "-a", "10.0.0.1", "-s", "4420", "-n", nvmeSubsysNQN, "--hostnqn", "", "--hostid", "", "--reconnect-delay", "2"}
+	want := []string{"connect", "-t", "tcp", "-a", "192.0.2.1", "-s", "4420", "-n", nvmeSubsysNQN, "--hostnqn", "", "--hostid", "", "--reconnect-delay", "2"}
 	if len(got) != len(want) {
 		t.Fatalf("nvme ran with %q", got)
 	}

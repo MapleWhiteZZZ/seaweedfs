@@ -34,12 +34,12 @@ func followedStatus(protocol, addr string) *control.StatusResponse {
 		return f
 	}
 	return &control.StatusResponse{VolumeId: "v1", ReplicaId: "r2", Epoch: 5, EndpointVersion: 1, Assigned: true,
-		Frontends: []*control.FrontendTarget{front("r1", "10.0.0.1:4420"), front("r2", "10.0.0.2:4420")},
+		Frontends: []*control.FrontendTarget{front("r1", "192.0.2.1:4420"), front("r2", "192.0.2.2:4420")},
 		Service:   &control.VolumeService{Addr: addr}}
 }
 
 func TestAVolumeWithItsOwnAddressIsPublishedAtIt(t *testing.T) {
-	const own = "10.96.0.7:4420"
+	const own = "192.0.2.77:4420"
 	for protocol, want := range map[string]map[string]string{
 		"nvme":  {"protocol": "nvme", "nvmeTransport": "tcp", "nvmeAddr": own, "nqn": followedNQN, "followsPrimary": "true"},
 		"iscsi": {"protocol": "iscsi", "iscsiAddr": own, "iqn": followedIQN, "followsPrimary": "true"},
@@ -68,7 +68,7 @@ func TestAVolumeWithItsOwnAddressIsPublishedAtIt(t *testing.T) {
 func TestAVolumeIsNotPublishedBeforeItsAddressIsKnown(t *testing.T) {
 	for name, status := range map[string]*control.StatusResponse{
 		"no address yet":              followedStatus("nvme", ""),
-		"the primary serves no hosts": {VolumeId: "v1", ReplicaId: "r3", Assigned: true, Frontends: followedStatus("nvme", "").Frontends, Service: &control.VolumeService{Addr: "10.96.0.7:4420"}},
+		"the primary serves no hosts": {VolumeId: "v1", ReplicaId: "r3", Assigned: true, Frontends: followedStatus("nvme", "").Frontends, Service: &control.VolumeService{Addr: "192.0.2.77:4420"}},
 	} {
 		got, err := NewControlStatusLookup(&fakeEvidenceClient{resp: status}).LookupPublishTarget(context.Background(), "v1", "node-a")
 		if !errors.Is(err, ErrPublishTargetNotFound) {
@@ -90,7 +90,7 @@ func TestNodeStageOfAVolumeThatFollowsItsPrimary(t *testing.T) {
 		return mi, mn
 	}
 	t.Run("iscsi", func(t *testing.T) {
-		const own = "10.96.0.7:3260"
+		const own = "192.0.2.77:3260"
 		mi, _ := stage(t, map[string]string{"protocol": "iscsi", "iscsiAddr": own, "iqn": followedIQN, "followsPrimary": "true"})
 		add, login := slices.Index(mi.calls, "addnode:"+followedIQN+":"+own), slices.Index(mi.calls, "login:"+followedIQN+":"+own)
 		if add < 0 || login < add || slices.Contains(mi.calls, "discovery:"+own) {
@@ -98,7 +98,7 @@ func TestNodeStageOfAVolumeThatFollowsItsPrimary(t *testing.T) {
 		}
 	})
 	t.Run("nvme", func(t *testing.T) {
-		const own = "10.96.0.7:4420"
+		const own = "192.0.2.77:4420"
 		_, mn := stage(t, map[string]string{"protocol": "nvme", "nvmeAddr": own, "nqn": followedNQN, "followsPrimary": "true"})
 		if !slices.Contains(mn.calls, "connect:"+own+":"+followedNQN) {
 			t.Errorf("calls %q", mn.calls)
@@ -113,14 +113,14 @@ func TestAddNodeMakesARecordThatWaitsThroughAFailover(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin)
-	if err := (&realISCSIUtil{}).AddNode(context.Background(), followedIQN, "10.96.0.7:3260"); err != nil {
+	if err := (&realISCSIUtil{}).AddNode(context.Background(), followedIQN, "192.0.2.77:3260"); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := os.ReadFile(ran)
 	if err != nil {
 		t.Fatal(err)
 	}
-	record := "-m node -T " + followedIQN + " -p 10.96.0.7:3260 "
+	record := "-m node -T " + followedIQN + " -p 192.0.2.77:3260 "
 	if want := record + "--op=new\n" + record + "--op=update -n node.startup -v manual\n" + record + "--op=update -n node.session.timeo.replacement_timeout -v 600\n"; string(raw) != want {
 		t.Errorf("iscsiadm ran with\n%s\nwant\n%s", strings.TrimSpace(string(raw)), want)
 	}
