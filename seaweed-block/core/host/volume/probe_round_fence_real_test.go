@@ -33,6 +33,7 @@ type realEvidence struct {
 	readsAt []uint64
 }
 
+func (e *realEvidence) SetReplicaCount(int)                                        {}
 func (e *realEvidence) UpdateReplicaSet(uint64, []replication.ReplicaTarget) error { return nil }
 func (e *realEvidence) LocalStoreID() storage.StoreID                              { return e.id }
 func (e *realEvidence) LocalPrimaryEvidence() (replication.EpochTableStatus, uint64, error) {

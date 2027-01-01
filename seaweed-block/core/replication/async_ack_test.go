@@ -57,6 +57,7 @@ func TestWaitForSyncAcks_SyncAllReportsSuccessfulAcknowledgements(t *testing.T) 
 		context.Background(),
 		DurabilitySyncAll,
 		7,
+		3,
 		2,
 		local,
 		results,

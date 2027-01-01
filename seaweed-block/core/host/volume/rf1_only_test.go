@@ -239,6 +239,8 @@ type holdingUpdater struct {
 	entered, release chan struct{}
 }
 
+func (u *holdingUpdater) SetReplicaCount(replicas int) { u.inner.SetReplicaCount(replicas) }
+
 func (u *holdingUpdater) UpdateReplicaSet(gen uint64, targets []replication.ReplicaTarget) error {
 	if u.armed.CompareAndSwap(true, false) {
 		close(u.entered)

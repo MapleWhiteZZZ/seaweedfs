@@ -131,6 +131,7 @@ type assignmentConsumer interface {
 // Test doubles can substitute to drive applyFact without needing a
 // real per-volume fan-out + transport listener.
 type replicaSetUpdater interface {
+	SetReplicaCount(replicas int)
 	UpdateReplicaSet(generation uint64, targets []replication.ReplicaTarget) error
 }
 
@@ -1531,6 +1532,7 @@ func (h *Host) applyFactAt(fact *control.AssignmentFact, expect uint64) {
 	}
 	if rv != nil {
 		targets, gen := decodeReplicaTargets(fact)
+		rv.SetReplicaCount(int(fact.GetReplicaCount())) // first: no acknowledgement is counted over the peers alone
 		if err := rv.UpdateReplicaSet(gen, targets); err != nil {
 			// Step (2b): fail closed — do NOT apply OnAssignment.
 			h.log.Printf("blockvolume: volume %s replication UpdateReplicaSet failed (gen=%d, peers=%d): %v — NOT applying to adapter (fail-closed; master will retry via stream replay)",

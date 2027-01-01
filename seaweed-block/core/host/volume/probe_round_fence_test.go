@@ -40,6 +40,7 @@ type fenceEvidence struct {
 	readsAt []uint64 // the listener's floor at each evidence read
 }
 
+func (e *fenceEvidence) SetReplicaCount(int)                                        {}
 func (e *fenceEvidence) UpdateReplicaSet(uint64, []replication.ReplicaTarget) error { return nil }
 func (e *fenceEvidence) LocalStoreID() storage.StoreID                              { return e.id }
 func (e *fenceEvidence) LocalPrimaryEvidence() (replication.EpochTableStatus, uint64, error) {
