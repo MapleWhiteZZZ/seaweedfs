@@ -37,6 +37,8 @@ const (
 	LoginDetailNotFound       uint8 = 0x03
 	LoginDetailMissingParam   uint8 = 0x07
 	LoginDetailTargetError    uint8 = 0x00
+
+	LoginDetailServiceUnavailable uint8 = 0x01
 )
 
 // Errors surfaced during login.
@@ -534,6 +536,7 @@ func parseCHAPHex(value string) (string, bool) {
 func setLoginReject(resp *PDU, class, detail uint8) {
 	resp.SetLoginStatus(class, detail)
 	resp.SetLoginTransit(false)
+	resp.DataSegment = nil
 }
 
 // LoginResult is the final negotiated state after Done()=true.
