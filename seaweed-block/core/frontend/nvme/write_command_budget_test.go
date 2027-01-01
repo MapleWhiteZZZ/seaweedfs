@@ -88,3 +88,55 @@ func TestSessionWriteBudgetDeadlineIsRetryableIncludingFUA(t *testing.T) {
 		}
 	}
 }
+
+// replicaHoldBackend records from when on each write and sync may be held for
+// the volume's replicas.
+type replicaHoldBackend struct {
+	frontend.Backend
+	from []time.Time
+}
+
+func (b *replicaHoldBackend) note(ctx context.Context) error {
+	from, _ := frontend.ReplicaHoldArrival(ctx)
+	b.from = append(b.from, from)
+	return nil
+}
+func (b *replicaHoldBackend) Write(ctx context.Context, _ int64, p []byte) (int, error) {
+	return len(p), b.note(ctx)
+}
+func (b *replicaHoldBackend) Sync(ctx context.Context) error { return b.note(ctx) }
+func (b *replicaHoldBackend) DiscardUnit() uint32            { return 512 }
+func (b *replicaHoldBackend) Discard(ctx context.Context, _ []frontend.ByteRange) error {
+	return b.note(ctx)
+}
+
+// INV-FE-REPLICA-HOLD-001: a session runs its I/O commands beside each other, so
+// each write and flush may wait for the replicas, from its own arrival on.
+func TestSessionLetsWritesAndFlushesWaitForReplicas(t *testing.T) {
+	arrived := time.Now().Add(-5 * time.Second)
+	for _, c := range []struct {
+		name  string
+		op    uint8
+		d12   uint32
+		calls int
+	}{{"write", ioWrite, 0, 1}, {"write with FUA", ioWrite, 1 << 30, 2}, {"flush", ioFlush, 0, 1}, {"discard", ioDatasetManagement, 0, 1}} {
+		t.Run(c.name, func(t *testing.T) {
+			b := &replicaHoldBackend{Backend: testback.NewRecordingBackend(frontend.Identity{VolumeID: "v1"})}
+			s := &Session{ctrl: newAdminController(1, "nqn.test", "nqn.host", "v1"), handler: NewIOHandler(HandlerConfig{Backend: b}), respCh: make(chan *response, 1), done: make(chan struct{})}
+			req := &Request{payload: make([]byte, 512), receivedAt: arrived}
+			req.capsule.OpCode, req.capsule.NSID, req.capsule.D12 = c.op, 1, c.d12
+			if c.op == ioDatasetManagement {
+				req.capsule.D11, req.payload = 1<<2, make([]byte, discardRangeSize)
+			}
+			s.dispatchIO(context.Background(), req)
+			if resp := <-s.respCh; resp.resp.Status != 0 || len(b.from) != c.calls {
+				t.Fatalf("status=%#x after %d calls, want %d", resp.resp.Status, len(b.from), c.calls)
+			}
+			for _, from := range b.from {
+				if !from.Equal(arrived) {
+					t.Fatalf("held from %v, want the arrival %v", from, arrived)
+				}
+			}
+		})
+	}
+}
