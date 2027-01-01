@@ -94,14 +94,12 @@ func (d *DeadFilesystemPods) look(ctx context.Context, now time.Time) error {
 	if err != nil {
 		return err
 	}
-	dead, on, staged := podsOnDeadFilesystems(string(raw), lstat, d.ext4.journalAborted)
+	dead, on, staged := podsOnDeadFilesystems(string(raw), lstat, d.ext4.stopped)
 	noPath := d.Refused.onMounts(staged, now)
 	for uid, device := range noPath {
 		on[uid] = device
 	}
-	maps.DeleteFunc(d.deleted, func(device string, last podDeletions) bool {
-		return dead[device] == "" && now.Sub(last.next) > maxPodDeletionPause
-	})
+	maps.DeleteFunc(d.deleted, func(_ string, last podDeletions) bool { return now.Sub(last.next) > maxPodDeletionPause })
 	if len(on) == 0 {
 		d.told = nil
 		return nil
@@ -226,7 +224,7 @@ func podUID(mount string) string {
 // and per staging path the device of each, dead or not. Kubelet mounts a volume at
 // plugins/kubernetes.io/csi/<driver>/<hash>/globalmount and binds that to
 // pods/<uid>/volumes/kubernetes.io~csi/<pv>/mount.
-func podsOnDeadFilesystems(mountinfo string, lstat func(string) error, journalAborted func(device string) bool) (dead, on, staged map[string]string) {
+func podsOnDeadFilesystems(mountinfo string, lstat func(string) error, diskSays func(device, filesystem string) string) (dead, on, staged map[string]string) {
 	type mount struct{ device, point string }
 	var mounts []mount
 	dead, on, staged = map[string]string{}, map[string]string{}, map[string]string{}
@@ -243,8 +241,8 @@ func podsOnDeadFilesystems(mountinfo string, lstat func(string) error, journalAb
 		}
 		staged[m.point] = m.device
 		why := deadFilesystem(m.point, strings.Split(f[5], ","), strings.Split(f[sep+3], ","), lstat)
-		if f[sep+1] == "ext4" && journalAborted(m.device) && why == "" {
-			why = "its filesystem takes no more writes after an error of the disk"
+		if says := diskSays(m.device, f[sep+1]); why == "" {
+			why = says
 		}
 		if why != "" {
 			dead[m.device] = why
@@ -290,17 +288,26 @@ type ext4Seen struct {
 	errors uint64
 }
 
-// journalAborted tells whether the ext4 on the disk with this number, as 8:16,
-// refused a write since it was first seen.
-func (e *ext4Errors) journalAborted(device string) bool {
+// stopped says why a filesystem is dead that is mounted from the disk with this
+// number, as 8:16, or "". A disk that is gone does not come back under a mount:
+// the kernel takes an NVMe disk away when it gives up to connect again. An ext4
+// is dead too when it refused a write since it was first seen. Of others nothing
+// is known: some have a number that is not the disk's.
+func (e *ext4Errors) stopped(device, filesystem string) string {
+	if filesystem != "ext4" && filesystem != "xfs" {
+		return ""
+	}
 	sysfs := e.sysfs
 	if sysfs == "" {
 		sysfs = "/sys"
 	}
 	// The mount can name the disk by another path, the directory has the kernel's name.
 	disk, err := os.Readlink(filepath.Join(sysfs, "dev/block", device))
-	if err != nil {
-		return false
+	if _, dirErr := os.Stat(filepath.Join(sysfs, "dev/block")); errors.Is(err, os.ErrNotExist) && dirErr == nil {
+		return "its disk is gone"
+	}
+	if err != nil || filesystem != "ext4" {
+		return ""
 	}
 	dir := filepath.Join(sysfs, "fs/ext4", filepath.Base(disk))
 	read := func(name string) string {
@@ -310,7 +317,7 @@ func (e *ext4Errors) journalAborted(device string) bool {
 	info, err := os.Stat(dir)
 	count, countErr := strconv.ParseUint(read("errors_count"), 10, 64)
 	if err != nil || countErr != nil {
-		return false
+		return ""
 	}
 	first, ok := e.first[device]
 	if !ok || !os.SameFile(first.dir, info) {
@@ -318,9 +325,12 @@ func (e *ext4Errors) journalAborted(device string) bool {
 			e.first = map[string]ext4Seen{}
 		}
 		e.first[device] = ext4Seen{dir: info, errors: count}
-		return false
+		return ""
 	}
 	// 8 is the kernel's EXT4_ERR_EROFS: an operation failed on a read-only filesystem.
-	return count > first.errors &&
-		(read("last_error_func") == "ext4_journal_check_start" || read("last_error_errcode") == "8")
+	if count > first.errors &&
+		(read("last_error_func") == "ext4_journal_check_start" || read("last_error_errcode") == "8") {
+		return "its filesystem takes no more writes after an error of the disk"
+	}
+	return ""
 }
