@@ -60,6 +60,25 @@ func WithBackendWriteBudget(ctx context.Context, arrival time.Time, b Backend) (
 	return WithWriteBudget(ctx, arrival)
 }
 
+type replicaHoldKey struct{}
+
+// WithReplicaHold lets the backend hold a command, from its arrival on, while
+// too few of the volume's replicas could acknowledge it (INV-FE-REPLICA-HOLD-001).
+// It is for a transport whose other commands go on meanwhile and whose host
+// waits that long for one. A zero arrival denotes now.
+func WithReplicaHold(ctx context.Context, arrival time.Time) context.Context {
+	if arrival.IsZero() {
+		arrival = time.Now()
+	}
+	return context.WithValue(ctx, replicaHoldKey{}, arrival)
+}
+
+// ReplicaHoldArrival returns when a command that may be held arrived.
+func ReplicaHoldArrival(ctx context.Context) (time.Time, bool) {
+	arrival, ok := ctx.Value(replicaHoldKey{}).(time.Time)
+	return arrival, ok
+}
+
 type legacyWriteBudgetKey struct{}
 
 // WithLegacyWriteBudget keeps final-error device bridges outside the retryable

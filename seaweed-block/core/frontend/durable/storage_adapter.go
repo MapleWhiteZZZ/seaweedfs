@@ -687,6 +687,10 @@ func (b *StorageBackend) Sync(ctx context.Context) error {
 	defer iolatency.BackendExit(ctx)
 	latencyStart := time.Now()
 	defer func() { b.profile.syncLatency.Observe(time.Since(latencyStart)) }()
+	return b.syncHeld(ctx, b.syncOnce(ctx))
+}
+
+func (b *StorageBackend) syncOnce(ctx context.Context) error {
 	release, err := b.admitPrecopy(ctx, b.admit)
 	if err != nil {
 		return err
@@ -871,6 +875,9 @@ func (b *StorageBackend) writeCommand(ctx context.Context, name string, offset i
 	defer cancel()
 	iolatency.BackendEnter(ctx)
 	defer iolatency.BackendExit(ctx)
+	if err := b.awaitReplicas(ctx); err != nil {
+		return 0, err
+	}
 	release, err := b.admitAfterAttach(ctx)
 	if err != nil {
 		log.Printf("durable: StorageBackend.%s gate-rejected offset=%d: %v", name, offset, err)
@@ -1137,14 +1144,8 @@ func (b *StorageBackend) writeBytes(ctx context.Context, offset int64, p []byte)
 	if offset < 0 {
 		return 0, errInvalidOffset
 	}
-	b.mu.Lock()
-	admitter, asks := b.observer.(WriteAdmitter)
-	asks = asks && b.writeAck == WriteAckRequireObserverAck
-	b.mu.Unlock()
-	if asks {
-		if err := admitter.AdmitWrite(); err != nil {
-			return 0, replicationWriteError(ctx, err)
-		}
+	if err := b.writeRefusal(); err != nil {
+		return 0, replicationWriteError(ctx, err)
 	}
 	bs := int64(b.blockSize)
 	total := 0

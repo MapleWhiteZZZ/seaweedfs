@@ -553,7 +553,7 @@ func (s *Session) dispatchIO(ctx context.Context, req *Request) {
 		// T3b wire: dispatch to IOHandler.Handle which calls
 		// Backend.Sync(ctx) — error propagates to CapsuleResp
 		// status instead of silent Success.
-		res := s.handler.Handle(ctx, IOCommand{
+		res := s.handler.Handle(frontend.WithReplicaHold(ctx, req.receivedAt), IOCommand{
 			Opcode: req.capsule.OpCode,
 			NSID:   req.capsule.NSID,
 		})
@@ -713,7 +713,7 @@ func (s *Session) handleWrite(ctx context.Context, req *Request) {
 	if arrival.IsZero() {
 		arrival = req.dispatchReadyAt
 	}
-	ctx, cancel := frontend.WithBackendWriteBudget(ctx, arrival, s.handler.backend)
+	ctx, cancel := frontend.WithBackendWriteBudget(frontend.WithReplicaHold(ctx, arrival), arrival, s.handler.backend)
 	defer cancel()
 	s.recordWriteCommand()
 	s.recordWriteDispatchWait(time.Since(req.dispatchReadyAt))
@@ -743,7 +743,7 @@ func (s *Session) handleWrite(ctx context.Context, req *Request) {
 // it the ranges are only hints about use: there is nothing to do for them.
 func (s *Session) handleDiscard(ctx context.Context, req *Request) {
 	const deallocate = 1 << 2
-	ctx, cancel := frontend.WithBackendWriteBudget(ctx, req.receivedAt, s.handler.backend)
+	ctx, cancel := frontend.WithBackendWriteBudget(frontend.WithReplicaHold(ctx, req.receivedAt), req.receivedAt, s.handler.backend)
 	defer cancel()
 	cmd := IOCommand{Opcode: req.capsule.OpCode, NSID: req.capsule.NSID}
 	if req.capsule.D11&deallocate != 0 {
