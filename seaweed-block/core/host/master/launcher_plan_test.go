@@ -21,8 +21,8 @@ func TestG15d_WorkloadPlanTickMaterializesBlankPoolPlacement(t *testing.T) {
 	}
 	if _, err := stores.Nodes.RegisterNode(lifecycle.NodeRegistration{
 		ServerID: "m02",
-		DataAddr: "10.0.0.2:9201",
-		CtrlAddr: "10.0.0.2:9101",
+		DataAddr: "192.0.2.2:9201",
+		CtrlAddr: "192.0.2.2:9101",
 		Pools: []lifecycle.StoragePool{{
 			PoolID:     "default",
 			TotalBytes: 1 << 30,
@@ -288,7 +288,7 @@ func TestAVolumeWithoutAPlanIsNamed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	gone := lifecycle.NodeRegistration{ServerID: "gone", DataAddr: "10.0.0.2:9201", CtrlAddr: "10.0.0.2:9101", Pools: []lifecycle.StoragePool{{PoolID: "default", TotalBytes: 1 << 30, FreeBytes: 1 << 30, BlockSize: 4096}}}
+	gone := lifecycle.NodeRegistration{ServerID: "gone", DataAddr: "192.0.2.2:9201", CtrlAddr: "192.0.2.2:9101", Pools: []lifecycle.StoragePool{{PoolID: "default", TotalBytes: 1 << 30, FreeBytes: 1 << 30, BlockSize: 4096}}}
 	if placed := lifecycle.ReconcilePlacement([]lifecycle.VolumeRecord{rec}, []lifecycle.NodeRegistration{gone}, stores.Placements); len(placed) != 1 || !placed[0].Applied {
 		t.Fatalf("placement: %+v", placed)
 	}
@@ -316,9 +316,9 @@ func TestAVolumeWithoutAPlanKeepsItsPorts(t *testing.T) {
 		leftNode string // the node of m03-r1, which leaves
 		v        []lifecycle.PlacementSlotIntent
 	}{
-		{"ports in the placement", "3", []lifecycle.PlacementSlotIntent{withPorts(existing("m02-r1", "r1"), "10.0.0.2"), withPorts(existing("m03-r1", "r2"), "10.0.0.3")}},
+		{"ports in the placement", "3", []lifecycle.PlacementSlotIntent{withPorts(existing("m02-r1", "r1"), "192.0.2.2"), withPorts(existing("m03-r1", "r2"), "192.0.2.3")}},
 		{"no ports in the placement", "3", []lifecycle.PlacementSlotIntent{existing("m02-r1", "r1"), existing("m03-r1", "r2")}},
-		{"the server that left was on the node", "2", []lifecycle.PlacementSlotIntent{withPorts(existing("m03-r1", "r1"), "10.0.0.2")}},
+		{"the server that left was on the node", "2", []lifecycle.PlacementSlotIntent{withPorts(existing("m03-r1", "r1"), "192.0.2.2")}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			h := newTestMaster(t, t.TempDir())
@@ -351,7 +351,7 @@ func TestAVolumeWithoutAPlanKeepsItsPorts(t *testing.T) {
 			}
 			for serverID, n := range map[string]string{"m02-r1": "2", "m03-r1": tt.leftNode} {
 				if _, err := stores.Nodes.RegisterNode(lifecycle.NodeRegistration{
-					ServerID: serverID, DataAddr: "10.0.0." + n + ":9201", CtrlAddr: "10.0.0." + n + ":9101",
+					ServerID: serverID, DataAddr: "192.0.2." + n + ":9201", CtrlAddr: "192.0.2." + n + ":9101",
 					Labels: map[string]string{lifecycle.KubernetesNodeNameLabel: "m0" + n},
 					Pools:  []lifecycle.StoragePool{{PoolID: "default", TotalBytes: 1 << 30, FreeBytes: 1 << 30, BlockSize: 4096}},
 				}); err != nil {
@@ -392,14 +392,14 @@ func TestAServerThatLeftGivesNoAddressesToOthers(t *testing.T) {
 	for name, v := range map[string]lifecycle.PlacementSlotIntent{
 		"without addresses": {ServerID: "m02", PoolID: "default", Source: lifecycle.PlacementSourceBlankPool},
 		"of another host": {ServerID: "m02", PoolID: "default", ReplicaID: "r1", Source: lifecycle.PlacementSourceExistingReplica,
-			DataAddr: "10.0.0.9:9201", CtrlAddr: "10.0.0.9:9101", ISCSIListenPort: 3260, NVMeListenPort: 4420},
+			DataAddr: "192.0.2.9:9201", CtrlAddr: "192.0.2.9:9101", ISCSIListenPort: 3260, NVMeListenPort: 4420},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := newTestMaster(t, t.TempDir())
 			defer closeTestMaster(t, h)
 			stores := h.Lifecycle()
 			if _, err := stores.Nodes.RegisterNode(lifecycle.NodeRegistration{
-				ServerID: "m02-r1", DataAddr: "10.0.0.2:9201", CtrlAddr: "10.0.0.2:9101",
+				ServerID: "m02-r1", DataAddr: "192.0.2.2:9201", CtrlAddr: "192.0.2.2:9101",
 				Labels: map[string]string{lifecycle.KubernetesNodeNameLabel: "m02"},
 				Pools:  []lifecycle.StoragePool{{PoolID: "default", TotalBytes: 1 << 30, FreeBytes: 1 << 30, BlockSize: 4096}},
 			}); err != nil {
@@ -417,7 +417,7 @@ func TestAServerThatLeftGivesNoAddressesToOthers(t *testing.T) {
 			if err != nil || len(result.Plans) != 1 {
 				t.Fatalf("plans %+v, %v", result.Plans, err)
 			}
-			if w := result.Plans[0].Replicas[0]; w.DataAddr != "10.0.0.2:9201" || w.CtrlAddr != "10.0.0.2:9101" {
+			if w := result.Plans[0].Replicas[0]; w.DataAddr != "192.0.2.2:9201" || w.CtrlAddr != "192.0.2.2:9101" {
 				t.Fatalf("w listens at %q and %q", w.DataAddr, w.CtrlAddr)
 			}
 		})
@@ -512,8 +512,8 @@ func TestMountedFailover_WorkloadPlanAllocatesPortsByPhysicalNodeAcrossRF2Volume
 	for _, reg := range []lifecycle.NodeRegistration{
 		{
 			ServerID: "node-a",
-			DataAddr: "10.0.0.1:19101",
-			CtrlAddr: "10.0.0.1:19102",
+			DataAddr: "192.0.2.1:19101",
+			CtrlAddr: "192.0.2.1:19102",
 			Labels:   map[string]string{lifecycle.KubernetesNodeNameLabel: "k8s-a"},
 			Pools: []lifecycle.StoragePool{{
 				PoolID: "pool-a", TotalBytes: 1 << 30, FreeBytes: 1 << 30, BlockSize: 4096,
@@ -521,8 +521,8 @@ func TestMountedFailover_WorkloadPlanAllocatesPortsByPhysicalNodeAcrossRF2Volume
 		},
 		{
 			ServerID: "node-b",
-			DataAddr: "10.0.0.2:19101",
-			CtrlAddr: "10.0.0.2:19102",
+			DataAddr: "192.0.2.2:19101",
+			CtrlAddr: "192.0.2.2:19102",
 			Labels:   map[string]string{lifecycle.KubernetesNodeNameLabel: "k8s-b"},
 			Pools: []lifecycle.StoragePool{{
 				PoolID: "pool-b", TotalBytes: 1 << 30, FreeBytes: 1 << 30, BlockSize: 4096,
