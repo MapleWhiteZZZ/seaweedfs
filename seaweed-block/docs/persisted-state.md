@@ -47,6 +47,8 @@ All under `<chunk-path>/<volume>-<id8>/`.
 | Placements | `<lifecycle-store>/placements/<volume>.json` | blockmaster | JSON, no version; unknown fields are ignored | yes | no |
 | Workspace bindings | `<lifecycle-store>/workspace-bindings/bindings.json` | blockmaster | JSON, no version; unknown fields are ignored | yes | no |
 | Delete reservations | `<lifecycle-store>/deletion-reservations/reservations.json` | blockmaster | JSON, no version; unknown fields are ignored | yes | no |
+| Log of several blockmasters (`--peers`) | `<peer-dir>/log.db`, `<peer-dir>/snapshots/`, `<peer-dir>/id` | blockmaster | Raft's log in bbolt; its entries and snapshots are JSON with the files of the stores above, no version; an entry that cannot be read stops blockmaster | not in v1.0.0 | not in v1.0.1 |
+| Mark of a peer's stores | `<authority-store>/state-is-kept-by-peers` | blockmaster | text for the operator; with it, blockmaster without `--peers` refuses to start | not in v1.0.0 | not in v1.0.1 |
 
 ## A volume host's files
 

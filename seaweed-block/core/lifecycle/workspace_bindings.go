@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/seaweedfs/seaweed-block/core/statelog"
 )
 
 // WorkspaceBinding is prepared endpoint ownership, not assignment/readiness.
@@ -306,6 +308,7 @@ func (s *WorkspaceBindingStore) update(change func(map[string][]WorkspaceBinding
 	if err != nil {
 		return err
 	}
+	statelog.Write(filepath.Join(s.dir, "bindings.json"), b)
 	if err = os.Rename(f.Name(), filepath.Join(s.dir, "bindings.json")); err != nil {
 		s.uncertain = true
 		s.rev.bump()

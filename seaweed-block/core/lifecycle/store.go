@@ -19,6 +19,7 @@ import (
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/geometry"
+	"github.com/seaweedfs/seaweed-block/core/statelog"
 )
 
 var (
@@ -386,6 +387,7 @@ func (s *FileStore) DeleteVolume(volumeID string) error {
 	if err := recoveryRequired(s.writeErr); err != nil {
 		return err
 	}
+	statelog.Remove(s.path(volumeID))
 	if err := os.Remove(s.path(volumeID)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("lifecycle: remove %s: %w", volumeID, err)
 	}

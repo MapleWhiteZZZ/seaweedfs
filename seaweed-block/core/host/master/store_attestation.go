@@ -14,6 +14,7 @@ import (
 
 	"github.com/seaweedfs/seaweed-block/core/auth"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
+	"github.com/seaweedfs/seaweed-block/core/statelog"
 	"github.com/seaweedfs/seaweed-block/core/storage"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -544,6 +545,7 @@ func (s *storeAttestations) persist(vols map[string]attestedStores) error {
 		werr = cerr
 	}
 	if werr == nil {
+		statelog.Write(s.path, payload)
 		werr = os.Rename(temp, s.path)
 	}
 	if werr != nil {

@@ -30,6 +30,7 @@ import (
 )
 
 type flags struct {
+	peers, peerSelf, peerDir              string
 	logLevel                              string
 	insecureExternalBind                  bool
 	authorityStore                        string
@@ -108,6 +109,9 @@ func parseFlags(args []string) (flags, error) {
 	fs.StringVar(&f.lifecycleStore, "lifecycle-store", "", "optional G9D product lifecycle registration store directory (desired volumes, node inventory, placement intents); read-only with respect to assignment publication")
 	fs.StringVar(&f.stateFSCheck, "state-fs-check", "warn", "at start, compare the device ids of --authority-store, --lifecycle-store and /: warn logs one WARNING line when a store is on the root filesystem; refuse exits 78 (reason state_fs_shared) instead; off skips the check")
 	fs.StringVar(&f.lifecyclePlacementSeed, "lifecycle-placement-seed", "", "placement-only seed JSON; lifecycle volumes must already be registered (CreateVolume)")
+	fs.StringVar(&f.peers, "peers", "", "host:port of each host that keeps blockmaster's state, the same list on all of them: one of them runs blockmaster, and another takes over when it is gone. One or at least three; the first one's stores are taken over when the group starts. Needs --peer-dir")
+	fs.StringVar(&f.peerSelf, "peer-self", "", "this host's entry in --peers; it listens there (default: the one whose address this host has)")
+	fs.StringVar(&f.peerDir, "peer-dir", "", "directory of this host's log of the state, beside the stores")
 	fs.StringVar(&f.clusterSpec, "cluster-spec", "", "cluster spec YAML; positive size_bytes imports desired volumes before topology/placement publication")
 	fs.StringVar(&f.listen, "listen", "127.0.0.1:0", "gRPC listen address (e.g. 127.0.0.1:9180); non-loopback requires mutual TLS (--tls-cert, --tls-key, --tls-client-ca, --role-file)")
 	fs.StringVar(&f.auth.tlsCert, "tls-cert", "", "blockmaster's TLS certificate (PEM): with --tls-key, --tls-client-ca and --role-file, every gRPC call needs mutual TLS")
@@ -235,6 +239,9 @@ func parseFlags(args []string) (flags, error) {
 	if err := productLoopWithinFreshness(f.lifecycleLoop, f.freshnessWindow); err != nil {
 		return flags{}, err
 	}
+	if err := f.validatePeers(); err != nil {
+		return flags{}, err
+	}
 	return f, nil
 }
 
@@ -265,7 +272,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
-	os.Exit(run(f))
+	os.Exit(runWithPeers(f))
 }
 
 type readyLine struct {

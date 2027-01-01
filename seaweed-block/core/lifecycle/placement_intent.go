@@ -9,6 +9,8 @@ import (
 	"slices"
 	"sort"
 	"sync"
+
+	"github.com/seaweedfs/seaweed-block/core/statelog"
 )
 
 var ErrInsufficientPlacementCandidates = errors.New("lifecycle: insufficient placement candidates")
@@ -125,6 +127,7 @@ func (s *PlacementIntentStore) DeletePlacement(volumeID string) error {
 	if err := recoveryRequired(s.writeErr); err != nil {
 		return err
 	}
+	statelog.Remove(s.path(volumeID))
 	if err := os.Remove(s.path(volumeID)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("lifecycle: remove placement intent %s: %w", volumeID, err)
 	}
