@@ -281,6 +281,10 @@ message FrontendTarget {
     // replica has a usable frontend; another replica's frontend is at most an extra path to the same target
     // (INV-AUTH-HOLDER-IDENTITY-001)
     string replica_id = 8;
+    // guests connected to this frontend when its process made the report: iSCSI Normal sessions, NVMe/TCP hosts. Absent:
+    // not counted, or an older process. An observation like the rest of this message: a guest may connect right after it,
+    // and one that vanished is counted until its connection ends
+    optional uint32 guests = 10;
 }
 
 message HeartbeatAck {

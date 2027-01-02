@@ -71,6 +71,13 @@ type SCSIResult struct {
 	ASCQ     uint8
 	// Reason is diagnostic only; carried forward to SCSIError.
 	Reason string
+
+	refused bool // BUSY for lack of replicas, not of room: see frontend.Refusals
+}
+
+// notServed reports whether r says that this replica does not serve the volume.
+func (r SCSIResult) notServed() bool {
+	return r.Status == StatusCheckCondition && r.SenseKey == SenseNotReady
 }
 
 // AsError returns a non-nil *SCSIError iff r.Status != Good.
@@ -292,8 +299,7 @@ func (h *SCSIHandler) doRead(ctx context.Context, lba uint64, transferLen uint32
 // returns GOOD only after a durable Sync covers them, and a failed Sync is
 // not GOOD (INV-FE-FUA-SYNC-001, as NVMe/TCP and ublk).
 func (h *SCSIHandler) doWrite(ctx context.Context, lba uint64, transferLen uint32, dataOut []byte, fua bool) SCSIResult {
-	// The serial session must return to its reader before the initiator NOP window.
-	// Extended WAL holds require concurrent per-command session handling.
+	// An extended WAL hold is not wired to this transport.
 	ctx, cancel := frontend.WithLegacyWriteBudget(ctx, time.Time{})
 	defer cancel()
 	if transferLen == 0 {
@@ -318,7 +324,7 @@ func (h *SCSIHandler) doWrite(ctx context.Context, lba uint64, transferLen uint3
 	}
 	writeCtx, trace := frontend.BeginDurabilityRequest(ctx, h.backend, kind)
 	_, err := h.backend.Write(writeCtx, int64(lba)*int64(h.blockSize), dataOut[:expectedBytes])
-	if err == nil && fua {
+	if err == nil && fua && !frontend.WritesThrough(h.backend) {
 		if err = h.backend.Sync(writeCtx); err != nil {
 			trace.Finish(true)
 			log.Printf("iscsi: SCSI WRITE FUA backend.Sync FAILED lba=%d: %v", lba, err)
@@ -689,18 +695,18 @@ const (
 
 // buildModePages returns the requested pages. With changeable set it
 // returns the changeable-values mask instead: no parameter can be
-// changed (MODE SELECT applies nothing and refuses clearing WCE), so
+// changed (MODE SELECT applies nothing and refuses changing WCE), so
 // the page headers and lengths are preserved, and the parameter bytes
 // are zero.
 func (h *SCSIHandler) buildModePages(pageCode uint8, changeable bool) []byte {
 	var pages [][]byte
 	switch pageCode {
 	case 0x08: // Caching
-		pages = [][]byte{modePage08()}
+		pages = [][]byte{h.modePage08()}
 	case 0x0a: // Control
 		pages = [][]byte{modePage0A()}
 	case 0x3f: // All pages
-		pages = [][]byte{modePage08(), modePage0A()}
+		pages = [][]byte{h.modePage08(), modePage0A()}
 	default:
 		return nil
 	}
@@ -718,21 +724,27 @@ func (h *SCSIHandler) buildModePages(pageCode uint8, changeable bool) []byte {
 // completed write may still be buffered. SYNCHRONIZE_CACHE requests a
 // backend sync, and FUA writes keep their separate sync path. The cache
 // cannot be switched off: modeSelect refuses a page that clears WCE, as
-// NVMe Set Features refuses to disable the volatile write cache.
-func modePage08() []byte {
+// NVMe Set Features refuses to disable the volatile write cache. A volume
+// that answers a write only once it is durable has WCE=0, and it cannot be
+// switched on.
+func (h *SCSIHandler) modePage08() []byte {
 	page := make([]byte, 20)
 	page[0] = 0x08 // page code
 	page[1] = 18   // page length (20 - 2)
-	page[2] = 0x04 // WCE=1, RCD=0
+	if !frontend.WritesThrough(h.backend) {
+		page[2] = 0x04 // WCE=1, RCD=0
+	}
 	return page
 }
 
-// modePage0A is the Control mode page (SPC-5 §8.4.8). Default
-// zero values are fine for T2.
+// modePage0A is the Control mode page (SPC-5 §8.4.8). The commands of
+// a session run side by side, so those without an order attribute may
+// run in any order.
 func modePage0A() []byte {
 	page := make([]byte, 12)
 	page[0] = 0x0a // page code
 	page[1] = 10   // page length (12 - 2)
+	page[3] = 0x10 // QUEUE ALGORITHM MODIFIER: unrestricted reordering
 	return page
 }
 
@@ -744,7 +756,7 @@ func modePage0A() []byte {
 // empty list returns GOOD. An unreadable list (shorter than the CDB
 // says, or a block descriptor or page running past it) returns
 // PARAMETER LIST LENGTH ERROR, because it may hold a Caching page; a
-// Caching page in subpage format, without a WCE byte, or with WCE cleared
+// Caching page in subpage format, without a WCE byte, or with WCE changed
 // returns INVALID FIELD IN PARAMETER LIST; any other list returns GOOD.
 func (h *SCSIHandler) modeSelect(cdb [16]byte, dataOut []byte) SCSIResult {
 	if cdb[1]&0x01 != 0 { // SP: no page can be saved
@@ -792,9 +804,9 @@ func (h *SCSIHandler) modeSelect(cdb [16]byte, dataOut []byte) SCSIResult {
 		if end > len(params) {
 			return unreadable("page runs past it")
 		}
-		if code == 0x08 && (subpageFormat || pageLen < 1 || params[off+2]&0x04 == 0) {
+		if code == 0x08 && (subpageFormat || pageLen < 1 || params[off+2]&0x04 != h.modePage08()[2]) {
 			return illegalRequest(ASCInvalidFieldInParamList, 0x00,
-				"MODE_SELECT requires a Caching page in page format with WCE set")
+				"MODE_SELECT requires a Caching page in page format with WCE as it is")
 		}
 		off = end
 	}
@@ -845,13 +857,13 @@ func absentLUN(cdb [16]byte) SCSIResult {
 // mapBackendError only maps the shared retry class to SCSI status/sense.
 func mapBackendError(ctx context.Context, err error, op string) SCSIResult {
 	result := SCSIResult{Status: StatusCheckCondition, SenseKey: SenseNotReady, ASC: ASCNotReady, Reason: "backend error on " + op + ": " + err.Error()}
-	switch frontend.ClassifyBackendError(ctx, err) {
+	switch class := frontend.ClassifyBackendError(ctx, err); class {
 	case frontend.BackendErrorBusy, frontend.BackendErrorNotReady:
 		// A transient refusal is BUSY and not NOT READY, which the initiator inside
 		// QEMU gives its guest as an I/O error. Linux waits after either, but NOT
 		// READY also uses up the command's retries: if the connection is lost after
 		// that, the command fails.
-		return SCSIResult{Status: StatusBusy, Reason: result.Reason}
+		return SCSIResult{Status: StatusBusy, Reason: result.Reason, refused: class == frontend.BackendErrorNotReady}
 	case frontend.BackendErrorStale:
 		result.ASC, result.ASCQ = ASCStaleLineage, ASCQStaleLineage
 	case frontend.BackendErrorClosed:
