@@ -1005,10 +1005,7 @@ func (h *Host) applyUnsupportedPromotionEvidenceGate(placements []lifecycle.Plac
 		if !ok || !current.Assigned {
 			return out
 		}
-		vol, ok := topologyFromUnsupportedPlacement(placement, current)
-		if !ok {
-			return out
-		}
+		vol := topologyFromUnsupportedPlacement(placement, current)
 		currentIdx := replicaIndex(vol.Slots, current.ReplicaID)
 		if currentIdx < 0 {
 			return out
@@ -1020,10 +1017,28 @@ func (h *Host) applyUnsupportedPromotionEvidenceGate(placements []lifecycle.Plac
 			}
 		}
 		out.probes++
+		asked, _ := h.freshCurrentSlot(vol.VolumeID, current.ReplicaID)
 		result, probeOK := h.probePromotionCandidatesCurrent(vol.VolumeID, current, candidates)
 		if why := h.inCreationPhase(vol.VolumeID, current, answerOf(result, probeOK)); why != "" {
 			h.noteCreating(vol.VolumeID, current.ReplicaID, why)
 			return out
+		}
+		// The controller decides nothing for this volume, and a restarted primary
+		// takes no line of the process before it. Unless a replica takes over now,
+		// it is continued here, as in the supported gate, and serves while the
+		// silent replica is away.
+		resume := func() bool {
+			slot, fresh := h.freshCurrentSlot(vol.VolumeID, current.ReplicaID)
+			if !fresh || !slot.Reachable || !slot.Eligible || slot.Withdrawn || slot.ServerID != vol.Slots[currentIdx].ServerID ||
+				slot.Incarnation != asked.Incarnation || !authority.PrimaryRestarted(slot, current) ||
+				!enoughPeers(h.lineAckProfile(), len(candidates), len(h.freshPromotionPeers(vol.VolumeID, candidates))) {
+				return false
+			}
+			ask, ok := h.continueRestarted(vol.VolumeID, current, slot, result.Current)
+			if ok {
+				out.asks = append(out.asks, ask)
+			}
+			return ok
 		}
 		allowed := promotionAllowedReplicas(result, probeOK, len(candidates), h.freshPromotionPeers(vol.VolumeID, candidates))
 		said := false
@@ -1045,8 +1060,10 @@ func (h *Host) applyUnsupportedPromotionEvidenceGate(placements []lifecycle.Plac
 		// mismatch or an unknown profile), so the volume shows why.
 		if probeOK && result.CurrentKnown && !result.Current.Ready {
 			if reason, why := automaticFailoverHold(result); reason != "" {
-				h.log.Printf("blockmaster: promotion gate unsupported volume=%s current=%s %s: no automatic failover", vol.VolumeID, current.ReplicaID, why)
-				h.recordVolumeBlockedEvent(vol.VolumeID, reason)
+				if !resume() {
+					h.log.Printf("blockmaster: promotion gate unsupported volume=%s current=%s %s: no automatic failover", vol.VolumeID, current.ReplicaID, why)
+					h.recordVolumeBlockedEvent(vol.VolumeID, reason)
+				}
 				return out
 			}
 		}
@@ -1071,7 +1088,9 @@ func (h *Host) applyUnsupportedPromotionEvidenceGate(placements []lifecycle.Plac
 				return out
 			}
 			if h.primaryBootGraceHoldsNow(vol.VolumeID, current.ReplicaID) || h.takingOver(vol.VolumeID, current) {
-				h.log.Printf("blockmaster: promotion gate unsupported volume=%s current=%s not ready but in boot grace or taking over; no direct reassign", vol.VolumeID, current.ReplicaID)
+				if !resume() {
+					h.log.Printf("blockmaster: promotion gate unsupported volume=%s current=%s not ready but in boot grace or taking over; no direct reassign", vol.VolumeID, current.ReplicaID)
+				}
 				return out
 			}
 			// One decision function: the failover is read from a fencing
@@ -1079,6 +1098,9 @@ func (h *Host) applyUnsupportedPromotionEvidenceGate(placements []lifecycle.Plac
 			result, allowed = h.fencedDecision(vol.VolumeID, current, result, len(candidates))
 			if len(allowed) == 0 {
 				h.noteFencePending(vol.VolumeID, current.Epoch+1)
+				if resume() {
+					return out
+				}
 				if heal, healed := h.healAfterFailedFence(vol.VolumeID, current); healed {
 					out.asks = append(out.asks, heal)
 				} else {
@@ -1086,7 +1108,11 @@ func (h *Host) applyUnsupportedPromotionEvidenceGate(placements []lifecycle.Plac
 				}
 				return out
 			}
-			if target, ok := chooseAllowedPromotionTarget(vol, result, allowed); ok {
+			target, ok := chooseAllowedPromotionTarget(vol, result, allowed)
+			if ok && (target.DataAddr == "" || target.CtrlAddr == "") {
+				target, ok = h.freshCurrentSlot(vol.VolumeID, target.ReplicaID)
+			}
+			if ok {
 				h.log.Printf("blockmaster: promotion gate unsupported volume=%s direct_reassign=%s current=%s", vol.VolumeID, target.ReplicaID, current.ReplicaID)
 				out.asks = append(out.asks, authority.AssignmentAsk{
 					VolumeID:  vol.VolumeID,
@@ -1099,7 +1125,7 @@ func (h *Host) applyUnsupportedPromotionEvidenceGate(placements []lifecycle.Plac
 			}
 			return out
 		}
-		if !enabledCandidate {
+		if !enabledCandidate && !resume() {
 			out.blocked++
 			if said {
 				h.recordVolumeBlockedEvent(vol.VolumeID, ops.ReasonNoPromotionReadyCandidate)
@@ -1107,6 +1133,20 @@ func (h *Host) applyUnsupportedPromotionEvidenceGate(placements []lifecycle.Plac
 		}
 		return out
 	}))
+}
+
+// enoughPeers reports whether fresh of a volume's peers are enough for its
+// primary to be continued: an assignment may name only those, and the primary
+// counts its acknowledgements over the peers it is given, (peers+1)/2 of them
+// with sync_quorum. With fewer it could acknowledge what too few replicas hold.
+func enoughPeers(ackProfile string, peers, fresh int) bool {
+	switch ackProfile {
+	case "sync_quorum":
+		return (fresh+1)/2 >= (peers+1)/2
+	case "sync_all":
+		return fresh >= peers
+	}
+	return true
 }
 
 // logGate logs what a tick's gate says of a volume, and reports whether it
@@ -1239,7 +1279,7 @@ func unsupportedReasonsAllowPromotionProbe(reasons []string) bool {
 	return true
 }
 
-func topologyFromUnsupportedPlacement(placement lifecycle.PlacementIntent, current authority.AuthorityBasis) (authority.VolumeTopologySnapshot, bool) {
+func topologyFromUnsupportedPlacement(placement lifecycle.PlacementIntent, current authority.AuthorityBasis) authority.VolumeTopologySnapshot {
 	vol := authority.VolumeTopologySnapshot{
 		VolumeID:  placement.VolumeID,
 		Authority: current,
@@ -1256,9 +1296,6 @@ func topologyFromUnsupportedPlacement(placement lifecycle.PlacementIntent, curre
 				ctrlAddr = current.CtrlAddr
 			}
 		}
-		if dataAddr == "" || ctrlAddr == "" {
-			return authority.VolumeTopologySnapshot{}, false
-		}
 		vol.Slots = append(vol.Slots, authority.ReplicaCandidate{
 			ReplicaID: slot.ReplicaID,
 			ServerID:  slot.ServerID,
@@ -1268,7 +1305,7 @@ func topologyFromUnsupportedPlacement(placement lifecycle.PlacementIntent, curre
 			Eligible:  true,
 		})
 	}
-	return vol, true
+	return vol
 }
 
 // recordPlacementVerifiedEvents records a volume when a pass verifies its
