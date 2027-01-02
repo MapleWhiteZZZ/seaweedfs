@@ -1,0 +1,273 @@
+package launcher
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"fmt"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+const defaultFieldManager = "sw-block-launcher"
+
+// defaultServiceAccountRoot is where a pod finds its token and CA file. A
+// variable so that a test can point it at a directory of its own.
+var defaultServiceAccountRoot = "/var/run/secrets/kubernetes.io/serviceaccount"
+
+type KubernetesDeploymentClientConfig struct {
+	BaseURL      string
+	Token        string
+	CAFile       string
+	FieldManager string
+	HTTPClient   *http.Client
+}
+
+type KubernetesDeploymentClient struct {
+	baseURL      string
+	base         *url.URL // baseURL parsed once; never nil
+	token        string
+	fieldManager string
+	httpClient   *http.Client
+	configErr    error
+}
+
+func NewKubernetesDeploymentClient(cfg KubernetesDeploymentClientConfig) *KubernetesDeploymentClient {
+	if cfg.FieldManager == "" {
+		cfg.FieldManager = defaultFieldManager
+	}
+	var configErr error
+	if cfg.HTTPClient == nil {
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		if cfg.CAFile != "" {
+			caRaw, err := os.ReadFile(cfg.CAFile)
+			if err != nil {
+				configErr = fmt.Errorf("launcher: read Kubernetes CA file: %w", err)
+			} else {
+				pool := x509.NewCertPool()
+				if !pool.AppendCertsFromPEM(caRaw) {
+					configErr = fmt.Errorf("launcher: parse Kubernetes CA file %s", cfg.CAFile)
+				} else {
+					transport.TLSClientConfig = &tls.Config{
+						RootCAs:    pool,
+						MinVersion: tls.VersionTLS12,
+					}
+				}
+			}
+		}
+		cfg.HTTPClient = &http.Client{Transport: transport, Timeout: 10 * time.Second}
+	}
+	baseURL := strings.TrimRight(cfg.BaseURL, "/")
+	// The base URL is parsed here, once. One that does not parse is kept as
+	// a configuration error, as a bad CA file is: every call returns it and
+	// sends nothing.
+	base, err := url.Parse(baseURL)
+	if err != nil {
+		base = &url.URL{}
+		if configErr == nil {
+			configErr = fmt.Errorf("launcher: parse Kubernetes base URL: %w", err)
+		}
+	}
+	return &KubernetesDeploymentClient{
+		baseURL:      baseURL,
+		base:         base,
+		token:        cfg.Token,
+		fieldManager: cfg.FieldManager,
+		httpClient:   cfg.HTTPClient,
+		configErr:    configErr,
+	}
+}
+
+func NewInClusterDeploymentClient() (*KubernetesDeploymentClient, error) {
+	host := os.Getenv("KUBERNETES_SERVICE_HOST")
+	port := os.Getenv("KUBERNETES_SERVICE_PORT")
+	if host == "" || port == "" {
+		return nil, fmt.Errorf("launcher: in-cluster Kubernetes service env is not set")
+	}
+	tokenPath := filepath.Join(defaultServiceAccountRoot, "token")
+	tokenRaw, err := os.ReadFile(tokenPath)
+	if err != nil {
+		return nil, fmt.Errorf("launcher: read service account token: %w", err)
+	}
+	caPath := filepath.Join(defaultServiceAccountRoot, "ca.crt")
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if caRaw, err := os.ReadFile(caPath); err == nil {
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(caRaw) {
+			return nil, fmt.Errorf("launcher: parse service account ca.crt")
+		}
+		transport.TLSClientConfig = &tls.Config{
+			RootCAs:    pool,
+			MinVersion: tls.VersionTLS12,
+		}
+	}
+	return NewKubernetesDeploymentClient(KubernetesDeploymentClientConfig{
+		BaseURL:    "https://" + net.JoinHostPort(host, port), // brackets for an IPv6 host
+		Token:      strings.TrimSpace(string(tokenRaw)),
+		HTTPClient: &http.Client{Transport: transport, Timeout: 10 * time.Second},
+	}), nil
+}
+
+func (c *KubernetesDeploymentClient) ListBlockVolumeDeployments(ctx context.Context, namespace string) ([]DeploymentIdentity, error) {
+	endpoint := c.apiPath(namespace, "deployments")
+	q := endpoint.Query()
+	q.Set("labelSelector", LabelApp+"="+AppBlockVolume)
+	endpoint.RawQuery = q.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	var out struct {
+		Items []struct {
+			Metadata struct {
+				Name        string            `json:"name"`
+				Namespace   string            `json:"namespace"`
+				Labels      map[string]string `json:"labels"`
+				Annotations map[string]string `json:"annotations"`
+				Generation  int64             `json:"generation"`
+				Deletion    *string           `json:"deletionTimestamp"`
+			} `json:"metadata"`
+			Spec struct {
+				Replicas *int `json:"replicas"`
+				Template struct {
+					Spec struct {
+						Volumes []struct {
+							Name     string          `json:"name"`
+							HostPath json.RawMessage `json:"hostPath"`
+						} `json:"volumes"`
+					} `json:"spec"`
+				} `json:"template"`
+			} `json:"spec"`
+			Status struct {
+				ObservedGeneration int64 `json:"observedGeneration"`
+				Replicas           int   `json:"replicas"`
+				UpdatedReplicas    int   `json:"updatedReplicas"`
+				AvailableReplicas  int   `json:"availableReplicas"`
+			} `json:"status"`
+		} `json:"items"`
+	}
+	if err := c.doJSON(req, http.StatusOK, &out); err != nil {
+		return nil, err
+	}
+	identities := make([]DeploymentIdentity, 0, len(out.Items))
+	for _, item := range out.Items {
+		d := DeploymentIdentity{
+			Namespace:    item.Metadata.Namespace,
+			Name:         item.Metadata.Name,
+			Labels:       item.Metadata.Labels,
+			SpecReplicas: item.Spec.Replicas,
+			Ending:       item.Metadata.Deletion != nil,
+			Removes:      item.Metadata.Annotations[annotationRemoves] != "",
+		}
+		for _, v := range item.Spec.Template.Spec.Volumes {
+			if v.Name == "state" {
+				d.StateHostPath = v.HostPath
+			}
+		}
+		// Its one pod is of the present template, and all of its first containers have ended.
+		st := item.Status
+		d.Removed = d.Removes && st.ObservedGeneration >= item.Metadata.Generation && st.Replicas == 1 && st.UpdatedReplicas == 1 && st.AvailableReplicas == 1
+		identities = append(identities, d)
+	}
+	return identities, nil
+}
+
+func (c *KubernetesDeploymentClient) ApplyDeployment(ctx context.Context, manifest RenderedManifest) error {
+	identity, err := DecodeRenderedDeploymentIdentity(manifest)
+	if err != nil {
+		return err
+	}
+	endpoint := c.apiPath(identity.Namespace, "deployments/"+url.PathEscape(identity.Name))
+	q := endpoint.Query()
+	q.Set("fieldManager", c.fieldManager)
+	q.Set("force", "true")
+	endpoint.RawQuery = q.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, endpoint.String(), bytes.NewReader(manifest.YAML))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/apply-patch+yaml")
+	return c.do(req, http.StatusOK, http.StatusCreated)
+}
+
+func (c *KubernetesDeploymentClient) DeleteDeployment(ctx context.Context, identity DeploymentIdentity) error {
+	endpoint := c.apiPath(identity.Namespace, "deployments/"+url.PathEscape(identity.Name))
+	if identity.VolumeDeleted {
+		// It stays in the list until the kubelets have seen its containers
+		// exit. A lost node never reports that, so the replica of a volume that
+		// lives on would never get to another node.
+		endpoint.RawQuery = "propagationPolicy=Foreground"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, endpoint.String(), nil)
+	if err != nil {
+		return err
+	}
+	return c.do(req, http.StatusOK, http.StatusAccepted, http.StatusNoContent, http.StatusNotFound)
+}
+
+func (c *KubernetesDeploymentClient) apiPath(namespace, resource string) *url.URL {
+	u := *c.base
+	u.Path = "/apis/apps/v1/namespaces/" + url.PathEscape(namespace) + "/" + resource
+	return &u
+}
+
+func (c *KubernetesDeploymentClient) doJSON(req *http.Request, want int, out any) error {
+	resp, err := c.send(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != want {
+		return responseError(resp)
+	}
+	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+		return fmt.Errorf("launcher: decode Kubernetes response: %w", err)
+	}
+	return nil
+}
+
+func (c *KubernetesDeploymentClient) do(req *http.Request, want ...int) error {
+	resp, err := c.send(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	for _, code := range want {
+		if resp.StatusCode == code {
+			return nil
+		}
+	}
+	return responseError(resp)
+}
+
+func (c *KubernetesDeploymentClient) send(req *http.Request) (*http.Response, error) {
+	if c.configErr != nil {
+		return nil, c.configErr
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	resp, err := answer.DoHTTP(c.httpClient, req, answer.Unsent)
+	if err != nil {
+		return nil, fmt.Errorf("launcher: Kubernetes %s %s: %w", req.Method, req.URL.Path, err)
+	}
+	return resp, nil
+}
+
+func responseError(resp *http.Response) error {
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	body := strings.TrimSpace(string(raw))
+	if body == "" {
+		body = resp.Status
+	}
+	return fmt.Errorf("launcher: Kubernetes %s %s: status=%d body=%s", resp.Request.Method, resp.Request.URL.Path, resp.StatusCode, body)
+}
