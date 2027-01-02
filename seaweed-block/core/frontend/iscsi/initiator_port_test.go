@@ -141,6 +141,95 @@ func TestNoWriteOfTheOldConnectionLandsAfterTheNextLogin(t *testing.T) {
 	}
 }
 
+// stuckWritesBackend holds the writes that come before room. Half of them, those of
+// the even blocks, give up when they are cancelled, as a write that waits for room in
+// the log does. The others land all the same, as one that is in the log already.
+type stuckWritesBackend struct {
+	*testback.RecordingBackend
+	room                  waits.Event
+	held, gaveUp, landing atomic.Int64
+}
+
+func (b *stuckWritesBackend) Write(ctx context.Context, off int64, p []byte) (int, error) {
+	select {
+	case <-b.room.Done():
+		return b.RecordingBackend.Write(ctx, off, p)
+	default:
+	}
+	b.held.Add(1)
+	select {
+	case <-ctx.Done():
+		if off/512%2 == 0 && errors.Is(ctx.Err(), context.Canceled) {
+			b.gaveUp.Add(1)
+			return 0, ctx.Err()
+		}
+		<-b.room.Done()
+	case <-b.room.Done():
+	}
+	defer b.landing.Add(1)
+	return b.RecordingBackend.Write(context.WithoutCancel(ctx), off, p)
+}
+
+// A session has as many writes in the backend as it may run side by side when its port
+// logs in again, without the end of its connection. After the new login has its answer,
+// none of them lands.
+func TestNoneOf32WritesLandsAfterTheNextLogin(t *testing.T) {
+	const writes = 32
+	ctx, cancel := waits.Deadline(t, t.Context(), 20*time.Second)
+	defer cancel()
+	b := &stuckWritesBackend{RecordingBackend: testback.NewRecordingBackend(frontend.Identity{VolumeID: "v1"})}
+	tg, addr := startTarget(t, iscsi.TargetConfig{Provider: testback.NewStaticProvider(b), Logger: log.New(io.Discard, "", 0)})
+	t.Cleanup(func() { b.room.Mark(); _ = tg.Close() })
+	count := func(what string, n *atomic.Int64, want int64) {
+		t.Helper()
+		if err := waits.Poll(ctx, what, time.Millisecond, func(context.Context) (bool, error) { return n.Load() == want, nil }); err != nil {
+			t.Fatalf("%v: %d of %d", err, n.Load(), want)
+		}
+	}
+	content := func(who byte, lba uint32) []byte { return bytes.Repeat([]byte{who, byte('0' + lba)}, 256) }
+
+	old := dialAndLoginOpts(t, addr, onePort)
+	for lba := range uint32(writes) {
+		sendWrite(t, old, lba, content('o', lba))
+	}
+	count("the writes reach the backend", &b.held, writes)
+	next := dialAndRequestLogin(t, addr, onePort)
+	wantCutOff(t, old, "the earlier session")
+	count("the writes that can still be cancelled give up", &b.gaveUp, writes/2)
+	answer := make(chan *iscsi.PDU, 1)
+	go func() {
+		p, _ := iscsi.ReadPDU(next.conn)
+		answer <- p
+	}()
+	if err := waits.Absent(ctx, "an answer while the other writes run", 50*time.Millisecond, func() bool { return len(answer) > 0 }); err != nil {
+		t.Fatal(err)
+	}
+	b.room.Mark()
+	p, err := waits.Recv(ctx, "the answer after the last write", answer)
+	landed := b.landing.Load()
+	if err != nil || p == nil || p.LoginStatusClass() != iscsi.LoginStatusSuccess {
+		t.Fatalf("the next login: %v, %v", p, err)
+	}
+	if landed != writes/2 {
+		t.Errorf("the login has its answer after %d of the %d writes that were too late to cancel", landed, writes/2)
+	}
+
+	for lba := range uint32(writes) {
+		status, _ := next.scsiCmd(t, writeCDB10(lba, 1), content('n', lba), 0)
+		expectGood(t, status, "a write of the next session")
+	}
+	for lba := range uint32(writes) {
+		status, got := next.scsiCmd(t, readCDB10(lba, 1), nil, 512)
+		expectGood(t, status, "a read")
+		if !bytes.Equal(got, content('n', lba)) {
+			t.Errorf("block %d reads %.4q, the acknowledged write was %.4q", lba, got, content('n', lba))
+		}
+	}
+	if late := b.landing.Load() - landed; late != 0 || tg.NormalSessions() != 1 {
+		t.Errorf("%d writes of the earlier session landed after the login; %d sessions", late, tg.NormalSessions())
+	}
+}
+
 // A login does not get its answer before the last command of the earlier session
 // has left the backend. Only one login of a port waits: the next one takes its
 // place, and it is refused at once.
