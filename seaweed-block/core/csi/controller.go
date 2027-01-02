@@ -143,9 +143,10 @@ func (s *ControllerServer) resolveKubernetesMetadata(ctx context.Context, spec *
 // the volume's state (FailedPrecondition): blockmaster's reason follows it.
 const DeletePendingPrefix = "delete pending: blockmaster keeps the volume"
 
-// HolderNotReleasedNote follows a live-holder refusal: in this release a
-// Kubernetes volume's holder has no lease to release, so its delete stays
-// pending, and the note says how long the data stays.
+// HolderNotReleasedNote follows a live-holder refusal, by a blockmaster that is
+// older or does not run the replicas itself. The delete of a Kubernetes volume
+// then stays pending, because its holder has no lease to release, and the note
+// says how long the data stays.
 const HolderNotReleasedNote = "the volume's holder has not released it; the PV stays, and the volume's data stays only as long as its generated pod (ephemeral, the default) or on its node (hostpath restart persistence)"
 
 func (s *ControllerServer) DeleteVolume(ctx context.Context, req *csipb.DeleteVolumeRequest) (*csipb.DeleteVolumeResponse, error) {

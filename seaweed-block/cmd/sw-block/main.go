@@ -11,10 +11,12 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/ops"
@@ -106,6 +108,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	if args[0] == "prepare-dir" {
 		return runPrepareDir(args[1:], stderr)
+	}
+	if args[0] == "remove-dir" {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return runRemoveDir(ctx, args[1:], stderr)
 	}
 	if args[0] == "cluster" {
 		return runCluster(args[1:], stdout, stderr)
@@ -2369,6 +2376,7 @@ func usage(w io.Writer) {
 	fmt.Fprintln(w, "usage:")
 	fmt.Fprintln(w, "  sw-block --version")
 	fmt.Fprintln(w, "  "+prepareDirUsage)
+	fmt.Fprintln(w, "  "+removeDirUsage)
 	fmt.Fprintln(w, "  sw-block host")
 	fmt.Fprintln(w, "  sw-block shell -master <addr> [-filer <addr>] [-chunkPath <path>] [-c <command>]")
 	fmt.Fprintln(w, "  sw-block ops status --volume <id> --master <addr> --status-addr <addr|url> --out <dir>")

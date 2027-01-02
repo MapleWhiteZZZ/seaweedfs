@@ -153,3 +153,23 @@ func newTestVolumeHost(t *testing.T) *Host {
 	}
 	return h
 }
+
+// The count is taken anew for every heartbeat. A frontend that nobody counts
+// says so: a missing number is not zero.
+func TestHeartbeatCountsTheGuestsOfAFrontend(t *testing.T) {
+	h := newTestVolumeHost(t)
+	defer func() { _ = h.Close() }()
+	h.SetFrontendTargets([]*control.FrontendTarget{{Protocol: "iscsi", Addr: "127.0.0.1:3260"}, {Protocol: "nvme", Addr: "127.0.0.1:4420"}})
+	connected := 0
+	h.SetGuestSource("iscsi", func() int { return connected })
+
+	for _, connected = range []int{2, 0} {
+		got := h.buildReport().GetSlots()[0].GetFrontends()
+		if got[0].Guests == nil || int(got[0].GetGuests()) != connected {
+			t.Errorf("iscsi: %v, want %d guests", got[0], connected)
+		}
+		if got[1].Guests != nil {
+			t.Errorf("nvme, not counted: %v, want no number", got[1])
+		}
+	}
+}

@@ -87,6 +87,9 @@ type FrontendTargetFact struct {
 	NQN       string
 	LUN       uint32
 	NSID      uint32
+	// Guests is how many guests were connected when the process reported; nil
+	// when it does not count them.
+	Guests *uint32
 }
 
 // LocalRoleClaim is the raw role claim a server makes about
