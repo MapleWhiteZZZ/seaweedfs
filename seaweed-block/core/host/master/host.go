@@ -47,6 +47,10 @@ type Config struct {
 	// state on an emptyDir (no --launcher-state-hostpath); cluster status
 	// then says that it loses all data whenever a holder pod restarts.
 	EphemeralLauncherState bool
+	// LauncherRunsReplicas: the launcher runs the replicas as Kubernetes
+	// Deployments, and says when those of a deleted volume are gone
+	// (SettleVolumeDeletes). Only then can a volume that has served be deleted.
+	LauncherRunsReplicas bool
 	// Auth authenticates and authorizes every gRPC call (phase 0): nil is
 	// development mode (plaintext; every call is marked so, and the node
 	// checks admit it).
@@ -192,6 +196,12 @@ type Host struct {
 	// RPC registration/place/move/ACK/delete and product ticks serialize here.
 	// Order: workspaceMu -> publisher or lifecycle store locks (not reversed).
 	workspaceMu sync.Mutex
+	// deletesLeft are the replicas of each deleted volume that the last launcher
+	// pass found a Deployment of, and deletesQuiet is how long the passes have
+	// found no replica left. That pass was at deletesAt (workspaceMu held).
+	deletesLeft  map[string][]string
+	deletesQuiet map[string]time.Duration
+	deletesAt    time.Time
 	// specDesired is configured before Start; only spec-removed names retire.
 	specDesired map[string]bool
 	// noWork contains only post-lease, monotone deleting/deleted HEAD proofs.

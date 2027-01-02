@@ -172,6 +172,11 @@ profile is another one. An upgrade of a release that named `sync-quorum` without
 the gate is refused, because its volumes run `best-effort`: set `ackProfile:
 best-effort` there, and leave the gate off.
 
+With `replication.writeThrough: true` as well, no failover loses a write that a
+host saw complete, flushed or not (`docs/operator-guide.md`, "Replicated
+volumes"). Every write then waits for the disks of the quorum. Choose it at the
+install too: holders that exist do not change.
+
 Replace the CHAP secret placeholder with a real secret.
 
 ```yaml
@@ -197,6 +202,13 @@ Before using it, check that `helm template` renders
 `--launcher-replication-ack=sync-quorum` in the blockmaster container's
 arguments, and after install that the generated blockvolume Deployments run
 with `--replication-ack=sync-quorum`.
+
+## Hosts That Attach Volumes Themselves
+
+A hypervisor that logs in to a volume over iSCSI needs an address that stays the
+same when the volume gets another primary. `blockmaster.iscsiPortalPort: 3259`
+opens [one for every volume](../../docs/operator-guide.md#iscsi-portal) on
+blockmaster's node. It requires `network.externalISCSI`.
 
 ## Stage 2 Multipath Baseline
 
