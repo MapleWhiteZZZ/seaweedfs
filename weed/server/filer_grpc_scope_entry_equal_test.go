@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"strings"
 	"testing"
 	"time"
@@ -252,10 +251,7 @@ func TestScopedEntryEqualCreateClientRecognizesDefiniteRefusal(t *testing.T) {
 			if late {
 				impl.beforeCreate = func() { initial.Extended[filer.ExtRemoteRenameSourceKey] = []byte("/buckets/t1/source") }
 			}
-			listener, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
-			}
+			listener := listenLocal(t)
 			server := grpc.NewServer(scope.ServerOptions()...)
 			filer_pb.RegisterSeaweedFilerServer(server, impl)
 			go func() { _ = server.Serve(listener) }()

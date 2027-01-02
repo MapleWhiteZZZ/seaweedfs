@@ -148,10 +148,7 @@ func newTwoFilers(t *testing.T, configure ...func(*FilerServer)) *twoFilers {
 	}
 	c.store.entries["/"] = newDirectoryEntry("/", 1)
 	serve := func(calls *receivedUpdates) (*FilerServer, pb.ServerAddress) {
-		lis, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatalf("listen: %v", err)
-		}
+		lis := listenLocal(t)
 		host := pb.NewServerAddressWithGrpcPort(lis.Addr().String(), lis.Addr().(*net.TCPAddr).Port)
 		// An earlier test can have left a connection cached for this port,
 		// waiting out a reconnect backoff that fails every call.
@@ -272,10 +269,7 @@ func (g *goneFiler) Accept() (net.Conn, error) {
 
 func newGoneFiler(t *testing.T) *goneFiler {
 	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	lis := listenLocal(t)
 	g := &goneFiler{
 		Listener: lis,
 		addr:     pb.NewServerAddressWithGrpcPort(lis.Addr().String(), lis.Addr().(*net.TCPAddr).Port),

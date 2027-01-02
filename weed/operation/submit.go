@@ -131,7 +131,12 @@ func NewFileParts(fullPathFilenames []string) (ret []*FilePart, err error) {
 	ret = make([]*FilePart, len(fullPathFilenames))
 	for index, file := range fullPathFilenames {
 		if ret[index], err = newFilePart(file); err != nil {
-			return
+			for i := 0; i < index; i++ {
+				if closer, ok := ret[i].Reader.(io.Closer); ok {
+					closer.Close()
+				}
+			}
+			return nil, err
 		}
 	}
 	return
@@ -165,11 +170,15 @@ func newFilePart(fullPathFilename string) (ret *FilePart, err error) {
 
 func (fi *FilePart) Upload(maxMB int, masterFn GetMasterFn, usePublicUrl bool, jwt security.EncodedJwt, grpcDialOption grpc.DialOption) (retSize uint32, err error) {
 	fileUrl := "http://" + fi.Server + "/" + fi.Fid
+	query := url.Values{}
 	if fi.ModTime != 0 {
-		fileUrl += "?ts=" + strconv.Itoa(int(fi.ModTime))
+		query.Set("ts", strconv.FormatInt(fi.ModTime, 10))
 	}
 	if fi.Fsync {
-		fileUrl += "?fsync=true"
+		query.Set("fsync", "true")
+	}
+	if len(query) > 0 {
+		fileUrl += "?" + query.Encode()
 	}
 	if closer, ok := fi.Reader.(io.Closer); ok {
 		defer closer.Close()

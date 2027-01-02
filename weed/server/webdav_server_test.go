@@ -274,10 +274,7 @@ func (f *deleteRecordingFiler) CreateEntry(_ context.Context, req *filer_pb.Crea
 
 func startFakeWebDavFiler(t *testing.T, impl filer_pb.SeaweedFilerServer) pb.ServerAddress {
 	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	lis := listenLocal(t)
 	srv := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(srv, impl)
 	go srv.Serve(lis)

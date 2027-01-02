@@ -989,10 +989,7 @@ func TestObjectTransactionForwardsToOwner(t *testing.T) {
 		"/buckets/b/obj": {FullPath: "/buckets/b/obj", Attr: filer.Attr{Inode: 1, Mode: 0644}},
 	})
 
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	lis := listenLocal(t)
 	// Pin the grpc port to the real listener (ToGrpcAddress otherwise adds the
 	// +10000 convention, which dials nothing).
 	port := lis.Addr().(*net.TCPAddr).Port

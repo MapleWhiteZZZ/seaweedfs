@@ -109,10 +109,7 @@ func TestCreatePassedOnToAnOlderFilerChecksItsParents(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fs, _ := createRouteServer(t)
 			owner := &createOwner{moved: make(chan *filer_pb.CreateEntryRequest, 1)}
-			lis, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatalf("listen: %v", err)
-			}
+			lis := listenLocal(t)
 			srv := grpc.NewServer()
 			filer_pb.RegisterSeaweedFilerServer(srv, owner)
 			go func() { _ = srv.Serve(lis) }()

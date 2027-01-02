@@ -15,11 +15,11 @@ type refusingDeploymentClient struct {
 	refused []string
 }
 
-func (c *refusingDeploymentClient) ApplyDeployment(ctx context.Context, m RenderedManifest) error {
+func (c *refusingDeploymentClient) CreateDeployment(ctx context.Context, m RenderedManifest) error {
 	if slices.Contains(c.refused, m.Name) {
 		return fmt.Errorf("%s refused", m.Name)
 	}
-	return c.recordingDeploymentClient.ApplyDeployment(ctx, m)
+	return c.recordingDeploymentClient.CreateDeployment(ctx, m)
 }
 
 func (c *refusingDeploymentClient) DeleteDeployment(ctx context.Context, d DeploymentIdentity) error {

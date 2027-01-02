@@ -23,10 +23,7 @@ import (
 // could reach a live filer.
 func deadAddress(t *testing.T) pb.ServerAddress {
 	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	lis := listenLocal(t)
 	go func() {
 		for {
 			conn, err := lis.Accept()

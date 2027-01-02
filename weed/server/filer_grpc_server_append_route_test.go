@@ -28,8 +28,7 @@ func newOwnStoreFilers(t *testing.T) (owner, other *FilerServer, ownerStore, oth
 	newServer := func() (*FilerServer, *renameTestStore, net.Listener) {
 		store := newRenameTestStore()
 		store.entries["/"] = newDirectoryEntry("/", 1)
-		lis, err := net.Listen("tcp", "127.0.0.1:0")
-		require.NoError(t, err)
+		lis := listenLocal(t)
 		return &FilerServer{
 			filer:          newRenameTestFiler(t, store),
 			option:         &FilerOption{},
@@ -546,8 +545,7 @@ func (o *appendOwner) DistributedUnlock(context.Context, *filer_pb.UnlockRequest
 func serveAppendOwner(t *testing.T) (*appendOwner, pb.ServerAddress, *grpc.Server) {
 	t.Helper()
 	owner := &appendOwner{fakeOwner: fakeOwner{signature: 41}}
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
+	lis := listenLocal(t)
 	srv := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(srv, owner)
 	go srv.Serve(lis)

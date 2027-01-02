@@ -118,9 +118,29 @@ type UnorderedListingStore interface {
 // renamed from a directory not yet listed into one already listed is never
 // seen; volume.fsck then purges its chunks as orphans. A snapshot sees it
 // exactly once. The context handed to fn carries the snapshot, so store reads
-// made with it (hard-link records) see the same instant.
+// made with it (hard-link records) see the same instant. A store may call fn
+// from several goroutines at once; FilerStoreWrapper does not.
 type EntryScanner interface {
 	ScanEntries(ctx context.Context, dirPath util.FullPath, fn func(ctx context.Context, entry *Entry) error) error
+}
+
+// InOrderScanner is an EntryScanner that hands over each directory before what is
+// in it, so that the entries can be created again in the order they come in.
+type InOrderScanner interface {
+	ScansInOrder() bool
+}
+
+type listedOnlyKey struct{}
+
+// WithListedOnly has ScanEntries leave out an entry whose directory is not there, which a
+// walk from directory to directory does not come to.
+func WithListedOnly(ctx context.Context) context.Context {
+	return context.WithValue(ctx, listedOnlyKey{}, true)
+}
+
+// ListedOnly is for a store that scans by key. One that walks the directories has no need to ask.
+func ListedOnly(ctx context.Context) bool {
+	return ctx.Value(listedOnlyKey{}) != nil
 }
 
 // ErrUnsupportedRecursiveListing is returned by RecursiveLister, before any
@@ -288,6 +308,15 @@ type ExpiredLeftoverStore interface {
 	// RemoveExpiredLeftover removes what is left of the entry at fullpath
 	// once its row is gone, and reports whether there was anything.
 	RemoveExpiredLeftover(ctx context.Context, fullpath util.FullPath) (removed bool, err error)
+}
+
+// ComparingDeleteStore is implemented by a store without transactions that can
+// delete an entry only if it still is what was looked at. The Redis stores do.
+type ComparingDeleteStore interface {
+	// DeleteEntryIf deletes the entry at fullpath if condition accepts it, unless
+	// it is written again before it goes, and reports whether the store then has
+	// nothing at fullpath.
+	DeleteEntryIf(ctx context.Context, fullpath util.FullPath, condition func(entry *Entry) bool) (gone bool, err error)
 }
 
 type updateOnlyKey struct{}

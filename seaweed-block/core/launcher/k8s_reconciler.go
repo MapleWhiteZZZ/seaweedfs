@@ -36,8 +36,11 @@ type DeploymentIdentity struct {
 // change too. The next pass looks again.
 var ErrNotTheListed = errors.New("launcher: not the Deployment that was listed")
 
+// ErrDeploymentExists: the Deployment was not made, as there is one of its name.
+var ErrDeploymentExists = errors.New("launcher: a Deployment of this name exists that was not in the list")
+
 type DeploymentClient interface {
-	ApplyDeployment(context.Context, RenderedManifest) error
+	CreateDeployment(context.Context, RenderedManifest) error
 	DeleteDeployment(context.Context, DeploymentIdentity) error
 }
 
@@ -63,11 +66,13 @@ type ReconcileDeploymentAction struct {
 	Reason    string
 }
 
-// ReconcileBlockVolumeDeployments applies desired generated blockvolume
+// ReconcileBlockVolumeDeployments creates desired generated blockvolume
 // Deployments that do not exist, and deletes the ones in Delete that are clearly
 // owned by the Seaweed Block launcher identity contract. One that exists and is
-// not desired stays: that is no reason to delete it. One that fails does not keep
-// it from the others; it returns the errors together.
+// not desired stays: that is no reason to delete it. One that is there by the
+// time of the create stays as it is too: the next list has it, or its labels are
+// not ours. One that fails does not keep it from the others; it returns the
+// errors together, and each names its Deployment.
 func ReconcileBlockVolumeDeployments(ctx context.Context, in ReconcileDeploymentsInput) (ReconcileDeploymentsResult, error) {
 	if in.Client == nil {
 		return ReconcileDeploymentsResult{}, fmt.Errorf("launcher: deployment client is required")
@@ -106,8 +111,11 @@ func ReconcileBlockVolumeDeployments(ctx context.Context, in ReconcileDeployment
 			})
 			continue
 		}
-		if err := in.Client.ApplyDeployment(ctx, manifest); err != nil {
-			failed = append(failed, fmt.Errorf("launcher: apply %s: %w", manifest.Name, err))
+		if err := in.Client.CreateDeployment(ctx, manifest); err != nil {
+			if errors.Is(err, ErrDeploymentExists) {
+				result.Skipped++
+			}
+			failed = append(failed, fmt.Errorf("launcher: create %s: %w", manifest.Name, err))
 			continue
 		}
 		result.Applied++
