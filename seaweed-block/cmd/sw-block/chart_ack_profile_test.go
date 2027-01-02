@@ -99,3 +99,26 @@ func mergeValues(values, over map[string]any) {
 		values[k] = v
 	}
 }
+
+// replication.writeThrough reaches blockmaster, and is refused with the profile
+// that it cannot work with.
+func TestChartRendersWriteThroughOrRefuses(t *testing.T) {
+	for _, c := range []struct {
+		profile  string
+		on       bool
+		refused  bool
+		rendered bool
+	}{{"sync-quorum", true, false, true}, {"sync-all", true, false, true}, {"sync-quorum", false, false, false}, {"best-effort", true, true, false}, {"best-effort", false, false, false}} {
+		text, refused := renderChartText(t, "blockmaster.yaml", func(v map[string]any) {
+			v["replication"].(map[string]any)["ackProfile"], v["replication"].(map[string]any)["writeThrough"] = c.profile, c.on
+			v["compat"].(map[string]any)["launcherReplicationAckFlag"] = true
+			v["blockmaster"].(map[string]any)["nodeSelector"] = map[string]any{"kubernetes.io/hostname": "n1"}
+		}, nil)
+		if got := strings.Contains(refused, "replication.writeThrough=true requires"); got != c.refused || !c.refused && refused != "" {
+			t.Errorf("%+v: refused %q", c, refused)
+		}
+		if got := strings.Contains(text, `"--launcher-write-through"`); got != c.rendered {
+			t.Errorf("%+v: the flag is rendered: %t", c, got)
+		}
+	}
+}
