@@ -4,6 +4,9 @@
 {{- if and .Values.network.externalISCSI (not .Values.chap.enabled) -}}
 {{- fail "network.externalISCSI=true requires chap.enabled=true so cross-node iSCSI is not published without CHAP credentials" -}}
 {{- end -}}
+{{- if and .Values.blockmaster.iscsiPortalPort (not .Values.network.externalISCSI) -}}
+{{- fail "blockmaster.iscsiPortalPort requires network.externalISCSI=true: without it the volumes take logins on loopback only, and the portal would send a host to itself" -}}
+{{- end -}}
 {{- if .Values.network.externalStatus -}}
 {{- fail "network.externalStatus=true is not supported: blockmaster runs with mutual TLS and an authenticated volume's status listener stays on loopback" -}}
 {{- end -}}
@@ -15,6 +18,9 @@
 {{- end -}}
 {{- if and (ne (.Values.replication.ackProfile | default "best-effort") "best-effort") (not .Values.compat.launcherReplicationAckFlag) -}}
 {{- fail "replication.ackProfile other than best-effort requires compat.launcherReplicationAckFlag=true: without it the volumes run best-effort, which acknowledges a flush that no replica holds. A release that has volumes keeps replication.ackProfile=best-effort: the flag does not change them, and their primaries then stop serving" -}}
+{{- end -}}
+{{- if and .Values.replication.writeThrough (eq (.Values.replication.ackProfile | default "best-effort") "best-effort") -}}
+{{- fail "replication.writeThrough=true requires replication.ackProfile sync-quorum or sync-all: with best-effort no other replica has to have a completed write" -}}
 {{- end -}}
 {{- if and .Values.blockmaster.stateHostPath (not (index (.Values.blockmaster.nodeSelector | default dict) "kubernetes.io/hostname")) -}}
 {{- fail "blockmaster.stateHostPath keeps blockmaster's stores on one node: set blockmaster.nodeSelector.kubernetes.io/hostname to that node (a broader selector can start it on another node, on an empty state path)" -}}
@@ -113,6 +119,9 @@ spec:
             {{- if .Values.compat.launcherReplicationAckFlag }}
             - "--launcher-replication-ack={{ .Values.replication.ackProfile }}"
             {{- end }}
+            {{- if .Values.replication.writeThrough }}
+            - "--launcher-write-through"
+            {{- end }}
             - "--launcher-iscsi-port-base={{ .Values.ports.iscsiBase }}"
             - "--launcher-nvme-port-base={{ .Values.ports.nvmeBase }}"
             {{- if ne (int .Values.nvme.maxH2CDataLength) 32768 }}
@@ -129,6 +138,9 @@ spec:
             - "--launcher-iscsi-chap-secret-name={{ .Values.chap.secretName }}"
             - "--launcher-iscsi-chap-username-key={{ .Values.chap.usernameKey }}"
             - "--launcher-iscsi-chap-secret-key={{ .Values.chap.secretKey }}"
+            {{- end }}
+            {{- with .Values.blockmaster.iscsiPortalPort }}
+            - "--iscsi-portal-listen=0.0.0.0:{{ . }}"
             {{- end }}
             {{- if .Values.network.externalNVMe }}
             - "--launcher-external-nvme"

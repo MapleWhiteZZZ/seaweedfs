@@ -14,6 +14,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -163,6 +164,29 @@ func TestHost_ApplyFact_Self_InstallsReplicaSetBeforeAssignment(t *testing.T) {
 	if a.lastInfo.Epoch != 5 || a.lastInfo.EndpointVersion != 2 {
 		t.Fatalf("adapter identity: got (epoch=%d, ev=%d) want (5, 2)",
 			a.lastInfo.Epoch, a.lastInfo.EndpointVersion)
+	}
+}
+
+type probingReplication struct{ *stubReplication }
+
+func (r probingReplication) ProbeBehind() { r.rec.record("ProbeBehind") }
+
+// The peers that are behind are probed once the assignment is applied, and
+// only by a primary: until then the volume serves nothing, and the first entry
+// of its epoch may still be missing.
+func TestHost_ApplyFact_Self_ProbesThePeersThatAreBehind(t *testing.T) {
+	rec := &orderingRecorder{}
+	h, _, r := newStubbedHost(t, "vol1", "r1", rec)
+	h.replication = probingReplication{r}
+	fact := &control.AssignmentFact{VolumeId: "vol1", ReplicaId: "r2", Epoch: 1, EndpointVersion: 1, PeerSetGeneration: 1}
+	h.applyFixtureFact(fact)
+	if seq := rec.snapshot(); slices.Contains(seq, "ProbeBehind") {
+		t.Fatalf("a replica of another primary did %v", seq)
+	}
+	fact = &control.AssignmentFact{VolumeId: "vol1", ReplicaId: "r1", Epoch: 2, EndpointVersion: 1, PeerSetGeneration: 2}
+	h.applyFixtureFact(fact)
+	if seq := rec.snapshot(); !slices.Equal(seq, []string{"UpdateReplicaSet", "OnAssignment", "ProbeBehind"}) {
+		t.Fatalf("a new primary did %v, want the probe last", seq)
 	}
 }
 

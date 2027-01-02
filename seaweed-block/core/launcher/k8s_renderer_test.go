@@ -785,3 +785,25 @@ func TestK8sRenderer_MasterTLSMountsTheServersNodeSecret(t *testing.T) {
 		t.Fatalf("external status with master TLS: %v, want refused", err)
 	}
 }
+
+// Every replica of a volume writes through, or none: each can be the next
+// primary. A volume with one replica has no failover to lose a write in.
+func TestTheReplicasOfAVolumeWriteThroughWhenAsked(t *testing.T) {
+	for _, c := range []struct {
+		asked    bool
+		replicas int
+		want     bool
+	}{{true, 2, true}, {false, 2, false}, {true, 1, false}} {
+		plan := sampleWorkloadPlan()
+		plan.Replicas = plan.Replicas[:c.replicas]
+		manifests, err := RenderBlockVolumeDeployments(plan, K8sRenderConfig{MasterAddr: "m:9333", ReplicationAck: "sync-quorum", WriteThrough: c.asked})
+		if err != nil || len(manifests) != c.replicas {
+			t.Fatalf("%+v: %d manifests, %v", c, len(manifests), err)
+		}
+		for _, m := range manifests {
+			if got := strings.Contains(string(m.YAML), "--write-through"); got != c.want {
+				t.Errorf("%+v: %s has --write-through: %t", c, m.Name, got)
+			}
+		}
+	}
+}

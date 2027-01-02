@@ -1,11 +1,15 @@
 package master
 
 import (
+	"context"
+	"reflect"
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/auth"
 	"github.com/seaweedfs/seaweed-block/core/authority"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -240,5 +244,29 @@ func (f controlFrontend) report() *control.HeartbeatReport {
 				Nqn:      f.nqn,
 			}},
 		}},
+	}
+}
+
+// Who starts a virtual machine on another host asks first whether the volume
+// is still in use. What the process that serves it reports comes out of the
+// volume's status, and a missing number stays missing.
+func TestStatusSaysHowManyGuestsThePrimaryHas(t *testing.T) {
+	h, svc := watchdogMaster(t)
+	defer closeTestMaster(t, h)
+	ctx := auth.DevCall(context.Background())
+	for _, guests := range []*uint32{nil, proto.Uint32(2), proto.Uint32(0), nil} {
+		if _, err := svc.ReportHeartbeat(ctx, &control.HeartbeatReport{ReadsLevel: 1, ServerId: "node-a", SentAt: timestamppb.Now(), Reachable: true, Eligible: true,
+			Slots: []*control.HeartbeatSlot{{VolumeId: "vol-rf3", ReplicaId: "r1", DataAddr: "127.0.0.1:19101", CtrlAddr: "127.0.0.1:19102",
+				Reachable: true, ReadyForPrimary: true, Eligible: true, EvidenceScore: 30, Incarnation: "r1-a",
+				Frontends: []*control.FrontendTarget{{Protocol: "iscsi", Addr: "127.0.0.1:3260", Iqn: "iqn.2026-05.example:vol-rf3", Guests: guests}}}}}); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := svc.QueryVolumeStatus(ctx, &control.StatusRequest{VolumeId: "vol-rf3"})
+		if err != nil || len(resp.GetFrontends()) != 1 {
+			t.Fatalf("status %v, %v; want one frontend", resp, err)
+		}
+		if got := resp.GetFrontends()[0]; !reflect.DeepEqual(got.Guests, guests) {
+			t.Errorf("reported %v, the status says %v", guests, got)
+		}
 	}
 }
