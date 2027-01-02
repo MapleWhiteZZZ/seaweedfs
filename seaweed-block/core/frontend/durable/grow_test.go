@@ -16,7 +16,8 @@ import (
 
 // A volume that is started with a larger size than its store has gets it, and
 // keeps its data. It never gets smaller. Without room for the larger size on the
-// disk, or when its writes wait for its replicas, it is served as it is.
+// disk, in the middle of a rebuild, or when its writes wait for its replicas, it
+// is served as it is.
 func TestAVolumeStartedWithALargerSizeGrows(t *testing.T) {
 	for _, c := range []struct {
 		name         string
@@ -24,16 +25,18 @@ func TestAVolumeStartedWithALargerSizeGrows(t *testing.T) {
 		free         int64  // on the disk; 0: what there is
 		replicas     bool   // its writes wait for them
 		blockSize    int    // of the volume; 0: 4096
+		rebuild      bool   // it stopped in the middle of one
 		log          string
 	}{
-		{"larger", 65536, 65536, 0, false, 0, "volume v1 is larger: 65536 blocks, it had 4096"},
-		{"blocks of 512 bytes", 65536, 65536, 0, false, 512, "volume v1 is larger: 65536 blocks, it had 4096"},
-		{"no size given", 0, 4096, 0, false, 0, ""},
-		{"smaller", 2048, 4096, 0, false, 0, ""},
-		{"larger than the disk", 65536, 4096, 8 << 20, false, 0, "WARNING volume v1 stays at 4096 blocks, not the 65536 it was started with"},
-		{"larger than a volume can be", 1 << 32, 4096, 0, false, 0, "WARNING volume v1 stays at 4096 blocks"},
-		{"larger, with replicas", 65536, 4096, 0, true, 0, "WARNING volume v1 stays at 4096 blocks, not the 65536 it was started with: its writes wait for its replicas"},
-		{"the same, with replicas", 4096, 4096, 0, true, 0, "volume v1 has the 4096 blocks it was started with"},
+		{"larger", 65536, 65536, 0, false, 0, false, "volume v1 is larger: 65536 blocks, it had 4096"},
+		{"blocks of 512 bytes", 65536, 65536, 0, false, 512, false, "volume v1 is larger: 65536 blocks, it had 4096"},
+		{"no size given", 0, 4096, 0, false, 0, false, ""},
+		{"smaller", 2048, 4096, 0, false, 0, false, ""},
+		{"larger than the disk", 65536, 4096, 8 << 20, false, 0, false, "WARNING volume v1 stays at 4096 blocks, not the 65536 it was started with"},
+		{"larger than a volume can be", 1 << 32, 4096, 0, false, 0, false, "WARNING volume v1 stays at 4096 blocks"},
+		{"larger, with replicas", 65536, 4096, 0, true, 0, false, "WARNING volume v1 stays at 4096 blocks, not the 65536 it was started with: its writes wait for its replicas"},
+		{"the same, with replicas", 4096, 4096, 0, true, 0, false, "volume v1 has the 4096 blocks it was started with"},
+		{"in the middle of a rebuild", 65536, 4096, 0, false, 0, true, "WARNING volume v1 stays at 4096 blocks, not the 65536 it was started with: storage: the volume cannot be made larger: a rebuild of it has not completed"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			if c.free != 0 && geometry.LabBigVolume {
@@ -59,6 +62,11 @@ func TestAVolumeStartedWithALargerSizeGrows(t *testing.T) {
 			if _, err := p.LogicalStorage("v1").Write(4095, data); err != nil {
 				t.Fatal(err)
 			}
+			if c.rebuild {
+				if _, err := storage.BeginInstall(p.LogicalStorage("v1"), 5, [16]byte{1}); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if err := p.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -73,7 +81,7 @@ func TestAVolumeStartedWithALargerSizeGrows(t *testing.T) {
 			if got := uint64(store.NumBlocks()); got != c.want {
 				t.Fatalf("%d blocks, want %d", got, c.want)
 			}
-			if got, err := store.Read(4095); err != nil || !bytes.Equal(got, data) {
+			if got, err := store.Read(4095); !c.rebuild && (err != nil || !bytes.Equal(got, data)) {
 				t.Fatalf("the data written before: %v", err)
 			}
 			if c.log != "" && !strings.Contains(out.String(), c.log) || c.log == "" && strings.Contains(out.String(), "volume v1 ") {
