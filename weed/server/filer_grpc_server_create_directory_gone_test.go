@@ -2,16 +2,21 @@ package weed_server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
 	"google.golang.org/grpc"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
@@ -104,10 +109,7 @@ func TestCreatePassedOnToAnOlderFilerChecksItsParents(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fs, _ := createRouteServer(t)
 			owner := &createOwner{moved: make(chan *filer_pb.CreateEntryRequest, 1)}
-			lis, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatalf("listen: %v", err)
-			}
+			lis := listenLocal(t)
 			srv := grpc.NewServer()
 			filer_pb.RegisterSeaweedFilerServer(srv, owner)
 			go func() { _ = srv.Serve(lis) }()
@@ -142,6 +144,13 @@ func TestCreatePassedOnToAnOlderFilerChecksItsParents(t *testing.T) {
 				default:
 					t.Errorf("%s did not get the create", how)
 				}
+			}
+			r := httptest.NewRequest(http.MethodPut, "/test/"+name+"?refuseObjectLocked=true&skipCheckParentDir=true", nil)
+			if _, err, _ := fs.saveMetaData(r.Context(), r, name, "", &operation.StorageOption{}, 4, nil, nil, 3, []byte("new")); err != nil {
+				t.Fatalf("upload: %v", err)
+			}
+			if got := <-owner.moved; !got.IsMoved || got.SkipCheckParentDirectory != tc.skip {
+				t.Errorf("an upload: got moved=%v skip=%v, want true and %v", got.IsMoved, got.SkipCheckParentDirectory, tc.skip)
 			}
 		})
 	}
@@ -206,6 +215,61 @@ func TestCreateLooksForItsDirectoryWhileItWrites(t *testing.T) {
 	}
 	if err := createOf(server, "/D/a", true)(); err != nil {
 		t.Fatalf("create: %v", err)
+	}
+}
+
+// Another filer on the same store removes or renames the directory while the entry
+// is on its way to the store. It cannot see the entry yet, and has looked there for
+// the last time. So the create looks for the directory once the entry is stored.
+func TestCreateLooksForItsDirectoryAfterItsWriteToASharedStore(t *testing.T) {
+	const file = util.FullPath("/ckpt/old/f")
+	for name, take := range map[string]func(h *linkingFilers) error{
+		"removed": func(h *linkingFilers) error {
+			resp, err := h.fsA.DeleteEntry(context.Background(), &filer_pb.DeleteEntryRequest{Directory: "/ckpt", Name: "old"})
+			if err == nil && resp.GetError() != "" {
+				err = errors.New(resp.GetError())
+			}
+			return err
+		},
+		"renamed": func(h *linkingFilers) error { return h.renameOn(h.addrA, "old", "new") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := newRenameTestStore()
+			store.putDirectory("old", 0)
+			h := newLinkingFilers(t, store)
+			looked := make(chan struct{})
+			once := sync.OnceFunc(func() { close(looked) })
+			store.afterFind = func(p util.FullPath) {
+				if p == "/ckpt/old" {
+					once()
+				}
+			}
+			write := newPausePoint(file, nil)
+			created := make(chan error, 1)
+			go func() {
+				resp, err := h.fsB.CreateEntry(context.WithValue(context.Background(), pauseKey{}, write), raceTestCreateRequest(file, true))
+				if err == nil && resp.GetError() != "" {
+					err = errors.New(resp.GetError())
+				}
+				created <- err
+			}()
+			<-write.reached
+			select { // a look beside the write would find the directory now
+			case <-looked:
+			case <-time.After(100 * time.Millisecond):
+			}
+			if err := take(h); err != nil {
+				t.Fatalf("the other filer: %v", err)
+			}
+			close(write.resume)
+			if err := <-created; err != nil {
+				t.Fatalf("create: %v", err)
+			}
+			if !raceTestHas(store, string(file)) {
+				t.Error("the entry is not stored")
+			}
+			requireNoOrphans(t, store)
+		})
 	}
 }
 

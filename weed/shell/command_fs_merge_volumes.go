@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"slices"
@@ -190,7 +191,8 @@ func (c *commandFsMergeVolumes) Do(args []string, commandEnv *CommandEnv, writer
 	}
 
 	if err := commandEnv.WithFilerClient(false, func(filerClient filer_pb.SeaweedFilerClient) error {
-		return filer_pb.TraverseBfs(context.Background(), commandEnv, util.FullPath(dir), func(parentPath util.FullPath, entry *filer_pb.Entry) error {
+		// not more than 5 files at the same time: their chunks are moved right here
+		return filer_pb.TraverseBfs(context.Background(), 5, commandEnv, util.FullPath(dir), func(parentPath util.FullPath, entry *filer_pb.Entry) error {
 			if entry.IsDirectory {
 				return nil
 			}
@@ -246,6 +248,7 @@ func (c *commandFsMergeVolumes) Do(args []string, commandEnv *CommandEnv, writer
 					newChunk, changed, rewritten, mErr := c.rewriteManifestChunk(context.Background(), commandEnv, lookupFn, plan, entryPath, chunk, *apply, seen.record)
 					if mErr != nil {
 						fmt.Printf("failed to rewrite manifest %s(%s): %v\n", entryPath, oldManifestFid, mErr)
+						plan.failed.Add(1)
 						continue
 					}
 					if !changed || !*apply {
@@ -286,6 +289,7 @@ func (c *commandFsMergeVolumes) Do(args []string, commandEnv *CommandEnv, writer
 				}
 				if mvErr := moveChunk(commandEnv, entryPath, chunk, toVolumeId); mvErr != nil {
 					fmt.Printf("failed to move %s(%s): %v\n", entryPath, oldFid, mvErr)
+					plan.failed.Add(1)
 					plan.release(chunkVolumeId, toVolumeId, chunk.Size)
 					continue
 				}
@@ -307,6 +311,7 @@ func (c *commandFsMergeVolumes) Do(args []string, commandEnv *CommandEnv, writer
 				}
 				if uErr != nil {
 					fmt.Printf("failed to update %s: %v\n", entryPath, uErr)
+					plan.failed.Add(1)
 					// Filer still references the source fids. Deleting them
 					// now would lose data — abandon the cleanup for this
 					// entry and let fsck reconcile later.
@@ -327,6 +332,9 @@ func (c *commandFsMergeVolumes) Do(args []string, commandEnv *CommandEnv, writer
 		c.reportSources(commandEnv.option.GrpcDialOption, writer, plan)
 	}
 	c.warnUnreferencedSources(writer, plan, seen, dir)
+	if n := plan.failed.Load(); n > 0 {
+		return fmt.Errorf("%d moves or updates failed, their chunks stay on the source volumes", n)
+	}
 	return nil
 }
 
@@ -757,6 +765,8 @@ type mergePlan struct {
 	targets         map[needle.VolumeId][]needle.VolumeId
 	plannedSize     map[needle.VolumeId]uint64
 	volumeSizeLimit uint64
+	// chunks, manifests and entries that stay as they were after an error
+	failed atomic.Int64
 }
 
 func newMergePlan(volumeSizeLimit uint64) *mergePlan {
@@ -1107,6 +1117,7 @@ func (c *commandFsMergeVolumes) rewriteManifestChunk(
 		}
 		if mErr := moveChunk(commandEnv, entryPath, sub, toVid); mErr != nil {
 			fmt.Printf("failed to move %s(%s): %v\n", entryPath, oldSubFid, mErr)
+			plan.failed.Add(1)
 			plan.release(subVid, toVid, sub.Size)
 			continue
 		}

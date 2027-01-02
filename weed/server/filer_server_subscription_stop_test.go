@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"sync"
 	"testing"
 	"time"
@@ -170,8 +169,7 @@ func TestStopSubscriptionsEndsWriteStreams(t *testing.T) {
 			<-stored
 		}
 	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
+	listener := listenLocal(t)
 	server := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(server, fs)
 	go server.Serve(listener)

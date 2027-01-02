@@ -88,6 +88,21 @@ func (s *versionedTxnStore) UpdateEntry(ctx context.Context, entry *filer.Entry)
 	return s.InsertEntry(ctx, entry)
 }
 
+func (s *versionedTxnStore) DeleteFolderChildren(ctx context.Context, dir util.FullPath) error {
+	if txnWrites(ctx) == nil {
+		s.commitMu.Lock()
+		defer s.commitMu.Unlock()
+		s.mu.Lock()
+		for p := range s.entries {
+			if util.FullPath(p).IsUnder(dir) {
+				s.versions[util.FullPath(p)]++
+			}
+		}
+		s.mu.Unlock()
+	}
+	return s.txnRenameStore.DeleteFolderChildren(ctx, dir)
+}
+
 func (s *versionedTxnStore) DeleteEntry(ctx context.Context, p util.FullPath) error {
 	if txnWrites(ctx) != nil {
 		return s.txnRenameStore.DeleteEntry(ctx, p)
@@ -452,7 +467,7 @@ func TestCreateOfTheRootInTransactionAnnouncesNothing(t *testing.T) {
 	// a stamp the request carries is not one CreateEntry took
 	root := &filer.Entry{FullPath: "/", Attr: filer.Attr{Mode: os.ModeDir | 0755}, CommitTsNs: 1700000000000000000}
 
-	if _, err := a.createEntryInTransaction(context.Background(), req, root, filer.Root, a.filer.MaxFilenameLength); err != nil {
+	if _, err := a.createEntryInTransaction(context.Background(), nil, req, root, filer.Root, a.filer.MaxFilenameLength); err != nil {
 		t.Fatalf("createEntryInTransaction: %v", err)
 	}
 	checkEvents(t, queue)
@@ -487,13 +502,11 @@ func TestExclusiveCreateTakesThePlaceOfAnExpiredEntry(t *testing.T) {
 // the create give way, remove it outside the transaction, and run again.
 func TestCreateLetsAnEntryThatExpiredMeanwhileGoFirst(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		exclusive bool
-		looked    bool // the lookup before the transaction found the entry, live
+		name   string
+		looked bool // the lookup before the transaction found the entry, live
 	}{
-		{"conditional", false, true},
-		{"exclusive", true, true},
-		{"stored expired by another filer after the lookup", false, false},
+		{"expired", true},
+		{"stored expired by another filer after the lookup", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, _, store, queue := twoFilersOnOneStore(t)
@@ -515,9 +528,6 @@ func TestCreateLetsAnEntryThatExpiredMeanwhileGoFirst(t *testing.T) {
 			req.Condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
 				Kind: filer_pb.WriteCondition_IF_EXTENDED_NOT_EQUAL, ExtKey: "hold", ExtValue: "on",
 			}}}
-			if tc.exclusive {
-				req.Condition, req.OExcl = nil, true
-			}
 
 			resp, err := a.CreateEntry(context.Background(), req)
 
@@ -729,7 +739,7 @@ func TestExclusiveCreateInTransactionRefusesTheRemoteObjectItsLookupFound(t *tes
 		Remote:   &filer_pb.RemoteEntry{StorageName: "r1", RemoteSize: 3, RemoteMtime: 1700000000},
 	}
 
-	_, err := server.createEntryInTransaction(context.Background(), req, filer.FromPbEntry(req.Directory, req.Entry), found, server.filer.MaxFilenameLength)
+	_, err := server.createEntryInTransaction(context.Background(), nil, req, filer.FromPbEntry(req.Directory, req.Entry), found, server.filer.MaxFilenameLength)
 
 	if !errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
 		t.Fatalf("exclusive create over the remote object: %v, want ErrEntryAlreadyExists", err)
@@ -794,7 +804,7 @@ func TestRefusedCreateInTransactionDeletesTheManifestsItWrote(t *testing.T) {
 			written.IsChunkManifest = true
 			newEntry.Chunks = append(slices.Clone(newEntry.Chunks), written, base.Chunks[0])
 
-			_, err := a.createEntryInTransaction(context.Background(), req, newEntry, base, a.filer.MaxFilenameLength)
+			_, err := a.createEntryInTransaction(context.Background(), nil, req, newEntry, base, a.filer.MaxFilenameLength)
 
 			if err == nil {
 				t.Fatalf("createEntryInTransaction committed, want it refused")

@@ -22,8 +22,7 @@ import (
 
 func newDLMHandoffServer(t *testing.T, interceptor grpc.UnaryServerInterceptor) (*FilerServer, pb.ServerAddress) {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
+	listener := listenLocal(t)
 	addr := pb.NewServerAddressWithGrpcPort(listener.Addr().String(), listener.Addr().(*net.TCPAddr).Port)
 	fs := &FilerServer{
 		filer:  &filer.Filer{Dlm: lock_manager.NewDistributedLockManager(addr)},
@@ -263,10 +262,7 @@ func TestDLM_PendingHandoffKeepsRenewToken(t *testing.T) {
 // A renewal reaches a filer that has no copy of the lease and does not know yet that the
 // primary is gone. The filer that comes next on the ring has the copy.
 func TestDLM_FailedForwardKeepsRenewToken(t *testing.T) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	gone := pb.NewServerAddressWithGrpcPort("127.0.0.1:1", listener.Addr().(*net.TCPAddr).Port)
-	listener.Close()
+	gone := pb.NewServerAddressWithGrpcPort("127.0.0.1:1", refusedPort)
 
 	asked, _ := newDLMHandoffServer(t, nil)
 	next, nextAddr := newDLMHandoffServer(t, nil)

@@ -166,8 +166,7 @@ func newScopeFoldServer(t *testing.T) *scopeFoldServer {
 	dir.Attr.Mode = os.ModeDir | 0755
 	store.entries[aliceWS] = dir
 	fs, volume := newReuseManifestServer(t, store)
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
+	lis := listenLocal(t)
 	addr := pb.NewServerAddressWithGrpcPort(lis.Addr().String(), lis.Addr().(*net.TCPAddr).Port)
 	withRing(fs, addr, addr)
 	srv := grpc.NewServer()

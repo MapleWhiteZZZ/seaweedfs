@@ -20,6 +20,7 @@ var (
 	_ = VirtualFilerStore(&FilerStoreWrapper{})
 	_ = Debuggable(&FilerStoreWrapper{})
 	_ = EntryScanner(&FilerStoreWrapper{})
+	_ = InOrderScanner(&FilerStoreWrapper{})
 	_ = RecursiveLister(&FilerStoreWrapper{})
 )
 
@@ -33,6 +34,7 @@ type VirtualFilerStore interface {
 	AddPathSpecificStore(path string, storeId string, store FilerStore)
 	OnBucketCreation(bucket string)
 	OnBucketDeletion(bucket string)
+	DropBucket(bucket string)
 	CanDropWholeBucket() bool
 	DropInodeRows(ctx context.Context, entries []*Entry)
 	SameActualStore(a, b util.FullPath) bool
@@ -51,8 +53,10 @@ type FilerStoreWrapper struct {
 	// some entries, such as a mount's metadata cache, stores the count and
 	// the ctime it is given.
 	countsLinks bool
-	linkLocks   [64]sync.Mutex
+	linkLocks   *util.LockTable[string] // by link id
 	linkLock    LinkLock
+
+	contendedLinks contendedLinks
 }
 
 func NewFilerStoreWrapper(store FilerStore) *FilerStoreWrapper {
@@ -63,6 +67,7 @@ func NewFilerStoreWrapper(store FilerStore) *FilerStoreWrapper {
 		defaultStore:   store,
 		pathToStore:    ptrie.New[string](),
 		storeIdToStore: make(map[string]FilerStore),
+		linkLocks:      util.NewLockTable[string](),
 	}
 }
 
@@ -83,7 +88,18 @@ func (fsw *FilerStoreWrapper) OnBucketCreation(bucket string) {
 		ba.OnBucketCreation(bucket)
 	}
 }
+
+// OnBucketDeletion is for the event of a delete, which can come late: a bucket
+// made again under the name keeps what it has.
 func (fsw *FilerStoreWrapper) OnBucketDeletion(bucket string) {
+	if store, ok := fsw.defaultStore.(BucketForgetter); ok {
+		store.ForgetBucket(bucket)
+	}
+}
+
+// DropBucket drops what the store keeps apart for a bucket, whichever one has the
+// name now. The caller holds the entry lock of the bucket.
+func (fsw *FilerStoreWrapper) DropBucket(bucket string) {
 	for _, store := range fsw.storeIdToStore {
 		if ba, ok := store.(BucketAware); ok {
 			ba.OnBucketDeletion(bucket)
@@ -233,7 +249,7 @@ func (fsw *FilerStoreWrapper) InsertEntryKnownAbsent(ctx context.Context, entry 
 	fsw.giveCtime(entry)
 	dropEventMarks(entry)
 
-	if len(entry.HardLinkId) > 0 {
+	if len(entry.HardLinkId) > 0 && !entry.IsDirectory() {
 		glog.V(4).InfofCtx(ctx, "InsertEntryKnownAbsent %s has HardLinkId %x counter=%d",
 			entry.FullPath, entry.HardLinkId, entry.HardLinkCounter)
 		var names *linkNames
@@ -365,14 +381,20 @@ func (fsw *FilerStoreWrapper) DeleteEntry(ctx context.Context, fp util.FullPath)
 	if existingEntry == nil {
 		return nil
 	}
+	// a rename takes the name, link and all, elsewhere
+	dropsLink := len(existingEntry.HardLinkId) > 0 && ctx.Value("OP") != "MV"
+	if dropsLink {
+		if dropsLink, err = fsw.countsNameAt(ctx, fp); err != nil {
+			return err
+		}
+	}
 	if err := actualStore.DeleteEntry(ctx, fp); err != nil {
 		return err
 	}
 	if len(existingEntry.HardLinkId) == 0 {
 		fsw.dropInodeRow(ctx, existingEntry)
 	}
-	if ctx.Value("OP") != "MV" {
-		// a rename takes the name, link and all, elsewhere
+	if dropsLink {
 		fsw.dropLink(ctx, fp, existingEntry.HardLinkId)
 	}
 	return nil
@@ -395,15 +417,21 @@ func (fsw *FilerStoreWrapper) DeleteOneEntry(ctx context.Context, existingEntry 
 	if existingEntry == nil {
 		return nil
 	}
-	if err := actualStore.DeleteEntry(ctx, existingEntry.FullPath); err != nil {
+	// a rename takes the name, link and all, elsewhere
+	dropsLink := len(existingEntry.HardLinkId) > 0 && ctx.Value("OP") != "MV"
+	if dropsLink {
+		if dropsLink, err = fsw.countsNameAt(ctx, p); err != nil {
+			return err
+		}
+	}
+	if err := actualStore.DeleteEntry(ctx, p); err != nil {
 		return err
 	}
 	if len(existingEntry.HardLinkId) == 0 {
 		fsw.dropInodeRow(ctx, existingEntry)
 	}
-	if ctx.Value("OP") != "MV" {
-		// a rename takes the name, link and all, elsewhere
-		fsw.dropLink(ctx, existingEntry.FullPath, existingEntry.HardLinkId)
+	if dropsLink {
+		fsw.dropLink(ctx, p, existingEntry.HardLinkId)
 	}
 	return nil
 }
@@ -481,13 +509,22 @@ func (fsw *FilerStoreWrapper) ScanEntries(ctx context.Context, dirPath util.Full
 		return ErrUnsupportedEntryScan
 	}
 	defer scanRequests.begin(fsw.defaultStore).end()
+	var oneAtATime sync.Mutex
 	return scanner.ScanEntries(ctx, dirPath, func(scanCtx context.Context, entry *Entry) error {
 		if err := fsw.maybeReadHardLink(scanCtx, entry); err != nil && !errors.Is(err, ErrKvNotFound) {
 			return fmt.Errorf("resolve hard link of %s: %w", entry.FullPath, err)
 		}
 		filer_pb.AfterEntryDeserialization(entry.GetChunks())
+		oneAtATime.Lock()
+		defer oneAtATime.Unlock()
 		return fn(scanCtx, entry)
 	})
+}
+
+// ScansInOrder says what the default store does.
+func (fsw *FilerStoreWrapper) ScansInOrder() bool {
+	scanner, ok := fsw.defaultStore.(InOrderScanner)
+	return ok && scanner.ScansInOrder()
 }
 
 // ListRecursivePrefixedEntries delegates to the default store, and is declined
@@ -617,22 +654,63 @@ func (fsw *FilerStoreWrapper) expiredLeftoverStore(path util.FullPath) ExpiredLe
 	return leaving
 }
 
+// comparingDeleteStore returns the default store if it can delete an entry only
+// while that is unchanged (ComparingDeleteStore) and it holds the entry at path,
+// and nil otherwise.
+func (fsw *FilerStoreWrapper) comparingDeleteStore(path util.FullPath) ComparingDeleteStore {
+	comparing, ok := fsw.defaultStore.(ComparingDeleteStore)
+	if !ok || fsw.getActualStore(path) != fsw.defaultStore {
+		return nil
+	}
+	return comparing
+}
+
 func (fsw *FilerStoreWrapper) BeginTransaction(ctx context.Context) (context.Context, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	ctx = context.WithValue(context.WithoutCancel(ctx), transactionBegunKey{}, false)
-	txCtx, err := fsw.getDefaultStore().BeginTransaction(ctx)
-	if err != nil || txCtx == ctx {
+	before := context.WithValue(context.WithoutCancel(ctx), transactionBegunKey{}, (*begunTransaction)(nil))
+	txCtx, err := fsw.getDefaultStore().BeginTransaction(before)
+	if err != nil || txCtx == before {
 		// a store without transactions returns the context as it is
 		return txCtx, err
 	}
-	return context.WithValue(txCtx, transactionBegunKey{}, true), nil
+	return context.WithValue(txCtx, transactionBegunKey{}, &begunTransaction{before: before, begun: txCtx}), nil
 }
 
-// transactionBegunKey tells in the context of BeginTransaction whether the
-// default store began a transaction.
+// transactionBegunKey holds in the context of BeginTransaction the
+// *begunTransaction of the default store, nil where it began none.
 type transactionBegunKey struct{}
+
+// begunTransaction has the contexts from before and after the default store
+// began its transaction.
+type begunTransaction struct {
+	before, begun context.Context
+}
+
+// outsideTransaction is a context without what the default store keeps its
+// transaction under. A path-specific store of the same kind would take that
+// transaction for its own.
+type outsideTransaction struct {
+	context.Context
+	transaction *begunTransaction
+}
+
+func (c outsideTransaction) Value(key any) any {
+	if c.transaction.begun.Value(key) != nil && c.transaction.before.Value(key) == nil {
+		return nil
+	}
+	return c.Context.Value(key)
+}
+
+// outsideDefaultTransaction returns ctx for a call to a path-specific store,
+// which the default store's transaction does not cover.
+func outsideDefaultTransaction(ctx context.Context) context.Context {
+	if transaction, _ := ctx.Value(transactionBegunKey{}).(*begunTransaction); transaction != nil {
+		return outsideTransaction{Context: ctx, transaction: transaction}
+	}
+	return ctx
+}
 
 func (fsw *FilerStoreWrapper) CommitTransaction(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {

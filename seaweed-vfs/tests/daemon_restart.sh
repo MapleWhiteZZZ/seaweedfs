@@ -22,6 +22,7 @@ mkdir -p "$W/data" "$M" "$M2"
 failures=0 mini="" swkd=""
 
 cleanup() {
+    [ -n "$mini" ] && kill -CONT "$mini" # a case may have stopped it
     [ -n "${WRITER_PID:-}" ] && kill "$WRITER_PID"
     mountpoint -q "$M" && umount -l "$M"
     mountpoint -q "$M2" && umount -l "$M2"
@@ -134,7 +135,7 @@ P
 # Work on the same files in two directories, which are of two mounts. Prints what
 # goes wrong.
 cat >"$W/both.py" <<'P'
-import fcntl, multiprocessing, os, sys, time
+import fcntl, multiprocessing, os, sys, threading, time
 a, b = sys.argv[2:]
 def put(path, data=b"x"):
     with open(path, "wb") as f:
@@ -174,6 +175,76 @@ def unlock(): # through a descriptor that is only for reading
     after = os.stat(f"{a}/l").st_mtime_ns, os.stat(f"{b}/l").st_mtime_ns
     if before[0] == after[0] or before[1] == after[1] or after[0] != after[1]:
         print("unlock", before, after)
+def refused(lock, fd):
+    try:
+        lock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    return False
+def upgrade(): # two holders of a shared lock both want it exclusive
+    put(f"{a}/u")
+    for m in (a, b):
+        x, y = os.open(f"{a}/u", os.O_RDWR), os.open(f"{m}/u", os.O_RDWR)
+        for fd in (x, y):
+            fcntl.flock(fd, fcntl.LOCK_SH)
+        got = [refused(fcntl.flock, fd) for fd in (x, y, x)]
+        fcntl.flock(y, fcntl.LOCK_UN)
+        got.append(refused(fcntl.flock, x))
+        fcntl.flock(x, fcntl.LOCK_UN)
+        if got != [True, False, True, False]:
+            print("upgrade", m, got)
+        def wait(fd):
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        for fd in (x, y):
+            fcntl.flock(fd, fcntl.LOCK_SH)
+        both = [multiprocessing.Process(target=wait, args=(fd,), daemon=True) for fd in (x, y)]
+        for p in both:
+            p.start()
+        for p in both:
+            p.join(10)
+            if p.exitcode != 0:
+                print("upgrade", m, "waits for ever")
+                p.terminate()
+        # An fcntl lock stays when its upgrade is refused.
+        turn = multiprocessing.Barrier(2, timeout=10)
+        def other():
+            fcntl.lockf(y, fcntl.LOCK_SH)
+            turn.wait()
+            turn.wait()
+            sys.exit(not refused(fcntl.lockf, y))
+        p = multiprocessing.Process(target=other, daemon=True)
+        p.start()
+        fcntl.lockf(x, fcntl.LOCK_SH)
+        turn.wait()
+        first = refused(fcntl.lockf, x)
+        turn.wait()
+        p.join(10)
+        if not first or p.exitcode != 0:
+            print("upgrade", m, "fcntl", first, p.exitcode)
+        os.close(x)
+        os.close(y)
+def sibling(): # a thread locks the file while another gives its shared lock up
+    put(f"{a}/s")
+    for i in range(10):
+        x, y = os.open(f"{a}/s", os.O_RDWR), os.open(f"{b}/s", os.O_RDWR)
+        for fd in (x, y):
+            fcntl.flock(fd, fcntl.LOCK_SH)
+        os.pwrite(x, os.urandom(8 << 20), 0) # makes the flush before the unlock slow
+        st, got = os.fstat(x), []
+        name = f" {os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino} "
+        t = threading.Thread(target=lambda: got.append(refused(fcntl.flock, x)))
+        t.start()
+        while t.is_alive() and name in open("/proc/locks").read():
+            pass
+        fcntl.flock(x, fcntl.LOCK_SH)
+        t.join()
+        got.append(refused(fcntl.flock, y))
+        os.close(x)
+        got.append(refused(fcntl.flock, y))
+        os.close(y)
+        if got != [True, True, False]:
+            print("sibling", i, got)
 def fstat(): # a file that has lost the name it was opened by
     for i in range(60):
         put(f"{a}/f{i}")
@@ -651,6 +722,49 @@ open(sys.argv[1], "wb").write(data.replace(b"dir-a", b"dir-b"))' "$W/${t}meta"
     chmod 640 "$M/$d/f"
     truncate -s 2 "$M/$d/f"
     check "so do a mode and a size" "$(stat -c '%a %s' "$M2/$d/g") $(cat "$M2/$d/g")" "640 2 tw"
+    mkdir "$M/$d/team"
+    chmod 777 "$M/$d/team"
+    stat "$M2/$d/team" >/dev/null
+    chgrp 7 "$M/$d/team"
+    chmod g+s "$M/$d/team"
+    # Not with cd of the shell, which asks for the attributes.
+    python3 -I -c '
+import os, sys
+os.chdir(sys.argv[1])
+os.setgroups([])
+os.setgid(12345)
+os.setuid(12345)
+os.umask(0)
+os.close(os.open("program", os.O_CREAT | os.O_WRONLY, 0o2755))
+os.mkdir("dir", 0o755)' "$M2/$d/team" || die "make a program and a folder"
+    check "what is made has the group that the folder got" \
+        "$(stat -c '%a %g' "$M/$d/team/program" "$M/$d/team/dir" | xargs)" "755 7 2755 7"
+    # Another mount makes a folder in it while its group changes.
+    stat "$M/$d/team" "$M2/$d/team" "$M2/$d/team/a" >/dev/null 2>&1
+    kill -STOP "$swkd"
+    mkdir "$M2/$d/team/a" &
+    pid=$!
+    until_true "$pid" "no mkdir" grep -q seaweedvfs_mkdir "/proc/$pid/stack"
+    chgrp 8 "$M/$d/team" &
+    until_true $! "no chgrp" grep -q seaweedvfs_setattr "/proc/$!/stack"
+    kill -CONT "$swkd"
+    wait "$pid" $!
+    mkdir "$M/$d/team/b"
+    check "also if a name was made during the change" "$(stat -c %g "$M/$d/team/b")" 8
+    # Who changes the group is killed, and sw-kd does it all the same.
+    stat "$M/$d/team" "$M2/$d/team" >/dev/null
+    kill -STOP "$mini"
+    chgrp 9 "$M/$d/team" &
+    until_true $! "no chgrp" grep -q seaweedvfs_setattr "/proc/$!/stack"
+    sleep 1
+    kill -9 $!
+    wait $! 2>/dev/null
+    kill -CONT "$mini"
+    rmdir "$M/$d/team/b" # waits for the change
+    mkdir "$M/$d/team/c" "$M2/$d/team/d"
+    check "also if who changed it was killed" \
+        "$(stat -c %g "$M/$d/team/c" "$M2/$d/team/d" | xargs)" "9 9"
+    rm -r "$M/$d/team"
     does ok open "$d/f"
     does ok write "$d/f" 3
     check "and what is not saved yet" "$(cat "$M2/$d/f")" fff
@@ -686,7 +800,7 @@ open(sys.argv[1], "wb").write(data.replace(b"dir-a", b"dir-b"))' "$W/${t}meta"
     rm -r "$M/$d/moved"
     check "a removed directory is gone with its mount" \
         "$(ls "$M2/$d/moved" 2>&1 | grep -o 'No such file') $(grep -c "$M2/$d/moved" /proc/mounts)" "No such file 0"
-    for test in read unlock fstat links last allocate append; do
+    for test in read unlock upgrade sibling fstat links last allocate append; do
         check "$test in two mounts" "$(python3 -I "$W/both.py" "$test" "$M/$d" "$M2/$d" 2>&1; echo $?)" 0
     done
     rm -r "$M2/$d"

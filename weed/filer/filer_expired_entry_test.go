@@ -173,28 +173,72 @@ func TestDeleteExpiredEntryRemovesAnExpiredS3Object(t *testing.T) {
 // this filer's writer is replacing: the lookup's delete re-reads in a
 // transaction the replacement makes it refuse.
 func TestFindEntryKeepsAReplacementFromAnotherFiler(t *testing.T) {
-	f, _ := newTestFilerWithStubStore(t)
-	store := newVersionedStore()
-	f.Store = NewFilerStoreWrapper(store)
-	other := NewFilerStoreWrapper(store)
-	ctx := context.Background()
-	p := util.FullPath("/logs/current")
-	old := time.Now().Add(-time.Hour)
+	for _, s3Expiring := range []bool{false, true} {
+		f, _ := newTestFilerWithStubStore(t)
+		store := newVersionedStore()
+		f.Store = NewFilerStoreWrapper(store)
+		other := NewFilerStoreWrapper(store)
+		ctx := context.Background()
+		p := util.FullPath("/logs/current")
+		old := time.Now().Add(-time.Hour)
+		expired := &Entry{FullPath: p, Attr: Attr{Mode: 0o644, Crtime: old, Mtime: old, TtlSec: 120}}
+		if s3Expiring {
+			expired.Extended = map[string][]byte{s3_constants.SeaweedFSExpiresS3: []byte("true")}
+		}
 
-	if err := other.InsertEntry(ctx, &Entry{FullPath: p, Attr: Attr{Mode: 0o644, Crtime: old, Mtime: old, TtlSec: 120}}); err != nil {
-		t.Fatal(err)
+		if err := other.InsertEntry(ctx, expired); err != nil {
+			t.Fatal(err)
+		}
+		ran := store.once(t, "r"+string(p), func() error {
+			return other.InsertEntry(ctx, &Entry{FullPath: p, Attr: Attr{Mode: 0o644, Crtime: time.Now(), Mtime: time.Now(), TtlSec: 120}})
+		})
+		if _, err := f.FindEntry(ctx, p); !errors.Is(err, filer_pb.ErrNotFound) {
+			t.Fatalf("s3Expiring=%v: lookup of the expired row: %v", s3Expiring, err)
+		}
+		if !*ran {
+			t.Fatalf("s3Expiring=%v: the expired row was not re-read in a transaction", s3Expiring)
+		}
+		if store.getEntry(string(p)) == nil {
+			t.Fatalf("s3Expiring=%v: replacement written through another filer removed", s3Expiring)
+		}
 	}
-	ran := store.once(t, "r"+string(p), func() error {
-		return other.InsertEntry(ctx, &Entry{FullPath: p, Attr: Attr{Mode: 0o644, Crtime: time.Now(), Mtime: time.Now(), TtlSec: 120}})
+}
+
+// Another filer deletes a name of the file while an expired one waits for the file's lock.
+// The event of the expired one has the count of the names that were left then.
+func TestAnExpiredLinkedNameIsAnnouncedWithItsCount(t *testing.T) {
+	store := newStubFilerStore()
+	f := newTestFiler(t, store, NewFilerRemoteStorage())
+	id := linkedFile(t, store, "/logs/a", "/logs/b", "/logs/c")
+	shared := store.entries["/logs/a"]
+	shared.Crtime, shared.TtlSec = shared.Mtime, 120
+	shared.Extended = map[string][]byte{s3_constants.SeaweedFSExpiresS3: []byte("true")}
+	store.kv[string(id)] = encodeLinkRecord(t, shared)
+	waited := false
+	CountLinksForTesting(f)
+	f.SetLinkLock(func(context.Context, HardLinkId) (func(), func() bool, error) {
+		if !waited {
+			waited = true
+			delete(store.entries, "/logs/b")
+			setLinkCount(t, store, id, 2)
+		}
+		release := func() {
+			if len(announcedDeletes(t, f)) != 1 {
+				t.Error("the lock is let go before the delete is announced")
+			}
+		}
+		return release, func() bool { return true }, nil
 	})
-	if _, err := f.FindEntry(ctx, p); !errors.Is(err, filer_pb.ErrNotFound) {
-		t.Fatalf("lookup of the expired row: %v", err)
+
+	if _, err := f.FindEntry(context.Background(), "/logs/a"); !errors.Is(err, filer_pb.ErrNotFound) {
+		t.Fatalf("lookup of the expired name: %v", err)
 	}
-	if !*ran {
-		t.Fatal("the expired row was not re-read in a transaction")
+	if count := linkCount(t, store, id); !waited || count != 1 {
+		t.Fatalf("%d names counted, and %v waited for the lock", count, waited)
 	}
-	if store.getEntry(string(p)) == nil {
-		t.Fatal("replacement written through another filer removed")
+	deletes := announcedDeletes(t, f)
+	if len(deletes) != 1 || deletes[0].EventNotification.OldEntry.HardLinkCounter != 2 {
+		t.Fatalf("announced %v, want one delete with a count of 2", deletes)
 	}
 }
 
@@ -292,6 +336,89 @@ func TestDeleteEmptyParentDirectoriesKeepsADirectoryHoldingAnObject(t *testing.T
 	f.DeleteEmptyParentDirectories(context.Background(), "/buckets/cam/day2", "/buckets")
 	if stub.getEntry("/buckets/cam/day2") != nil {
 		t.Fatal("an empty directory holding no object is still stored")
+	}
+}
+
+// S3 Tables stores a namespace, table or view in the attributes of its directory.
+func TestListingExpiryKeepsCatalogRecords(t *testing.T) {
+	f, stub := newTestFilerWithStubStore(t)
+	f.DirBucketsPath = "/buckets"
+	ctx, now := context.Background(), time.Now()
+	for _, dir := range []string{"/buckets", "/buckets/lake", "/buckets/lake/finance/salary/data", "/buckets/lake/finance/plain/data"} {
+		putSweepTestEntry(t, stub, dir, true, 0, now)
+	}
+	putSweepTestEntry(t, stub, "/buckets/lake/finance/plain", true, 0, now)
+	records := []util.FullPath{"/buckets/lake/finance", "/buckets/lake/finance/salary"}
+	for _, record := range records {
+		entry := &Entry{FullPath: record, Attr: Attr{Mode: os.ModeDir | 0o755, Crtime: now, Mtime: now},
+			Extended: map[string][]byte{s3_constants.ExtS3TablesPrefix + "metadata": []byte("{}")}}
+		if err := stub.InsertEntry(ctx, entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, dir := range []string{"/buckets/lake/finance/plain/data", "/buckets/lake/finance/salary/data"} {
+		putSweepTestEntry(t, stub, dir+"/x.parquet", false, 60, now.Add(-time.Hour))
+		if _, _, err := f.ListDirectoryEntries(ctx, util.FullPath(dir), "", false, 10, "", "", ""); err != nil {
+			t.Fatal(err)
+		}
+		if stub.getEntry(dir) != nil {
+			t.Fatalf("the emptied %s is still stored", dir)
+		}
+	}
+	if stub.getEntry("/buckets/lake/finance/plain") != nil {
+		t.Fatal("the emptied folder without a record is still stored")
+	}
+	for _, record := range records {
+		if stub.getEntry(string(record)) == nil {
+			t.Fatalf("removed the record %s", record)
+		}
+		// the empty folder cleaner asks this
+		if kept, err := f.IsKeptWhenEmpty(ctx, record); err != nil || !kept {
+			t.Fatalf("IsKeptWhenEmpty(%s) = %v, %v", record, kept, err)
+		}
+	}
+}
+
+// A file can take the name of a folder that was emptied before.
+func TestDeleteEmptyParentDirectoriesKeepsAFile(t *testing.T) {
+	f, stub := newTestFilerWithStubStore(t)
+	f.DirBucketsPath = "/buckets"
+	now := time.Now()
+	for _, dir := range []string{"/buckets", "/buckets/cam"} {
+		putSweepTestEntry(t, stub, dir, true, 0, now)
+	}
+	putSweepTestEntry(t, stub, "/buckets/cam/day1", false, 0, now)
+
+	f.DeleteEmptyParentDirectories(context.Background(), "/buckets/cam/day1", "/buckets")
+	if stub.getEntry("/buckets/cam/day1") == nil {
+		t.Fatal("removed the file stored at the folder's path")
+	}
+}
+
+func TestDeleteEmptyParentDirectoriesLeavesAPathInUse(t *testing.T) {
+	f, stub := newTestFilerWithStubStore(t)
+	f.DirBucketsPath = "/buckets"
+	now := time.Now()
+	for _, dir := range []string{"/buckets", "/buckets/cam", "/buckets/cam/2024", "/buckets/cam/2024/day1"} {
+		putSweepTestEntry(t, stub, dir, true, 0, now)
+	}
+
+	for _, written := range []util.FullPath{"/buckets/cam/2024", "/buckets/cam/2024/day1", "/buckets/cam/2024/day1/a.mp4"} {
+		unlock, _ := LockEntryPaths(f.EntryLockTable, "write", written)
+		f.DeleteEmptyParentDirectories(context.Background(), "/buckets/cam/2024/day1", "/buckets")
+		unlock()
+		if stub.getEntry("/buckets/cam/2024/day1") == nil {
+			t.Fatalf("removed during a write of %s", written)
+		}
+	}
+
+	// A write beside the folders is no obstacle, and no lock is left from above.
+	unlock, _ := LockEntryPaths(f.EntryLockTable, "write", "/buckets/cam/2025")
+	defer unlock()
+	f.DeleteEmptyParentDirectories(context.Background(), "/buckets/cam/2024/day1", "/buckets")
+	if stub.getEntry("/buckets/cam/2024/day1") != nil || stub.getEntry("/buckets/cam/2024") != nil {
+		t.Fatal("the empty directories are still stored")
 	}
 }
 

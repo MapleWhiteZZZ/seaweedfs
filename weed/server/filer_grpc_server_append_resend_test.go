@@ -64,8 +64,7 @@ func TestAppendThatIsSentAgainIsStoredOnce(t *testing.T) {
 func TestAppendSentAgainAfterAFoldIsStoredOnce(t *testing.T) {
 	store := newRenameTestStore()
 	fs, _ := newReuseManifestServer(t, store)
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
+	lis := listenLocal(t)
 	addr := pb.NewServerAddressWithGrpcPort(lis.Addr().String(), lis.Addr().(*net.TCPAddr).Port)
 	withRing(fs, addr, addr)
 	srv := grpc.NewServer()
@@ -98,8 +97,7 @@ func TestAppendSentAgainAfterAFoldIsStoredOnce(t *testing.T) {
 func TestAppendWhoseManifestCannotBeReadIsTransient(t *testing.T) {
 	store := newRenameTestStore()
 	fs, _ := newReuseManifestServer(t, store)
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
+	lis := listenLocal(t)
 	addr := pb.NewServerAddressWithGrpcPort(lis.Addr().String(), lis.Addr().(*net.TCPAddr).Port)
 	withRing(fs, addr, addr)
 	srv := grpc.NewServer()
@@ -111,7 +109,7 @@ func TestAppendWhoseManifestCannotBeReadIsTransient(t *testing.T) {
 	entry.Chunks = []*filer_pb.FileChunk{{FileId: needle.NewFileId(3, 1, 0x5eed).String(), Size: 10, ModifiedTsNs: 9, IsChunkManifest: true}}
 	entry.FileSize = 10
 	store.entries[appendLockTestPath] = entry
-	_, err = fs.AppendToEntry(context.Background(), &filer_pb.AppendToEntryRequest{Directory: "/data", EntryName: "app.log",
+	_, err := fs.AppendToEntry(context.Background(), &filer_pb.AppendToEntryRequest{Directory: "/data", EntryName: "app.log",
 		Chunks: []*filer_pb.FileChunk{{FileId: needle.NewFileId(3, 2, 0x5eed).String(), Size: 10, ModifiedTsNs: 5}}, MustExist: true, ExpectedInode: 5})
 	require.Equal(t, codes.Unavailable, status.Code(err), "%v", err)
 	stored, err := store.FindEntry(context.Background(), appendLockTestPath)
@@ -196,8 +194,7 @@ func TestAppendResendIsCheckedAgainstItsBase(t *testing.T) {
 func TestAppendResendLooksIntoManifests(t *testing.T) {
 	store := newRenameTestStore()
 	fs, _ := newReuseManifestServer(t, store)
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
+	lis := listenLocal(t)
 	addr := pb.NewServerAddressWithGrpcPort(lis.Addr().String(), lis.Addr().(*net.TCPAddr).Port)
 	withRing(fs, addr, addr)
 	srv := grpc.NewServer()
@@ -215,7 +212,7 @@ func TestAppendResendLooksIntoManifests(t *testing.T) {
 		base = append(base, c.FileId)
 	}
 	record := &filer_pb.FileChunk{FileId: needle.NewFileId(3, uint64(n+1), 0x5eed).String(), Size: 10, ModifiedTsNs: int64(n + 1)}
-	_, err = fs.AppendToEntry(context.Background(), &filer_pb.AppendToEntryRequest{Directory: "/data", EntryName: "app.log",
+	_, err := fs.AppendToEntry(context.Background(), &filer_pb.AppendToEntryRequest{Directory: "/data", EntryName: "app.log",
 		Chunks: []*filer_pb.FileChunk{proto.Clone(record).(*filer_pb.FileChunk)}, MustExist: true, ExpectedInode: 5})
 	require.NoError(t, err)
 

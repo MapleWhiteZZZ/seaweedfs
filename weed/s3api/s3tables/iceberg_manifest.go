@@ -2,8 +2,13 @@ package s3tables
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"math/big"
 	"time"
 
+	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/apache/iceberg-go"
 	"github.com/google/uuid"
 )
@@ -30,11 +35,29 @@ const secondsPerDay = int64(24 * 60 * 60)
 // union, so a writer that spells an optional partition [<type>, null] rather
 // than [null, <type>] hides it, and a time partition is then worse than a
 // failed write - time.Duration converts to int64 nanoseconds and silently
-// records the wrong value. normalizePartitionValue puts those back.
+// records the wrong value. The same goes for a partition whose type is a
+// reference to the one of an earlier field, as Java writes the second of two
+// equal decimals. normalizePartitionValue puts those back.
 //
 // specs maps partition spec ID to spec the way the table metadata records them.
 func ReadManifest(m iceberg.ManifestFile, manifest []byte, discardDeleted bool, specs map[int]iceberg.PartitionSpec, schema *iceberg.Schema) ([]iceberg.ManifestEntry, error) {
-	entries, err := iceberg.ReadManifest(m, bytes.NewReader(manifest), discardDeleted)
+	return new(ManifestReader).ReadManifest(m, manifest, discardDeleted, specs, schema)
+}
+
+// ReadManifest is like the function ReadManifest, for a manifest whose entries
+// are kept together with those of the files r read before. iceberg-go panics on
+// some malformed manifests, such as one without a data_file; here that is an
+// error like any other.
+func (r *ManifestReader) ReadManifest(m iceberg.ManifestFile, manifest []byte, discardDeleted bool, specs map[int]iceberg.PartitionSpec, schema *iceberg.Schema) (entries []iceberg.ManifestEntry, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			entries, err = nil, fmt.Errorf("invalid manifest: panic: %v", r)
+		}
+	}()
+	if err := r.check(manifest); err != nil {
+		return nil, err
+	}
+	entries, err = iceberg.ReadManifest(m, bytes.NewReader(manifest), discardDeleted)
 	if err != nil {
 		return nil, err
 	}
@@ -73,6 +96,46 @@ func ReadManifest(m iceberg.ManifestFile, manifest []byte, discardDeleted bool, 
 		}
 	}
 	return entries, nil
+}
+
+// ManifestFileInfo is what a manifest records about one file, without its
+// partition and column statistics.
+type ManifestFileInfo struct {
+	Status  iceberg.ManifestEntryStatus
+	Content iceberg.ManifestEntryContent
+	Path    string
+	Size    int64
+}
+
+// VisitFiles calls visit for each entry of a manifest, deleted ones included,
+// and holds one entry at a time. It refuses the manifests ReadManifest refuses,
+// but may have called visit before it finds the damage: on an error, discard
+// what visit collected.
+func (r *ManifestReader) VisitFiles(m iceberg.ManifestFile, manifest []byte, visit func(ManifestFileInfo)) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("invalid manifest: panic: %v", r)
+		}
+	}()
+	if err := r.check(manifest); err != nil {
+		return err
+	}
+	reader, err := iceberg.NewManifestReader(m, bytes.NewReader(manifest))
+	if err != nil {
+		return err
+	}
+	for {
+		entry, err := reader.ReadEntry()
+		if errors.Is(err, io.EOF) {
+			return reader.Close()
+		}
+		if err != nil {
+			reader.Close()
+			return err
+		}
+		file := entry.DataFile()
+		visit(ManifestFileInfo{Status: entry.Status(), Content: file.ContentType(), Path: file.FilePath(), Size: file.FileSizeBytes()})
+	}
 }
 
 // rebuildManifestEntry returns a copy of entry whose DataFile carries the
@@ -183,6 +246,14 @@ func normalizePartitionValue(value any, fieldType iceberg.Type) (any, bool) {
 	case [16]byte:
 		if _, ok := fieldType.(iceberg.UUIDType); ok {
 			return uuid.UUID(v), true
+		}
+	case *big.Rat:
+		if decimal, ok := fieldType.(iceberg.DecimalType); ok {
+			scale := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(decimal.Scale())), nil)
+			unscaled := new(big.Rat).Mul(v, new(big.Rat).SetInt(scale))
+			if unscaled.IsInt() && unscaled.Num().BitLen() < 128 {
+				return iceberg.DecimalLiteral{Val: decimal128.FromBigInt(unscaled.Num()), Scale: decimal.Scale()}, true
+			}
 		}
 	}
 	return nil, false
