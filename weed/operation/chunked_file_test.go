@@ -402,3 +402,25 @@ func TestChunkedFileReaderReadAtRejectsAnInvalidOffset(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadChunkManifestReturnsDecompressError(t *testing.T) {
+	// Gzip magic header (0x1f, 0x8b) followed by truncated/corrupt bytes.
+	corruptGzip := []byte{0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00}
+	_, err := LoadChunkManifest(corruptGzip, true)
+	if err == nil {
+		t.Fatal("LoadChunkManifest(corruptGzip, true) error = nil, want decompress error")
+	}
+	if !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
+		t.Fatalf("LoadChunkManifest(corruptGzip, true) error = %v, want gzip EOF error instead of JSON error", err)
+	}
+
+	// Plain JSON still loads when isCompressed is true (UnsupportedCompression fallback).
+	plain := []byte(`{"name":"demo","size":10,"chunks":[{"fid":"1,01","offset":0,"size":10}]}`)
+	cm, err := LoadChunkManifest(plain, true)
+	if err != nil {
+		t.Fatalf("LoadChunkManifest(plain, true) error = %v, want nil", err)
+	}
+	if cm.Name != "demo" || len(cm.Chunks) != 1 {
+		t.Fatalf("LoadChunkManifest(plain, true) = %+v, want name=demo with 1 chunk", cm)
+	}
+}

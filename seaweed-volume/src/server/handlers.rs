@@ -5529,6 +5529,16 @@ pub(crate) async fn delete_needle(
     }
 }
 
+/// The JSON of a chunk manifest needle. As in Go's LoadChunkManifest, data that
+/// is not gzipped is used as it is, whatever the needle's flag says.
+fn manifest_json(data: Vec<u8>, compressed: bool) -> Result<Vec<u8>, GunzipError> {
+    if compressed && data.starts_with(&[0x1f, 0x8b]) {
+        maybe_decompress_gzip(&data)
+    } else {
+        Ok(data)
+    }
+}
+
 /// Delete the chunks of a chunk manifest needle and return the file size it
 /// records, or `None` for any other needle. `Err` is the response to answer.
 async fn delete_manifest_chunks(
@@ -5539,20 +5549,22 @@ async fn delete_manifest_chunks(
     if !n.is_chunk_manifest() {
         return Ok(None);
     }
-    let manifest_data = if n.is_compressed() {
-        match maybe_decompress_gzip(&n.data) {
-            Ok(d) => d,
-            Err(GunzipError::TooLarge) => {
-                return Err(write_failure(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "compressed manifest exceeds decompression limit",
-                    Some(del_query),
-                ));
-            }
-            Err(GunzipError::Decode) => n.data.clone(),
+    let manifest_data = match manifest_json(n.data.clone(), n.is_compressed()) {
+        Ok(d) => d,
+        Err(GunzipError::TooLarge) => {
+            return Err(write_failure(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "compressed manifest exceeds decompression limit",
+                Some(del_query),
+            ));
         }
-    } else {
-        n.data.clone()
+        Err(GunzipError::Decode) => {
+            return Err(write_failure(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Load chunks manifest error: cannot decompress the manifest",
+                Some(del_query),
+            ));
+        }
     };
 
     let manifest = match serde_json::from_slice::<ChunkManifest>(&manifest_data) {
@@ -6417,11 +6429,7 @@ async fn try_expand_chunk_manifest(
 ) -> Option<ControlFlow<Response, (Vec<u8>, HeaderMap)>> {
     let (data, compressed) = (n.data.clone(), n.is_compressed());
     let parsed = disk_io::run(None, move || {
-        let data = if compressed {
-            maybe_decompress_gzip(&data)?
-        } else {
-            data
-        };
+        let data = manifest_json(data, compressed)?;
         serde_json::from_slice::<ChunkManifest>(&data).map_err(|_| GunzipError::Decode)
     })
     .await;
@@ -13000,6 +13008,38 @@ pub(crate) mod tests {
             n.set_is_chunk_manifest();
             n.set_is_compressed();
         })
+    }
+
+    #[tokio::test]
+    async fn a_manifest_flagged_compressed_is_loaded_as_in_go() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let flag = |n: &mut Needle| {
+            n.set_is_chunk_manifest();
+            n.set_is_compressed();
+        };
+
+        let truncated = [0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00];
+        let path = put_test_needle_with(&state, 0x6e7b_0101, &truncated, flag);
+        let request = Request::builder()
+            .method(Method::DELETE)
+            .uri(&path)
+            .body(Body::empty())
+            .unwrap();
+        let resp = delete_handler(State(state.clone()), request).await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("cannot decompress the manifest"), "{body}");
+
+        let plain = br#"{"name":"demo","size":10,"chunks":[{"fid":"1,01","offset":0,"size":10}]}"#;
+        let path = put_test_needle_with(&state, 0x6e7b_0102, plain, flag);
+        let (status, headers, _) = send_read(&state, Method::HEAD, &path, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["X-File-Store"], "chunked");
+        assert_eq!(headers[header::CONTENT_LENGTH], "10");
     }
 
     /// EC reconstructed-interval counter: one fresh volume per case, the needle (on

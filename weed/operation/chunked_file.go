@@ -66,7 +66,7 @@ func LoadChunkManifest(buffer []byte, isCompressed bool) (*ChunkManifest, error)
 		var err error
 		if buffer, err = util.DecompressData(buffer); err != nil {
 			glog.V(0).Infof("fail to decompress chunk manifest: %v", err)
-			if errors.Is(err, util.ErrOverSizeLimit) {
+			if !errors.Is(err, util.UnsupportedCompression) {
 				return nil, err
 			}
 		}
