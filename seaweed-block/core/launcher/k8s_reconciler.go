@@ -2,6 +2,7 @@ package launcher
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -20,6 +21,15 @@ type DeploymentIdentity struct {
 	Name         string
 	Labels       map[string]string
 	SpecReplicas *int
+	Ending       bool // it is being deleted, and is in the list until its pods are gone
+
+	// VolumeDeleted: its volume is deleted for good. Its own deletion is over
+	// when its pods are gone; that of another one ends without them.
+	VolumeDeleted bool
+
+	StateHostPath json.RawMessage // of its volume "state", which outlives the pod; nil: it has none
+	Removes       bool            // RemoveState has made it one that removes the replica's directory,
+	Removed       bool            // and it has done so
 }
 
 type DeploymentClient interface {
@@ -33,6 +43,10 @@ type ReconcileDeploymentsInput struct {
 	Existing  []DeploymentIdentity
 	Missing   map[string]error // volumes that Desired could not be made for
 	Client    DeploymentClient
+
+	// BeforeDelete, if set, is called for each stale Deployment. While it is
+	// busy with one, that one is not deleted.
+	BeforeDelete func(context.Context, DeploymentIdentity) (busy bool, err error)
 }
 
 type ReconcileDeploymentsResult struct {
@@ -127,8 +141,17 @@ func ReconcileBlockVolumeDeployments(ctx context.Context, in ReconcileDeployment
 			})
 			continue
 		}
-		if desiredKeys[deploymentKey(existing)] {
+		if desiredKeys[deploymentKey(existing)] || existing.Ending {
 			continue
+		}
+		if in.BeforeDelete != nil {
+			busy, err := in.BeforeDelete(ctx, existing)
+			if err != nil {
+				failed = append(failed, fmt.Errorf("launcher: before the delete of %s/%s: %w", existing.Namespace, existing.Name, err))
+			}
+			if busy || err != nil {
+				continue
+			}
 		}
 		if err := in.Client.DeleteDeployment(ctx, existing); err != nil {
 			failed = append(failed, fmt.Errorf("launcher: delete %s/%s: %w", existing.Namespace, existing.Name, err))

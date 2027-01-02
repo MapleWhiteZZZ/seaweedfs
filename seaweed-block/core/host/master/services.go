@@ -332,6 +332,9 @@ func (s *services) DeleteVolume(ctx context.Context, req *control.DeleteVolumeRe
 	if req.GetVolumeId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
 	}
+	if _, recorded := stores.Volumes.GetVolume(req.GetVolumeId()); recorded && s.host.launcherKeepsVolumes() {
+		return nil, s.host.beginVolumeDelete(ctx, req.GetVolumeId())
+	}
 	_, bound, err := stores.WorkspaceBindings.Get(req.GetVolumeId())
 	if err != nil {
 		return nil, lifecycleError("delete workspace bindings", err)
@@ -341,13 +344,7 @@ func (s *services) DeleteVolume(ctx context.Context, req *control.DeleteVolumeRe
 	// refused here even when it never started (INV-WS-DELETE-NO-LIVE-HOLDER-001
 	// admits that only through the chunk volume delete and its HEAD fence).
 	err = s.host.Publisher().RecordWorkspaceDeletion(ctx, req.GetVolumeId(), bound && placed, nil, "", func() error {
-		if e := stores.Placements.DeletePlacement(req.GetVolumeId()); e != nil {
-			return e
-		}
-		if e := stores.Volumes.DeleteVolume(req.GetVolumeId()); e != nil {
-			return e
-		}
-		return stores.WorkspaceBindings.DeleteVolume(req.GetVolumeId())
+		return s.host.removeVolumeRecords(req.GetVolumeId())
 	})
 	if errors.Is(err, authority.ErrWorkspaceHolderNotReleased) {
 		// Typed, so a client keys on the reason, never the message text.
@@ -1216,6 +1213,7 @@ func frontendTargetsFromWire(in []*control.FrontendTarget) []authority.FrontendT
 			NQN:       ft.Nqn,
 			LUN:       ft.Lun,
 			NSID:      ft.Nsid,
+			Guests:    ft.Guests,
 		})
 	}
 	return out
@@ -1235,6 +1233,7 @@ func frontendTargetsToWire(in []authority.FrontendTargetFact) []*control.Fronten
 			Nqn:       ft.NQN,
 			Lun:       ft.LUN,
 			Nsid:      ft.NSID,
+			Guests:    ft.Guests,
 		})
 	}
 	return out
