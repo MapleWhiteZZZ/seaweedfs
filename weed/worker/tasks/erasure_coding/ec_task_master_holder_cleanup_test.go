@@ -43,6 +43,8 @@ type fakeEcTeardownServer struct {
 	infoErr    error
 	infoFails  int // how many calls of VolumeEcShardsInfo fail first
 	onDelete   func()
+	onUnmount  func()
+	onProbe    func() // on a BatchDelete without files
 	onInfo     func() // after an answer to VolumeEcShardsInfo
 
 	journal     []uint64 // needles deleted from the shards
@@ -50,6 +52,7 @@ type fakeEcTeardownServer struct {
 	maintenance bool
 	deleteErr   string
 	repeated    []string // deletes that the volume took
+	appendedBy  map[string]uint64
 }
 
 func (f *fakeEcTeardownServer) CopyFile(_ *volume_server_pb.CopyFileRequest, stream volume_server_pb.VolumeServer_CopyFileServer) error {
@@ -71,11 +74,18 @@ func (f *fakeEcTeardownServer) BatchDelete(_ context.Context, req *volume_server
 	if f.maintenance {
 		return nil, fmt.Errorf("volume server is in maintenance mode")
 	}
+	if len(req.FileIds) == 0 && f.onProbe != nil {
+		f.onProbe()
+	}
 	resp := &volume_server_pb.BatchDeleteResponse{}
 	for _, fid := range req.FileIds {
 		resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{FileId: fid, Error: f.deleteErr})
 		if f.deleteErr == "" && !slices.Contains(f.repeated, fid) {
 			f.repeated = append(f.repeated, fid)
+			if f.appendedBy == nil {
+				f.appendedBy = make(map[string]uint64)
+			}
+			f.appendedBy[fid] = req.AppendedByNs
 		}
 	}
 	return resp, nil
@@ -129,23 +139,39 @@ func (f *fakeEcTeardownServer) VolumeMarkWritable(context.Context, *volume_serve
 }
 
 func (f *fakeEcTeardownServer) ReadVolumeFileStatus(_ context.Context, req *volume_server_pb.ReadVolumeFileStatusRequest) (*volume_server_pb.ReadVolumeFileStatusResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.noVolume {
 		return nil, fmt.Errorf("not found volume id %d", req.VolumeId)
 	}
 	return &volume_server_pb.ReadVolumeFileStatusResponse{VolumeId: req.VolumeId, DatFileSize: 8, IdxFileSize: 16}, nil
 }
 
+// keeps reports whether shards are mounted that a request fenced at fenceTsNs leaves.
+func (f *fakeEcTeardownServer) keeps(fenceTsNs int64) bool {
+	return len(f.shards) > 0 && fenceTsNs != 0 && (f.generation == 0 || f.generation >= fenceTsNs)
+}
+
 func (f *fakeEcTeardownServer) VolumeEcShardsUnmount(_ context.Context, req *volume_server_pb.VolumeEcShardsUnmountRequest) (*volume_server_pb.VolumeEcShardsUnmountResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.keeps(req.EncodeTsNs) {
+		return &volume_server_pb.VolumeEcShardsUnmountResponse{}, nil
+	}
 	f.unmounted = append(f.unmounted, req.VolumeId)
 	f.shards = nil
+	if f.onUnmount != nil {
+		f.onUnmount()
+	}
 	return &volume_server_pb.VolumeEcShardsUnmountResponse{}, nil
 }
 
 func (f *fakeEcTeardownServer) VolumeEcShardsDelete(_ context.Context, req *volume_server_pb.VolumeEcShardsDeleteRequest) (*volume_server_pb.VolumeEcShardsDeleteResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.keeps(req.EncodeTsNs) {
+		return &volume_server_pb.VolumeEcShardsDeleteResponse{FullTeardownDone: true}, nil
+	}
 	f.deleted = append(f.deleted, req.VolumeId)
 	f.shards = nil
 	if f.onDelete != nil {

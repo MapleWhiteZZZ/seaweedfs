@@ -33,12 +33,15 @@ func TestRollbackKeepsFilesDeleted(t *testing.T) {
 		sourceShards bool // the server of the source gets shards too
 		cancelled    bool
 		maintenance  bool // the source takes no deletes
+		killed       bool // the worker, and then servers lose so many shards that the next encode clears the rest
 	}{
 		{name: "failed"},
 		{name: "failed, shards beside the source", sourceShards: true},
 		{name: "cancelled", cancelled: true},
 		{name: "cancelled, shards beside the source", sourceShards: true, cancelled: true},
 		{name: "source in maintenance mode", sourceShards: true, maintenance: true},
+		{name: "worker killed", killed: true},
+		{name: "worker killed, shards beside the source", sourceShards: true, killed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cluster := framework.StartMultiVolumeClusterAuto(t, matrix.P1(), 3)
@@ -66,6 +69,10 @@ func TestRollbackKeepsFilesDeleted(t *testing.T) {
 				resp := framework.UploadBytes(t, httpClient, cluster.VolumeAdminURL(0), fid(n), bytes.Repeat([]byte{byte(n)}, 4096))
 				framework.ReadAllAndClose(t, resp)
 				require.Equal(t, http.StatusCreated, resp.StatusCode)
+			}
+
+			if tc.killed {
+				generation = time.Now().UnixNano() // no rollback knows when the source became readonly
 			}
 
 			targets := []*worker_pb.TaskTarget{{Node: node(1), ShardIds: shardRange(0, 7)}, {Node: node(2), ShardIds: shardRange(7, 14)}}
@@ -130,12 +137,22 @@ func TestRollbackKeepsFilesDeleted(t *testing.T) {
 			if tc.maintenance {
 				setMaintenance(true)
 			}
-			if tc.cancelled {
+			switch {
+			case tc.killed: // it does nothing more
+				for _, target := range targets {
+					require.NoError(t, operation.WithVolumeServerClient(false, pb.ServerAddress(target.Node), dial, func(client volume_server_pb.VolumeServerClient) error {
+						_, err := client.VolumeEcShardsUnmount(ctx, &volume_server_pb.VolumeEcShardsUnmountRequest{VolumeId: volumeID, ShardIds: target.ShardIds[3:]})
+						return err
+					}))
+				}
+			case tc.cancelled:
 				cancel()
-			} else {
+			default:
 				close(unchanged.resume)
 			}
-			require.Error(t, <-ended)
+			if !tc.killed {
+				require.Error(t, <-ended)
+			}
 
 			shards := func() int {
 				var nodes []string
@@ -164,6 +181,12 @@ func TestRollbackKeepsFilesDeleted(t *testing.T) {
 					require.Equal(t, want, got, "file %d", n)
 				}
 			}
+			if tc.killed {
+				_, ended = encode("B", time.Now().UnixNano())
+				require.NoError(t, <-ended)
+				requireFiles(1)
+				return
+			}
 			status, err := source.VolumeStatus(ctx, &volume_server_pb.VolumeStatusRequest{VolumeId: volumeID})
 			require.NoError(t, err)
 			require.Equal(t, tc.cancelled || tc.maintenance, status.GetIsReadOnly(), "readonly")
@@ -181,6 +204,123 @@ func TestRollbackKeepsFilesDeleted(t *testing.T) {
 			requireFiles(1)
 		})
 	}
+}
+
+// A killed worker rolls nothing back, and a rollback keeps the shards of a server that
+// does not answer. The next encode clears both.
+func TestPreflightRepeatsDeletesOfLeftoverShards(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		change   func(source, other *fakeEcTeardownServer)
+		repeated map[uint64]int64 // needle to the time it must be appended by
+		refused  string
+		left     [2]int // shards mounted afterwards
+	}{
+		{name: "shards of one encode", repeated: map[uint64]int64{1: otherEncode, 2: otherEncode}},
+		{name: "shards of two encodes", change: func(_, other *fakeEcTeardownServer) { other.generation = ownEncode },
+			repeated: map[uint64]int64{1: otherEncode, 2: ownEncode}},
+		{name: "no deletes", change: func(source, other *fakeEcTeardownServer) {
+			source.maintenance, source.journal, other.journal = true, nil, nil
+		}},
+		{name: "shards of an unknown encode", change: func(_, other *fakeEcTeardownServer) { other.generation = 0 },
+			repeated: map[uint64]int64{1: otherEncode}},
+		{name: "source in maintenance mode", change: func(source, _ *fakeEcTeardownServer) { source.maintenance = true },
+			refused: "maintenance mode", left: [2]int{5, 4}},
+		{name: "a journal cannot be read", change: func(_, other *fakeEcTeardownServer) { other.journalErr = errors.New("disk error") },
+			refused: "disk error", left: [2]int{5, 4}},
+		{name: "source fails to delete", change: func(source, _ *fakeEcTeardownServer) { source.deleteErr = "disk error" },
+			refused: "disk error", left: [2]int{0, 4}},
+		{name: "another job deletes the source meanwhile", change: func(source, other *fakeEcTeardownServer) {
+			source.onUnmount = func() { source.noVolume = true }
+			other.onUnmount = func() {
+				source.mu.Lock()
+				defer source.mu.Unlock()
+				source.noVolume = true
+			}
+		}, refused: "refusing to clear EC shards", left: [2]int{5, 4}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			holders := []*fakeEcTeardownServer{{shards: shardRange(0, 5), generation: otherEncode}, {shards: shardRange(5, 9), generation: otherEncode}}
+			task := startEcHolders(t, holders...)
+			source, other := holders[0], holders[1]
+			source.journal, other.journal = []uint64{1}, []uint64{2}
+			if tc.change != nil {
+				tc.change(source, other)
+			}
+			err := task.ensureCleanEcStart(context.Background())
+			if tc.refused == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.refused)
+			}
+			want := map[string]uint64{}
+			for id, appendedBy := range tc.repeated {
+				want[needle.NewFileId(needle.VolumeId(task.volumeID), id, 0).String()] = uint64(appendedBy)
+			}
+			require.Len(t, source.appendedBy, len(want))
+			for fid, appendedBy := range want {
+				require.Equal(t, appendedBy, source.appendedBy[fid], fid)
+			}
+			require.Equal(t, tc.left, [2]int{len(source.shards), len(other.shards)}, "shards left")
+		})
+	}
+}
+
+// Another job mounts shards after the leftover ones were unmounted for their journals.
+func TestPreflightKeepsLeftoverShardsBesideNewOnes(t *testing.T) {
+	holders := []*fakeEcTeardownServer{{shards: shardRange(0, 5), generation: otherEncode}, {}}
+	task := startEcHolders(t, holders...)
+	leftover, other := holders[0], holders[1]
+	leftover.onUnmount = func() {
+		other.mu.Lock()
+		defer other.mu.Unlock()
+		other.shards, other.generation = shardRange(5, 9), ownEncode
+	}
+	require.ErrorContains(t, task.ensureCleanEcStart(context.Background()), "changed during the clean-up")
+	require.Len(t, leftover.shards, 5)
+	require.False(t, wasCleared(other))
+}
+
+// Another job replaces the source after the last check, while the deletes are repeated.
+func TestPreflightKeepsShardsThatReplaceTheSource(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		leftover int64 // encode of the leftover shards beside the source
+		refused  string
+	}{
+		{"leftover shards of a known encode", otherEncode, "serves EC shards"},
+		{"leftover shards of an unknown encode", 0, "changed during the clean-up"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			holders := []*fakeEcTeardownServer{{shards: shardRange(0, 4), generation: tc.leftover}, {shards: shardRange(4, 8), generation: otherEncode}}
+			task := startEcHolders(t, holders...)
+			source, other := holders[0], holders[1]
+			other.journal = []uint64{2}
+			source.onProbe = func() {
+				source.shards, source.generation, source.noVolume = shardRange(0, 5), ownEncode, true
+			}
+			require.ErrorContains(t, task.ensureCleanEcStart(context.Background()), tc.refused)
+			_, deleted := source.calls()
+			require.Empty(t, deleted, "the shards that replace the source")
+			require.Empty(t, source.repeated)
+			require.Len(t, other.shards, 4)
+		})
+	}
+}
+
+func TestPreflightRepeatsDeletesThatARollbackKept(t *testing.T) {
+	holders := []*fakeEcTeardownServer{{shards: shardRange(0, 5), generation: ownEncode}, {shards: shardRange(5, 10), generation: ownEncode}}
+	task := startEcHolders(t, holders...)
+	source, late := holders[0], holders[1]
+	source.journal, late.journal, late.infoFails = []uint64{1}, []uint64{2}, ecShardQueryAttempts
+	task.rollbackDistribute(context.Background())
+	require.Len(t, source.repeated, 1)
+	require.Len(t, late.shards, 5)
+
+	source.journal = nil // removed with the shards
+	require.NoError(t, task.ensureCleanEcStart(context.Background()))
+	require.Len(t, source.repeated, 2)
+	require.Empty(t, late.shards)
 }
 
 func TestRollbackRepeatsOnlyItsOwnDeletes(t *testing.T) {

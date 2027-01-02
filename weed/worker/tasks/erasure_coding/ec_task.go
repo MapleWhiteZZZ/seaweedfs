@@ -1510,35 +1510,72 @@ func (t *ErasureCodingTask) repeatDeletesOfShards() (err error) {
 	if err := t.checkReplicasPresent(ctx); err != nil {
 		return err
 	}
-	unmounted := make(map[string][]string)
+	unmounted := make(unmountedShards)
 	defer func() {
-		if err == nil || len(unmounted) == 0 {
-			return
-		}
-		mountCtx, cancelMount := context.WithTimeout(context.Background(), 60*time.Second)
-		defer cancelMount()
-		if mountErr := erasure_coding.MountEcShardsContext(mountCtx, t.volumeID, t.collection, unmounted, t.sourceDiskType, t.grpcDialOption, t.GetLogger()); mountErr != nil {
-			err = fmt.Errorf("%w; mount the EC shards again: %w", err, mountErr)
+		if err != nil {
+			err = t.mountAgain(unmounted, err)
 		}
 	}()
 	for holder, shardIds := range mounted {
-		for _, id := range shardIds {
-			unmounted[string(holder)] = append(unmounted[string(holder)], fmt.Sprintf("ec%02d", id))
-		}
-		if err := operation.WithVolumeServerClient(false, holder, t.grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
-			_, err := client.VolumeEcShardsUnmount(ctx, &volume_server_pb.VolumeEcShardsUnmountRequest{
-				VolumeId: t.volumeID, ShardIds: shardIds, EncodeTsNs: gen + 1,
-			})
+		if err := t.unmountShards(ctx, holder, shardIds, gen+1, unmounted); err != nil {
 			return err
-		}); err != nil {
-			return fmt.Errorf("unmount EC shards %v on %s: %w", shardIds, holder, err)
 		}
 	}
 
-	holders := slices.Collect(maps.Keys(mounted))
-	deleted, err := ec.ReadJournaledDeletes(t.grpcDialOption, holders, t.collection, needle.VolumeId(t.volumeID))
+	deleted, err := ec.ReadJournaledDeletes(t.grpcDialOption, slices.Collect(maps.Keys(mounted)), t.collection, needle.VolumeId(t.volumeID))
 	if err != nil || len(deleted) == 0 {
 		return err
+	}
+	// The admin can issue the generation before the last upload.
+	return t.repeatDeletesInReplicas(map[int64]map[storagetypes.NeedleId]struct{}{max(gen, t.readonlySinceNs): deleted}, unmounted, func(replica pb.ServerAddress) error {
+		return t.removeShards(replica, gen+1)
+	})
+}
+
+// unmountedShards has the shards to mount again if their deletes cannot be
+// repeated, by server.
+type unmountedShards map[pb.ServerAddress][]uint32
+
+func (t *ErasureCodingTask) unmountShards(ctx context.Context, holder pb.ServerAddress, shardIds []uint32, fenceTsNs int64, unmounted unmountedShards) error {
+	unmounted[holder] = shardIds // also if it fails part way
+	if err := operation.WithVolumeServerClient(false, holder, t.grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
+		_, err := client.VolumeEcShardsUnmount(ctx, &volume_server_pb.VolumeEcShardsUnmountRequest{
+			VolumeId: t.volumeID, ShardIds: shardIds, EncodeTsNs: fenceTsNs,
+		})
+		return err
+	}); err != nil {
+		return fmt.Errorf("unmount EC shards %v on %s: %w", shardIds, holder, err)
+	}
+	return nil
+}
+
+// mountAgain mounts the shards again because of err, and returns it with what
+// failed.
+func (t *ErasureCodingTask) mountAgain(unmounted unmountedShards, err error) error {
+	if len(unmounted) == 0 {
+		return err
+	}
+	shards := make(map[string][]string, len(unmounted))
+	for holder, ids := range unmounted {
+		for _, id := range ids {
+			shards[string(holder)] = append(shards[string(holder)], fmt.Sprintf("ec%02d", id))
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if mountErr := erasure_coding.MountEcShardsContext(ctx, t.volumeID, t.collection, shards, t.sourceDiskType, t.grpcDialOption, t.GetLogger()); mountErr != nil {
+		return fmt.Errorf("%w; mount the EC shards again: %w", err, mountErr)
+	}
+	return err
+}
+
+// repeatDeletesInReplicas deletes needles in every source replica, except those
+// appended after the time they are listed under. It takes a replica's server out of
+// unmounted once remove has removed the shards there.
+func (t *ErasureCodingTask) repeatDeletesInReplicas(deleted map[int64]map[storagetypes.NeedleId]struct{}, unmounted unmountedShards, remove func(replica pb.ServerAddress) error) error {
+	count := 0
+	for _, ids := range deleted {
+		count += len(ids)
 	}
 	var replicas []pb.ServerAddress
 	for _, loc := range t.replicaLocations() {
@@ -1557,6 +1594,7 @@ func (t *ErasureCodingTask) repeatDeletesOfShards() (err error) {
 			return fmt.Errorf("%s takes no deletes: %w", replica, err)
 		}
 	}
+	holders := slices.Collect(maps.Keys(unmounted))
 	isHolder := func(replica pb.ServerAddress) bool { return slices.ContainsFunc(holders, replica.Equals) }
 	// Those that keep their shards for now go first, in case one fails.
 	slices.SortStableFunc(replicas, func(a, b pb.ServerAddress) int {
@@ -1573,16 +1611,111 @@ func (t *ErasureCodingTask) repeatDeletesOfShards() (err error) {
 			// The read-only mark that allows the deletes rewrites the .vif that shards
 			// on the same disk share, and the fenced teardown keeps shards without
 			// their generation.
-			if err := t.removeOwnShards(replica); err != nil {
+			if err := remove(replica); err != nil {
 				return fmt.Errorf("remove the EC shards on %s: %w", replica, err)
 			}
-			maps.DeleteFunc(unmounted, func(node string, _ []string) bool { return replica.Equals(pb.ServerAddress(node)) })
+			maps.DeleteFunc(unmounted, func(node pb.ServerAddress, _ []uint32) bool { return replica.Equals(node) })
 		}
-		if err := t.repeatDeletesInReplica(replica, deleted); err != nil {
-			return fmt.Errorf("%d files deleted during the encode may be back: %w", len(deleted), err)
+		for appendedByNs, ids := range deleted {
+			if err := t.repeatDeletesInReplica(replica, ids, appendedByNs); err != nil {
+				return fmt.Errorf("%d files deleted during the encode may be back: %w", count, err)
+			}
 		}
 	}
-	glog.V(0).Infof("rollback: repeated %d deletes of the EC shards of volume %d on %v", len(deleted), t.volumeID, replicas)
+	glog.V(0).Infof("repeated %d deletes of the EC shards of volume %d on %v", count, t.volumeID, replicas)
+	return nil
+}
+
+// takeLeftoverShards unmounts the shards that checkSafeToClear found, which a killed
+// worker or an incomplete rollback left, and repeats their journaled deletes in the
+// source replicas: clearing the shards removes the only record of them. The caller
+// mounts what is in unmounted again if it does not clear it. Each step makes sure
+// that no other job mounted shards since, as those may replace the source.
+func (t *ErasureCodingTask) takeLeftoverShards(ctx context.Context, nodes []string, lookupErr error, found map[string]erasure_coding.ServerShardInventory, unmounted unmountedShards) error {
+	expected := maps.Clone(found)
+	for node, inventory := range found {
+		if inventory.Bits.Count() == 0 {
+			continue
+		}
+		if err := t.checkShardsUnchanged(ctx, nodes, lookupErr, expected); err != nil {
+			return err
+		}
+		if err := t.checkReplicasPresent(ctx); err != nil {
+			return err
+		}
+		var shardIds []uint32
+		for id := range inventory.Bits.All() {
+			shardIds = append(shardIds, uint32(id))
+		}
+		if err := t.unmountShards(ctx, pb.ServerAddress(node), shardIds, 0, unmounted); err != nil {
+			return err
+		}
+		delete(expected, node)
+	}
+	if len(unmounted) == 0 {
+		return nil
+	}
+	if err := t.checkShardsUnchanged(ctx, nodes, lookupErr, nil); err != nil {
+		return err
+	}
+	if err := t.checkReplicasPresent(ctx); err != nil {
+		return err
+	}
+
+	// Each encode has its own time up to which the shards have the needles.
+	deleted := make(map[int64]map[storagetypes.NeedleId]struct{})
+	for holder := range unmounted {
+		ids, err := ec.ReadJournaledDeletes(t.grpcDialOption, []pb.ServerAddress{holder}, t.collection, needle.VolumeId(t.volumeID))
+		if err != nil {
+			return err
+		}
+		if len(ids) == 0 {
+			continue
+		}
+		run := found[string(holder)].EncodeTsNs
+		if run == 0 {
+			// A file uploaded again since under the same id must not be deleted.
+			glog.Warningf("up to %d files of volume %d whose delete was recorded on %s may be back: the encode of its EC shards is not known", len(ids), t.volumeID, holder)
+			continue
+		}
+		if deleted[run] == nil {
+			deleted[run] = ids
+		} else {
+			maps.Copy(deleted[run], ids)
+		}
+	}
+	if len(deleted) == 0 {
+		return nil
+	}
+	return t.repeatDeletesInReplicas(deleted, unmounted, func(replica pb.ServerAddress) error {
+		// Another job can have replaced the source by now with shards of a later encode.
+		for node, inventory := range found {
+			if inventory.EncodeTsNs != 0 && replica.Equals(pb.ServerAddress(node)) {
+				return t.removeShards(replica, inventory.EncodeTsNs+1)
+			}
+		}
+		if err := t.checkShardsUnchanged(ctx, nodes, lookupErr, nil); err != nil {
+			return err
+		}
+		if err := t.checkReplicasPresent(ctx); err != nil {
+			return err
+		}
+		return t.removeShards(replica, 0)
+	})
+}
+
+// checkShardsUnchanged returns an error if a node does not serve the shards expected
+// of it, which are none if it is not in expected.
+func (t *ErasureCodingTask) checkShardsUnchanged(ctx context.Context, nodes []string, lookupErr error, expected map[string]erasure_coding.ServerShardInventory) error {
+	current, err := t.checkSafeToClear(ctx, nodes, lookupErr)
+	if err != nil {
+		return err
+	}
+	for node, now := range current {
+		if was := expected[node]; now.Bits != was.Bits || now.EncodeTsNs != was.EncodeTsNs {
+			return fmt.Errorf("EC shards of volume %d on %s changed during the clean-up; refusing to clear them", t.volumeID, node)
+		}
+	}
 	return nil
 }
 
@@ -1620,17 +1753,17 @@ func (t *ErasureCodingTask) askEcShards(ctx context.Context, nodes []string) map
 	return answers
 }
 
-// removeOwnShards deletes this attempt's shards on a server.
-func (t *ErasureCodingTask) removeOwnShards(server pb.ServerAddress) error {
+func (t *ErasureCodingTask) removeShards(server pb.ServerAddress, fenceTsNs int64) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	return erasure_coding.UnmountAndDeleteEcShards(ctx, t.grpcDialOption, server, t.collection, t.volumeID,
-		fullShardIdRange(t.dataShards, t.parityShards), t.rollbackGeneration()+1)
+		fullShardIdRange(t.dataShards, t.parityShards), fenceTsNs)
 }
 
-// repeatDeletesInReplica deletes needles in a source replica. It refuses while the
-// server serves EC shards, which would take the deletes instead.
-func (t *ErasureCodingTask) repeatDeletesInReplica(replica pb.ServerAddress, deleted map[storagetypes.NeedleId]struct{}) error {
+// repeatDeletesInReplica deletes needles in a source replica, except those appended
+// after appendedByNs. It refuses while the server serves EC shards, which would take
+// the deletes instead.
+func (t *ErasureCodingTask) repeatDeletesInReplica(replica pb.ServerAddress, deleted map[storagetypes.NeedleId]struct{}, appendedByNs int64) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	serving, generation, err := t.servedEcShards(ctx, string(replica))
@@ -1640,8 +1773,7 @@ func (t *ErasureCodingTask) repeatDeletesInReplica(replica pb.ServerAddress, del
 	if serving {
 		return fmt.Errorf("%s serves EC shards of volume %d from encode %d", replica, t.volumeID, generation)
 	}
-	// The admin can issue the generation before the last upload.
-	return ec.RepeatDeletesInVolume(t.grpcDialOption, replica, needle.VolumeId(t.volumeID), deleted, uint64(max(t.rollbackGeneration(), t.readonlySinceNs)))
+	return ec.RepeatDeletesInVolume(t.grpcDialOption, replica, needle.VolumeId(t.volumeID), deleted, uint64(appendedByNs))
 }
 
 // rollbackGeneration is the generation this attempt's shards carry, or 0 if
@@ -1711,7 +1843,7 @@ func (t *ErasureCodingTask) hasNoEcShards(err error) bool {
 // does not say which shards it has, because it does not answer, cannot read their
 // index, or has those of several encodes and reports the ratio of only one.
 //
-// It returns what each node serves, for the caller to see what changed since.
+// It returns what each node serves, for the caller to see what changes after that.
 func (t *ErasureCodingTask) checkSafeToClear(ctx context.Context, nodes []string, lookupErr error) (map[string]erasure_coding.ServerShardInventory, error) {
 	union, perServer := erasure_coding.VerifyShardsAcrossServers(ctx, t.volumeID, nodes, t.grpcDialOption)
 	gap := lookupErr
@@ -1826,20 +1958,29 @@ func (t *ErasureCodingTask) ecShardNodes(ctx context.Context) (touched []string,
 
 // cleanupEcShards tears down this volume's EC shards on every node
 // cleanupStaleEcShards describes and returns those nodes. fenceTsNs 0 selects
-// the blanket teardown; a non-zero value removes only shards whose generation
+// the blanket teardown, after the deletes that the shards took are repeated in
+// the source replicas; a non-zero value removes only shards whose generation
 // is strictly older than fenceTsNs (see erasure_coding.UnmountAndDeleteEcShards),
 // and only on nodes that serve no shards. Either way it stops
 // once a source replica is gone: the shards may be the only copy then.
-func (t *ErasureCodingTask) cleanupEcShards(ctx context.Context, fenceTsNs int64) ([]string, error) {
+func (t *ErasureCodingTask) cleanupEcShards(ctx context.Context, fenceTsNs int64) (touched []string, err error) {
 	touched, lookupErr := t.ecShardNodes(ctx)
 	var cleanupErrors []string
 	if lookupErr != nil {
 		cleanupErrors = append(cleanupErrors, lookupErr.Error())
 	}
-	var checked map[string]erasure_coding.ServerShardInventory
+	unmounted := make(unmountedShards)
+	defer func() {
+		if err != nil {
+			err = t.mountAgain(unmounted, err)
+		}
+	}()
 	if fenceTsNs == 0 {
-		var err error
-		if checked, err = t.checkSafeToClear(ctx, touched, lookupErr); err != nil {
+		found, err := t.checkSafeToClear(ctx, touched, lookupErr)
+		if err != nil {
+			return touched, err
+		}
+		if err := t.takeLeftoverShards(ctx, touched, lookupErr, found, unmounted); err != nil {
 			return touched, err
 		}
 	}
@@ -1866,14 +2007,8 @@ func (t *ErasureCodingTask) cleanupEcShards(ctx context.Context, fenceTsNs int64
 				cleanupErrors = append(cleanupErrors, fmt.Sprintf("%s: keeping the EC shards, as the deletes that they took are not repeated", node))
 				continue
 			}
-		} else {
-			current, err := t.checkSafeToClear(ctx, touched, lookupErr)
-			if err != nil {
-				return touched, err
-			}
-			if was, now := checked[node], current[node]; now.Bits != was.Bits || now.EncodeTsNs != was.EncodeTsNs {
-				return touched, fmt.Errorf("EC shards of volume %d on %s changed during the clean-up; refusing to clear them", t.volumeID, node)
-			}
+		} else if err := t.checkShardsUnchanged(ctx, touched, lookupErr, nil); err != nil {
+			return touched, err
 		}
 		if err := t.checkReplicasPresent(ctx); err != nil {
 			return touched, err
@@ -1894,7 +2029,9 @@ func (t *ErasureCodingTask) cleanupEcShards(ctx context.Context, fenceTsNs int64
 				"destination": node,
 				"error":       err.Error(),
 			}).Error("Failed to clear stale EC shards on destination")
+			continue
 		}
+		delete(unmounted, pb.ServerAddress(node))
 	}
 
 	if len(cleanupErrors) > 0 {
