@@ -99,6 +99,10 @@ func DoEcDecode(env *Env, topoInfo *master_pb.TopologyInfo, collection string, v
 		// Special case: if the EC index has no live entries, decoding is a no-op.
 		// Just purge EC shards and return success without generating/mounting an empty volume.
 		if isEcDecodeEmptyVolumeErr(err) {
+			// The target's index may have lost the live ones.
+			if _, err := collectEcDeletes(env.GrpcDialOption, slices.Collect(maps.Keys(nodeToEcShardsInfo)), collection, vid); err != nil {
+				return fmt.Errorf("volume %d: no live entries on %s, but its ec shards are kept: %w", vid, targetNodeLocation, err)
+			}
 			if err := unmountAndDeleteEcShards(env.GrpcDialOption, collection, nodeToEcShardsInfo, vid); err != nil {
 				return err
 			}
@@ -288,22 +292,40 @@ func repeatJournaledDeletes(grpcDialOption grpc.DialOption, target pb.ServerAddr
 		}
 		unmounted = append(unmounted, location)
 	}
+	deleted, err := collectEcDeletes(grpcDialOption, unmounted, collection, vid)
+	if err != nil {
+		return unmounted, err
+	}
+	return unmounted, deleteJournaledNeedles(grpcDialOption, target, vid, deleted, 0)
+}
+
+// collectEcDeletes returns the needles deleted in the journals and indexes of the
+// holders. The indexes are copies of one, and deletes are marked in place, so one
+// of another size is cut off or of another encode. An empty one is a stub.
+func collectEcDeletes(grpcDialOption grpc.DialOption, holders []pb.ServerAddress, collection string, vid needle.VolumeId) (map[types.NeedleId]struct{}, error) {
 	deleted := make(map[types.NeedleId]struct{})
-	for _, location := range unmounted {
+	var indexHolder pb.ServerAddress
+	var indexSize int64
+	for _, location := range holders {
 		ids, err := readEcDeletionJournal(grpcDialOption, location, collection, vid)
 		if err != nil {
-			return unmounted, fmt.Errorf("read the deletes journaled on %s: %w", location, err)
+			return nil, fmt.Errorf("read the deletes journaled on %s: %w", location, err)
 		}
 		maps.Copy(deleted, ids)
-		marked, err := readEcIndexDeletes(grpcDialOption, location, collection, vid)
+		marked, size, err := readEcIndexDeletes(grpcDialOption, location, collection, vid)
 		if err != nil {
-			return unmounted, fmt.Errorf("read the deletes in the index on %s: %w", location, err)
+			return nil, fmt.Errorf("read the deletes in the index on %s: %w", location, err)
+		}
+		if indexSize == 0 {
+			indexHolder, indexSize = location, size
+		} else if size != 0 && size != indexSize {
+			return nil, fmt.Errorf("the .ecx has %d bytes on %s and %d on %s: one is cut off or of another encode", indexSize, indexHolder, size, location)
 		}
 		for _, id := range marked {
 			deleted[id] = struct{}{}
 		}
 	}
-	return unmounted, deleteJournaledNeedles(grpcDialOption, target, vid, deleted, 0)
+	return deleted, nil
 }
 
 // ecCopyIdleTimeout ends a read of an ec file that no longer makes progress, so
@@ -322,23 +344,24 @@ func readEcDeletionJournal(grpcDialOption grpc.DialOption, holder pb.ServerAddre
 }
 
 // readEcIndexDeletes returns the needles marked deleted in the .ecx of an ec shard
-// holder. A rebuild there moves them from the .ecj, so read that one first.
-func readEcIndexDeletes(grpcDialOption grpc.DialOption, holder pb.ServerAddress, collection string, vid needle.VolumeId) ([]types.NeedleId, error) {
+// holder, and its size. A rebuild there moves them from the .ecj, so read that one first.
+func readEcIndexDeletes(grpcDialOption grpc.DialOption, holder pb.ServerAddress, collection string, vid needle.VolumeId) (deleted []types.NeedleId, size int64, err error) {
 	// The server may have been built with the other offset size.
 	indexes := []*ecxDeletes{{rowSize: types.NeedleIdSize + 4 + types.SizeSize}, {rowSize: types.NeedleIdSize + 5 + types.SizeSize}}
 	if err := copyEcFile(grpcDialOption, holder, collection, vid, ".ecx", math.MaxInt64, func(content []byte) {
+		size += int64(len(content))
 		for _, index := range indexes {
 			index.write(content)
 		}
 	}); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	for _, index := range indexes {
 		if len(index.rows) == 0 && !index.unsorted {
-			return index.deleted, nil
+			return index.deleted, size, nil
 		}
 	}
-	return nil, errors.New("the .ecx is not a sorted index")
+	return nil, 0, errors.New("the .ecx is not a sorted index")
 }
 
 // ecxDeletes collects the deleted needles of an .ecx. Read with a wrong row size,
