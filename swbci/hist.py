@@ -1,0 +1,22 @@
+H='core/storage/wal_held_v3.go'; W='core/storage/wal_io_v3.go'; R='core/storage/walstore_recovery.go'; S='core/storage/walstore.go'; B='core/storage/base_install_v3.go'
+M=[
+('a mark outlives the bytes of its record',H,'	for n < len(h.marks) && !h.whole(h.marks[n].at) {','	for n < 0 {'),
+('a record is whole when it has lost a page',H,'h.written <= at+h.size }','h.written <= at+h.size+4096 }'),
+('a record after a gap continues the run',H,'	if first != h.next {\n		h.marks = h.marks[:0]\n	}\n',''),
+('the marks are far apart',H,'>= h.size/1024 {','>= h.size/2 {'),
+('S does not ask whether the run reaches the head',H,'if w.held.next != next || len(w.held.marks) == 0 {','if len(w.held.marks) == 0 {'),
+('a scan starts at the mark before the right one',H,'return w.held.marks[i].lsn > lsn })','return w.held.marks[i].lsn >= lsn })'),
+('a BASE leaves the entries below it',B,'	v.w.cutHeldV3(baseLSN + 1)\n',''),
+('the zeros behind a record are not counted',W,'w.held.overwrite(start + size + rest)','w.held.overwrite(start + size)'),
+('the bytes of an append are not counted',W,'	w.held.overwrite(start + size + rest)\n','	_ = rest\n'),
+('an open forgets what the log retains',W,'			w.held.add(rec.Entry.LSN, last, rec.Entry.LogicalStart)\n',''),
+('an open counts no bytes',W,'	w.held.written = r.End\n',''),
+('an open keeps the run of before',W,'	w.held.cut(r.Frontier + 1)\n',''),
+('a batch counts for one entry',W,'w.held.add(e.LSN, w.highestLSN, start)','w.held.add(e.LSN, e.LSN, start)'),
+('what was written over is delivered',R,'			if !w.heldWholeV3(at) {','			if false {'),
+('an LSN 0 is served',R,'if next < max(held, 1) {','if next < held {'),
+('a scan is read in one part',R,'full = end-at >= catchUpReadV3','full = false && end-at >= catchUpReadV3'),
+('an entry that is missing is passed over',R,'			missing = e.LSN\n			return false\n','			next = e.LSN\n'),
+('a chain that stops short is a success',R,'	case next < headLSN && !full:','	case next < 0:'),
+('AdvanceWALTail does not count',S,'	return max(s.walTail, s.v3.w.heldFromV3(s.nextLSN))','	return s.v3.w.heldFromV3(s.nextLSN)'),
+]
