@@ -93,6 +93,8 @@ type Target struct {
 	logger   Logger
 	closed   chan struct{}
 
+	refusals frontend.Refusals // on a volume that writes through
+
 	normal atomic.Int64 // Normal sessions past login, live now
 	ports  initiatorPorts
 }
@@ -249,6 +251,7 @@ func (t *Target) handleConn(conn net.Conn) {
 	// sessions.
 	sess := newSession(conn, t.cfg.Provider, t.cfg.ProbeProvider, t.cfg.VolumeID, t.cfg.Handler,
 		t.cfg.Negotiation, t.cfg.DataOutTimeout, t, t, t.logger)
+	sess.refusals = &t.refusals
 	sess.normalLive = &t.normal
 	sess.ports, sess.end = &t.ports, end
 	if err := sess.serve(ctx); err != nil && !errors.Is(err, net.ErrClosed) {

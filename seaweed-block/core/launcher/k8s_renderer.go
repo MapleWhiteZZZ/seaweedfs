@@ -15,6 +15,9 @@ import (
 
 const stateMountPath = "/var/lib/sw-block"
 
+// DefaultNamespace has the Deployments of a launcher without a namespace.
+const DefaultNamespace = "kube-system"
+
 type K8sRenderConfig struct {
 	Namespace                     string
 	Image                         string
@@ -53,7 +56,7 @@ type RenderedManifest struct {
 
 func RenderBlockVolumeDeployments(plan lifecycle.BlockVolumeWorkloadPlan, cfg K8sRenderConfig) ([]RenderedManifest, error) {
 	if cfg.Namespace == "" {
-		cfg.Namespace = "kube-system"
+		cfg.Namespace = DefaultNamespace
 	}
 	if cfg.Image == "" {
 		cfg.Image = "sw-block:local"
@@ -454,11 +457,8 @@ func blockVolumeInitContainers(plan lifecycle.BlockVolumeWorkloadPlan, replica l
 }
 
 func durableRoot(plan lifecycle.BlockVolumeWorkloadPlan, replica lifecycle.BlockVolumeReplicaWorkload, cfg K8sRenderConfig) string {
-	if plan.LayoutID != "" {
-		id, _ := layout.ParseVolumeID(plan.LayoutID) // blockVolumeArgs validates before rendering.
-		return path.Join(cfg.DurableRootBase, replica.ReplicaID, layout.VolumeDir(plan.VolumeID, id))
-	}
-	return path.Join(cfg.DurableRootBase, plan.VolumeID, replica.ReplicaID)
+	dir, _ := stateDir(cfg.DurableRootBase, plan.VolumeID, plan.LayoutID, replica.ReplicaID) // blockVolumeArgs validates before rendering.
+	return dir
 }
 
 func blockVolumeEnv(cfg K8sRenderConfig) []envVar {

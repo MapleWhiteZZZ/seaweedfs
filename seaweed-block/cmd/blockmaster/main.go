@@ -3,6 +3,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -54,6 +55,7 @@ type flags struct {
 	launcherWALRecoveryTestDisableFlusher bool
 	launcherStateHostPath                 string
 	launcherReplicationAck                string
+	iscsiPortalListen                     string
 	launcherISCSIPortBase                 int
 	launcherNVMePortBase                  int
 	launcherNVMeMaxH2CDataLength          uint
@@ -130,6 +132,7 @@ func parseFlags(args []string) (flags, error) {
 	fs.BoolVar(&f.launcherWALRecoveryTestDisableFlusher, "launcher-durable-wal-recovery-test-disable-flusher", false, "test-only G15d render opt-in for blockvolume --durable-wal-recovery-test-disable-flusher; default false")
 	fs.StringVar(&f.launcherStateHostPath, "launcher-state-hostpath", "", "optional hostPath base mounted at the blockvolume durable root; empty keeps generated blockvolume state on throwaway emptyDir")
 	fs.StringVar(&f.launcherReplicationAck, "launcher-replication-ack", "best-effort", "G15d rendered blockvolume replication ACK profile: best-effort, sync-quorum, or sync-all")
+	fs.StringVar(&f.iscsiPortalListen, "iscsi-portal-listen", "", "one iSCSI address for every volume, for example 0.0.0.0:3259 (generated targets take 3260 and up): it answers each login with the address of the volume's current primary, so an initiator keeps this address through a failover; it asks for no secret, the volume's own target does; empty = off")
 	fs.IntVar(&f.launcherISCSIPortBase, "launcher-iscsi-port-base", 3260, "G15d iSCSI port base for generated blockvolume workloads")
 	fs.IntVar(&f.launcherNVMePortBase, "launcher-nvme-port-base", 4420, "G15d NVMe/TCP port base for generated blockvolume workloads")
 	fs.UintVar(&f.launcherNVMeMaxH2CDataLength, "launcher-nvme-max-h2c-data-length", 0, "G15d NVMe/TCP MaxH2CDataLength passed to generated blockvolume workloads. 0 preserves target default")
@@ -299,6 +302,7 @@ func run(f flags) int {
 	cfg := master.Config{
 		FailStopLifecycleWrites:          true,
 		EphemeralLauncherState:           (f.launcherManifestDir != "" || f.launcherKubernetesApply) && f.launcherStateHostPath == "",
+		LauncherRunsReplicas:             f.launcherKubernetesApply && f.launcherLoop > 0,
 		AuthorityStoreDir:                f.authorityStore,
 		LifecycleStoreDir:                f.lifecycleStore,
 		Listen:                           f.listen,
@@ -426,6 +430,16 @@ func run(f flags) int {
 			_ = h.Close(context.Background())
 			return 1
 		}
+	}
+
+	if f.iscsiPortalListen != "" {
+		portal, err := serveISCSIPortal(h, f.iscsiPortalListen)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "blockmaster: --iscsi-portal-listen:", err)
+			_ = h.Close(context.Background())
+			return 1
+		}
+		defer portal.Close()
 	}
 
 	if f.printReadyLine {
@@ -667,11 +681,18 @@ func runLifecycleLauncherTick(h *master.Host, f flags) error {
 		if err != nil {
 			return err
 		}
+		left := map[string][]string{} // the replicas of deleted volumes that have a Deployment
 		namespaces, renderedByNamespace := renderedManifestsByNamespace(rendered, f.launcherNamespace)
 		for _, namespace := range namespaces {
 			desired, existing, err := launcherWork(h, client, namespace, renderedByNamespace[namespace])
 			if err != nil {
 				return err
+			}
+			for i, d := range existing {
+				if volume := d.Labels[launcher.LabelVolume]; slices.Contains(result.DeletedVolumes, volume) {
+					existing[i].VolumeDeleted = true
+					left[volume] = append(left[volume], d.Labels[launcher.LabelReplica])
+				}
 			}
 			reconcileResult, err := launcher.ReconcileBlockVolumeDeployments(context.Background(), launcher.ReconcileDeploymentsInput{
 				Namespace: namespace,
@@ -679,12 +700,22 @@ func runLifecycleLauncherTick(h *master.Host, f flags) error {
 				Existing:  existing,
 				Missing:   missing,
 				Client:    client,
+				BeforeDelete: func(ctx context.Context, d launcher.DeploymentIdentity) (bool, error) {
+					rec, ok := h.Lifecycle().Volumes.GetVolume(d.Labels[launcher.LabelVolume])
+					if !d.VolumeDeleted || !ok {
+						return false, nil // nobody has asked to delete that data
+					}
+					return client.RemoveState(ctx, d, rec.Spec.LayoutID, f.launcherImage)
+				},
 			})
 			if err != nil {
 				failed = append(failed, err)
 			}
 			launcherSays("namespace "+namespace, fmt.Sprintf("blockmaster: launcher kubernetes reconcile namespace=%s applied=%d deleted=%d skipped=%d", namespace, reconcileResult.Applied, reconcileResult.Deleted, reconcileResult.Skipped),
 				reconcileResult.Applied+reconcileResult.Deleted > 0)
+		}
+		if len(result.DeletedVolumes) > 0 {
+			failed = append(failed, h.SettleVolumeDeletes(context.Background(), result.DeletedVolumes, left))
 		}
 	}
 	for _, volumeID := range slices.Sorted(maps.Keys(missing)) {
@@ -707,7 +738,7 @@ func renderedManifestsByNamespace(rendered []launcher.RenderedManifest, fallback
 		seen[namespace] = true
 		out = append(out, namespace)
 	}
-	add(fallback)
+	add(cmp.Or(fallback, launcher.DefaultNamespace)) // also when nothing is rendered: what is there is stale
 	for _, manifest := range rendered {
 		identity, err := launcher.DecodeRenderedDeploymentIdentity(manifest)
 		if err != nil {

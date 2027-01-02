@@ -140,11 +140,7 @@ type flags struct {
 	// tests and sw-block mini's one-user trial; refused under systemd).
 	volumeLockDirTestOnly string
 
-	// WAL retention window past checkpoint LSN. Zero = strict
-	// checkpoint-driven recycle. Non-zero = walstore relaxes the
-	// recovery-scan recycle gate to fromLSN > checkpointLSN -
-	// walRetentionLSNs, giving a slow replica room to catch up while
-	// it lags within the window. Substrate semantics differ: see
+	// WAL retention window below the checkpoint LSN: see
 	// ProviderConfig.WALRetentionLSNs godoc.
 	walRetentionLSNs uint64
 
@@ -171,6 +167,7 @@ type flags struct {
 	// default. sync-quorum / sync-all opt into foreground write ACK
 	// gating through the durable WriteObserver seam.
 	replicationAck string
+	writeThrough   bool
 	version        bool
 
 	// memoryLimitFallback says why the default soft memory limit is in
@@ -344,11 +341,11 @@ func parseFlagsWithOutput(args []string, readFile func(string) ([]byte, error), 
 	fs.BoolVar(&f.spaceBack, "space-back", false, "let the guest give back the space of deleted files (fstrim): over NVMe/TCP the volume takes discards of whole 4 MiB chunks, and zeros take no room on the local disk; default false; requires --durable-impl=walstore-chunk")
 	fs.BoolVar(&f.durableWALRecoveryTestDisableFlusher, "durable-wal-recovery-test-disable-flusher", false, "test-only: stop walstore's automatic WAL checkpoint flusher so recovery gates can prove WAL replay; default false; requires --durable-root and --durable-impl=walstore")
 	fs.Uint64Var(&f.walRetentionLSNs, "wal-retention-lsns", 0,
-		"WAL retention window past checkpoint LSN (walstore only). "+
-			"Zero (default) preserves strict checkpoint-driven recycle. "+
-			"Non-zero relaxes the recovery-scan recycle gate so a replica lagging "+
-			"within the configured envelope still has a catch-up scan path; once a "+
-			"replica falls past this window the engine escalates to rebuild. "+
+		"WAL retention window below the checkpoint LSN (walstore only): the checkpoint "+
+			"leaves this many entries in the log, so that a primary that restarted can "+
+			"still catch up a replica that lacks them; a replica that lacks older ones "+
+			"is rebuilt. Zero (default) keeps none for a restart. A running primary "+
+			"serves all that its log still holds. "+
 			"Recommended starting value for sustained-write "+
 			"workloads on walstore: 10000 LSNs (sized to expected replica lag).")
 	fs.DurationVar(&f.degradedProbeInterval, "degraded-probe-interval", 5*time.Second,
@@ -371,6 +368,13 @@ func parseFlagsWithOutput(args []string, readFile func(string) ([]byte, error), 
 	fs.StringVar(&f.replicationAck, "replication-ack", "best-effort",
 		"replication acknowledgement profile: \"best-effort\" (default), \"sync-quorum\", or \"sync-all\". "+
 			"sync-* modes fail foreground writes when required replica acknowledgement is unavailable.")
+	fs.BoolVar(&f.writeThrough, "write-through", false,
+		"complete a write only once it is on the disks of the replicas that --replication-ack needs, as after a Flush. "+
+			"Use it if a host has to go on with the volume when the primary's machine fails: no write that it saw complete is missing at the next primary. "+
+			"The price: a write without a Flush waits for those disks too. "+
+			"An NVMe/TCP or iSCSI host sees a disk without a volatile write cache. Give it to every replica of the volume. "+
+			"A replica that is not the primary, or whose writes do not complete, ends the connection of such a host and takes none: the host keeps the guest's I/O, connects again and finds the new primary. "+
+			"Requires --durable-root and --replication-ack sync-quorum or sync-all")
 	fs.BoolVar(&f.version, "version", false, "print build provenance and exit")
 	fs.StringVar(&f.volumeLockDirTestOnly, volumeLockDirTestOnlyFlag, "", "")
 	fs.SetOutput(output)
@@ -476,6 +480,9 @@ func parseFlagsWithOutput(args []string, readFile func(string) ([]byte, error), 
 	}
 	if f.durableImpl == "walstore-chunk" && !f.workspaceLease && f.namedVolume == "" { // a named volume has no lease
 		return f, fmt.Errorf("--workspace-lease is required for walstore-chunk: without a master lease two writers can acknowledge I/O and an old holder can lose acknowledged writes after a forced move; restart with --workspace-lease")
+	}
+	if f.writeThrough && (f.durableRoot == "" || f.replicationAck == "best-effort") {
+		return f, errors.New("--write-through requires --durable-root and --replication-ack sync-quorum or sync-all: best-effort completes a write that no other replica has")
 	}
 	if f.durableWALMultiBlockRecords {
 		if f.durableRoot == "" {
@@ -911,6 +918,7 @@ func runVolume(f flags, exits *processExit) int {
 		var dp *durable.DurableProvider
 		cfg := durable.ProviderConfig{
 			WALHold:                       f.walHold,
+			WriteThrough:                  f.writeThrough,
 			RecoveryProgress:              h.ReportRecoveryProgress,
 			AuthorityWait:                 h.ReportAuthorityWait,
 			Impl:                          durable.ImplName(f.durableImpl),
@@ -1562,6 +1570,7 @@ func runVolume(f flags, exits *processExit) int {
 				_ = h.Close()
 				return exits.failure("iscsi_start_failed", err)
 			}
+			h.SetGuestSource("iscsi", iscsiTarget.NormalSessions)
 			if status != nil {
 				status.SetGuestSource("iscsi", iscsiTarget.NormalSessions)
 			}
@@ -1700,13 +1709,16 @@ func runVolume(f flags, exits *processExit) int {
 				})
 				h.SetFrontendTargets(frontendTargets)
 			}
+			if source, ok := nvmeTarget.(interface{ ConnectedHosts() int }); ok {
+				h.SetGuestSource("nvme", source.ConnectedHosts)
+				if status != nil {
+					status.SetGuestSource("nvme", source.ConnectedHosts)
+				}
+			}
 			if status != nil {
 				status.SetFrontendCapabilities(nvmeFrontendCapabilities(f.nvmeListen, f.nvmeTransport, true))
 				if source, ok := nvmeTarget.(interface{ Stats() nvme.Stats }); ok {
 					status.SetNVMeStatusSource(source)
-				}
-				if source, ok := nvmeTarget.(interface{ ConnectedHosts() int }); ok {
-					status.SetGuestSource("nvme", source.ConnectedHosts)
 				}
 			}
 		}

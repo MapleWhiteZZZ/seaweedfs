@@ -139,6 +139,8 @@ var ErrDetachOutcomeUnknown = errors.New("durable: detach outcome unknown; I/O s
 // ProviderConfig configures a DurableProvider.
 type ProviderConfig struct {
 	WALHold frontend.WALHoldConfig
+	// WriteThrough answers a write only once it is as durable as after a Sync.
+	WriteThrough bool
 	// RecoveryProgress observes completed local-create and local-open work
 	// before RecoverVolume.
 	RecoveryProgress func(storage.RecoveryPhase, uint64)
@@ -189,16 +191,12 @@ type ProviderConfig struct {
 	// ends it now. It is read on the wait's poll and must not block.
 	ChunkMasterWait func(start time.Time) (deadline time.Time, final bool)
 
-	// WALRetentionLSNs is the operator-tunable retention window past
-	// the substrate's checkpoint LSN (G6 §1.A α). Zero = pre-G6
-	// strict checkpoint-driven recycle. Non-zero relaxes the recycle
-	// gate so a slow replica still has a recovery scan path while
-	// it lags within the configured envelope.
-	//
-	// Substrate semantics:
-	//   - ImplWALStore (append-only): WAL retention is purely the
-	//     scan-time gate; non-zero value relaxes the gate to
-	//     fromLSN > checkpointLSN - WALRetentionLSNs.
+	// WALRetentionLSNs is the operator-tunable retention window below
+	// the store's checkpoint LSN (G6 §1.A α): the checkpoint does not
+	// release the last WALRetentionLSNs entries, so a store that is
+	// opened again can still serve them to a replica that lacks them.
+	// Zero releases all. An open store also serves what it released,
+	// until the writer comes round to it (INV-WAL-V3-HELD-LOG-001).
 	//
 	// Pinned by: INV-G6-RETENTION-POLICY-OPERATOR-VISIBLE.
 	WALRetentionLSNs uint64
@@ -1329,7 +1327,7 @@ func (p *DurableProvider) wrap(volumeID, path string, impl ImplName, s storage.L
 		EndpointVersion: proj.EndpointVersion,
 	}
 	b := NewStorageBackend(s, p.view, id)
-	b.walHold = p.cfg.WALHold
+	b.walHold, b.writeThrough = p.cfg.WALHold, p.cfg.WriteThrough
 	if ws, ok := s.(*storage.WALStore); ok && p.spaceBack(impl) {
 		b.discardUnit = uint32(ws.ChunkBlocks()) * uint32(ws.BlockSize())
 	}

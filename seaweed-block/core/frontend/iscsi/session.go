@@ -99,6 +99,9 @@ type Session struct {
 	// Session lifetime.
 	closed atomic.Bool
 
+	// refusals is the target's: how the writes and flushes of the volume end.
+	refusals *frontend.Refusals
+
 	// normalLive counts the target's live Normal sessions (nil: not
 	// counted, as in tests that build a session alone).
 	normalLive *atomic.Int64
@@ -139,6 +142,7 @@ func newSession(conn net.Conn, provider frontend.Provider, probeProvider ProbeBa
 		provider:       provider,
 		probeProvider:  probeProvider,
 		volumeID:       volumeID,
+		refusals:       new(frontend.Refusals),
 		hcfg:           hcfg,
 	}
 }
@@ -181,6 +185,9 @@ func (s *Session) openBackendForNormalSession(ctx context.Context) error {
 		}
 		backend = probeBackend
 	}
+	if err := s.refusals.Take(ctx, backend); err != nil {
+		return fmt.Errorf("the writes of the volume do not complete now: %w", err)
+	}
 	s.backend = backend
 	hcfg := s.hcfg
 	hcfg.Backend = backend
@@ -205,6 +212,9 @@ func (s *Session) tryProbeBackend(ctx context.Context, openErr error) (frontend.
 		if s.logger != nil {
 			s.logger.Printf("iscsi: ProbeBackend(%s): %v", s.volumeID, err)
 		}
+		return nil, false
+	}
+	if frontend.WritesThrough(backend) {
 		return nil, false
 	}
 	if s.logger != nil {
@@ -429,11 +439,25 @@ func (s *Session) handleSCSICmd(ctx context.Context, req *PDU) error {
 	}
 
 	result := s.handler.HandleCommand(ctx, cdb, dataOut)
+	if frontend.WritesThrough(s.backend) && (result.notServed() || s.refusedTooLong(cdb[0], result)) {
+		return fmt.Errorf("this replica does not serve the volume (SCSI command 0x%02x) %s", cdb[0], result.Reason) // see WritesThrough
+	}
 
 	if len(result.Data) > 0 {
 		return s.sendDataInWithStatus(req, result)
 	}
 	return s.sendSCSIResponse(req, result)
+}
+
+// refusedTooLong reports whether result, the answer to command op, is one
+// refusal for now too many (frontend.Refusals).
+func (s *Session) refusedTooLong(op uint8, result SCSIResult) bool {
+	switch op {
+	case ScsiWrite10, ScsiWrite16, ScsiSyncCache10, ScsiSyncCache16:
+		ok := result.Status == StatusGood
+		return (ok || result.refused) && s.refusals.Note(!ok)
+	}
+	return false
 }
 
 // cdbExpectedWriteBytes computes the data-transfer size in bytes
