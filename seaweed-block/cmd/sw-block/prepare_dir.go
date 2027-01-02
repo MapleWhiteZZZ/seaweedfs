@@ -33,13 +33,8 @@ func runPrepareDir(args []string, stderr io.Writer) int {
 	if fs.NArg() != 0 {
 		return invalid("unexpected args %s", strings.Join(fs.Args(), " "))
 	}
-	for _, p := range []string{*base, *path} {
-		if !filepath.IsAbs(p) || filepath.Clean(p) != p || p == "/" {
-			return invalid("%q is not a full, plain path below /", p)
-		}
-	}
-	if *path != *base && !strings.HasPrefix(*path, *base+"/") {
-		return invalid("%q is not below %q", *path, *base)
+	if err := plainBelow(*base, *path); err != nil {
+		return invalid("%v", err)
 	}
 	u, g, _ := strings.Cut(*owner, ":")
 	uid, errU := strconv.ParseUint(u, 10, 31)
@@ -61,4 +56,17 @@ func runPrepareDir(args []string, stderr io.Writer) int {
 		return 1
 	}
 	return ops.VolumeStatusExitOK
+}
+
+// plainBelow refuses a path that is not base or below it, both written out.
+func plainBelow(base, path string) error {
+	for _, p := range []string{base, path} {
+		if !filepath.IsAbs(p) || filepath.Clean(p) != p || p == "/" {
+			return fmt.Errorf("%q is not a full, plain path below /", p)
+		}
+	}
+	if path != base && !strings.HasPrefix(path, base+"/") {
+		return fmt.Errorf("%q is not below %q", path, base)
+	}
+	return nil
 }

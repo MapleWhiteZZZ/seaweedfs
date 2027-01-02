@@ -138,6 +138,11 @@ type Session struct {
 	// pendingCapsules included.
 	outstanding atomic.Int32
 
+	// refusals is the target's: how the writes and flushes of the volume end.
+	// notActive follows the path itself, for a host that sends nothing.
+	refusals  *frontend.Refusals
+	notActive frontend.Refusals
+
 	closed atomic.Bool
 }
 
@@ -154,6 +159,7 @@ func newSession(conn net.Conn, h *IOHandler, target *Target, expectedSubNQN stri
 		target:         target,
 		expectedSubNQN: expectedSubNQN,
 		logger:         lg,
+		refusals:       new(frontend.Refusals),
 	}
 }
 
@@ -553,7 +559,7 @@ func (s *Session) dispatchIO(ctx context.Context, req *Request) {
 		// T3b wire: dispatch to IOHandler.Handle which calls
 		// Backend.Sync(ctx) — error propagates to CapsuleResp
 		// status instead of silent Success.
-		res := s.handler.Handle(ctx, IOCommand{
+		res := s.mutate(ctx, IOCommand{
 			Opcode: req.capsule.OpCode,
 			NSID:   req.capsule.NSID,
 		})
@@ -678,6 +684,10 @@ func (s *Session) writeResponse(resp *response) error {
 }
 
 func (s *Session) enqueueResponse(resp *response) {
+	if statusCodeType(resp.resp.Status) == SCTPathRelated && s.handler.writeThrough() {
+		s.closeNotServed()
+		return
+	}
 	select {
 	case s.respCh <- resp:
 	case <-s.done:
@@ -718,7 +728,7 @@ func (s *Session) handleWrite(ctx context.Context, req *Request) {
 	s.recordWriteCommand()
 	s.recordWriteDispatchWait(time.Since(req.dispatchReadyAt))
 	handlerStart := time.Now()
-	res := s.handler.Handle(ctx, IOCommand{
+	res := s.mutate(ctx, IOCommand{
 		Opcode: req.capsule.OpCode,
 		NSID:   req.capsule.NSID,
 		SLBA:   req.capsule.Lba(),
@@ -728,7 +738,7 @@ func (s *Session) handleWrite(ctx context.Context, req *Request) {
 	})
 	s.recordWriteHandler(time.Since(handlerStart))
 	if res.AsError() != nil {
-		if s.logger != nil && res.SCT == SCTGeneric && res.SC == SCNamespaceNotReady &&
+		if s.logger != nil && res.retryable &&
 			(s.target == nil || s.target.allowWriteFailureLog(time.Now())) {
 			s.logger.Printf("nvme: Write failed qid=%d nsid=%d lba=%d blocks=%d sct=%#x sc=%#x elapsed=%s reason=%q", s.qid, req.capsule.NSID, req.capsule.Lba(), req.capsule.LbaLength(), res.SCT, res.SC, time.Since(arrival), res.Reason)
 		}
@@ -749,12 +759,24 @@ func (s *Session) handleDiscard(ctx context.Context, req *Request) {
 	if req.capsule.D11&deallocate != 0 {
 		cmd.Data = req.payload
 	}
-	if res := s.handler.Handle(ctx, cmd); res.AsError() != nil {
+	if res := s.mutate(ctx, cmd); res.AsError() != nil {
 		req.resp.Status = s.completionStatus(res)
 	} else {
 		s.ctrl.noteWrite()
 	}
 	s.enqueueResponse(&response{resp: req.resp})
+}
+
+// mutate runs a write, a discard or a flush. On a volume that writes through, a
+// refusal for now becomes one of this replica when there were only refusals for
+// too long: the host then has to connect again (enqueueResponse).
+func (s *Session) mutate(ctx context.Context, cmd IOCommand) IOResult {
+	res := s.handler.Handle(ctx, cmd)
+	ok := res.AsError() == nil
+	if (ok || res.refused) && s.handler.writeThrough() && s.refusals.Note(!ok) {
+		res.SCT, res.SC = SCTPathRelated, SCPathAsymAccessInaccessible
+	}
+	return res
 }
 
 // ---------- Fabric ----------
@@ -916,7 +938,13 @@ func (s *Session) notEntered(c *connect, refused uint16, reason string) (status 
 		}
 	}
 	if refused == 0 {
-		return invalidConnectData(connectDataCNTLID)
+		status, result = invalidConnectData(connectDataCNTLID)
+		if s.handler.writeThrough() {
+			// The primary changed since the host connected its admin queue. With Do
+			// Not Retry a Linux host gives the volume up for good.
+			status = MakeStatusField(SCTCommandSpecific, SCConnectInvalidParameters, false)
+		}
+		return status, result
 	}
 	return refused, 0
 }
@@ -1024,4 +1052,14 @@ func (s *Session) close() {
 	if s.closed.CompareAndSwap(false, true) {
 		_ = s.conn.Close()
 	}
+}
+
+// closeNotServed ends the connection to a host of a volume that writes through:
+// this replica is not the volume's primary (any more). See
+// frontend.WritesThrough.
+func (s *Session) closeNotServed() {
+	if s.logger != nil && !s.closed.Load() {
+		s.logger.Printf("nvme: qid=%d: this replica does not serve the volume; closing the connection", s.qid)
+	}
+	s.close()
 }

@@ -177,6 +177,9 @@ type ReplicationVolume struct {
 	probeLoop   *ProbeLoop
 	probeCfg    ProbeLoopConfig // remembered for SetProbeCooldownConfig push-down on UpdateReplicaSet
 	probeCfgSet bool            // true after ConfigureProbeLoop succeeds
+	// behind are the peers that answered the seed barrier when they were
+	// added last and are not in sync, until ProbeBehind takes them.
+	behind []*ReplicaPeer
 
 	// Peer-lifecycle hook. Optional pair of callbacks invoked from
 	// UpdateReplicaSet on peer add / remove (including the
@@ -1148,6 +1151,7 @@ func (v *ReplicationVolume) seedNewPeerLiveCursorsLocked(peers []*ReplicaPeer) [
 	if len(peers) == 0 {
 		return nil
 	}
+	v.behind = nil
 	frontier, err := v.store.Sync()
 	if err != nil {
 		log.Printf("replication: volume %s live cursor seed skipped: local sync failed: %v",
@@ -1183,6 +1187,7 @@ func (v *ReplicationVolume) seedNewPeerLiveCursorsLocked(peers []*ReplicaPeer) [
 					ack.LastDataEpoch, ack.AchievedLSN, shared))
 				log.Printf("replication: volume %s live cursor seed rejected peer=%s: divergent (epoch %d, end %d) shared to %d",
 					v.volumeID, peer.Target().ReplicaID, ack.LastDataEpoch, ack.AchievedLSN, shared)
+				v.behind = append(v.behind, peer)
 				continue
 			}
 		}
@@ -1191,6 +1196,7 @@ func (v *ReplicationVolume) seedNewPeerLiveCursorsLocked(peers []*ReplicaPeer) [
 				ack.AchievedLSN, frontier))
 			log.Printf("replication: volume %s live cursor seed rejected peer=%s achieved=%d required=%d",
 				v.volumeID, peer.Target().ReplicaID, ack.AchievedLSN, frontier)
+			v.behind = append(v.behind, peer)
 			continue
 		}
 		if ack.AchievedLSN > frontier {
@@ -1201,6 +1207,7 @@ func (v *ReplicationVolume) seedNewPeerLiveCursorsLocked(peers []*ReplicaPeer) [
 				ack.AchievedLSN, frontier))
 			log.Printf("replication: volume %s live cursor seed rejected peer=%s: divergent tail achieved=%d above frontier=%d",
 				v.volumeID, peer.Target().ReplicaID, ack.AchievedLSN, frontier)
+			v.behind = append(v.behind, peer)
 			continue
 		}
 		peer.SeedLiveShipCursor(frontier, "assignment frontier barrier")
@@ -2051,6 +2058,23 @@ func (v *ReplicationVolume) StartProbeLoop() error {
 		return fmt.Errorf("replication: StartProbeLoop: volume %s probe loop not configured", v.volumeID)
 	}
 	return loop.Start()
+}
+
+// ProbeBehind has the probe loop look now, not at its next interval, at the
+// new peers that answered the seed barrier and are behind or diverged. Until
+// they are back the volume can lack the replicas to acknowledge a write. A
+// peer that did not answer is left to the interval: a probe that fails now
+// would only put the next one off.
+//
+// Called by: the host, once the volume is primary.
+func (v *ReplicationVolume) ProbeBehind() {
+	v.mu.Lock()
+	loop, behind := v.probeLoop, v.behind
+	v.behind = nil
+	v.mu.Unlock()
+	if loop != nil && len(behind) > 0 {
+		loop.ProbeNow(behind)
+	}
 }
 
 // ConfigurePeerLifecycleHook registers callbacks invoked from

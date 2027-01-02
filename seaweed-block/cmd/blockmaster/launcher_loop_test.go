@@ -264,9 +264,10 @@ func TestG15d_BlockmasterLauncherTickRendersNVMeManifestFromLifecycleProtocol(t 
 
 func TestG15e_BlockmasterLauncherTickRemovesManifestAfterVolumeDelete(t *testing.T) {
 	h, err := master.New(master.Config{
-		AuthorityStoreDir: t.TempDir(),
-		LifecycleStoreDir: t.TempDir(),
-		Listen:            "127.0.0.1:0",
+		AuthorityStoreDir:    t.TempDir(),
+		LifecycleStoreDir:    t.TempDir(),
+		Listen:               "127.0.0.1:0",
+		LauncherRunsReplicas: true,
 	})
 	if err != nil {
 		t.Fatalf("master.New: %v", err)
@@ -363,6 +364,7 @@ func TestG15e_BlockmasterLauncherTickRemovesManifestAfterVolumeDelete(t *testing
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("manifest still exists after delete or stat err=%v", err)
 	}
+	launcherEndsADeletedVolume(t, h, f)
 }
 
 func TestLifecycleLauncherKubernetesApplyTracksRenderedNamespaces(t *testing.T) {
@@ -404,5 +406,9 @@ metadata:
 	defaultRendered := byNamespace["default"]
 	if len(defaultRendered) != 1 || defaultRendered[0].Name != "sw-blockvolume-pvc-a-r1" {
 		t.Fatalf("default rendered=%+v", defaultRendered)
+	}
+	// The Deployments of the last volume are stale when it is deleted.
+	if namespaces, _ := renderedManifestsByNamespace(nil, ""); !reflect.DeepEqual(namespaces, []string{launcher.DefaultNamespace}) {
+		t.Fatalf("without a volume and a flag: namespaces=%v, want %s", namespaces, launcher.DefaultNamespace)
 	}
 }
