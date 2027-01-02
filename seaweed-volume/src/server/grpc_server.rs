@@ -2869,6 +2869,7 @@ impl VolumeServer for VolumeGrpcService {
         let vid = VolumeId(req.volume_id);
 
         let file_name: String;
+        let mut deleted = EcxDeletes::new();
 
         if !req.is_ec_volume {
             // Sync volume to disk before copying (matching Go's v.SyncToDisk())
@@ -2930,20 +2931,31 @@ impl VolumeServer for VolumeGrpcService {
             }
 
             // EC volume: search disk locations for the file
-            let store = self.state.store.read().unwrap();
-            require_one_local_encode_run(&store, &req.collection, vid)?;
-            let mut found_path = None;
-            for loc in &store.locations {
-                let path = format!("{}/{}", loc.directory, ec_base);
-                if std::path::Path::new(&path).exists() {
-                    found_path = Some(path);
+            let (mut found_path, indexes) = {
+                let store = self.state.store.read().unwrap();
+                require_one_local_encode_run(&store, &req.collection, vid)?;
+                let mut found_path = None;
+                let mut indexes: Vec<EcxSource> = Vec::new();
+                for loc in &store.locations {
+                    let ecv = loc.find_ec_volume(vid);
+                    for dir in [&loc.directory, &loc.idx_directory] {
+                        let path = format!("{}/{}", dir, ec_base);
+                        if std::path::Path::new(&path).exists() {
+                            found_path = Some(path.clone());
+                        }
+                        if req.ext == ".ecx" {
+                            add_ecx_source(&mut indexes, path, ecv);
+                        }
+                    }
                 }
-                let idx_path = format!("{}/{}", loc.idx_directory, ec_base);
-                if std::path::Path::new(&idx_path).exists() {
-                    found_path = Some(idx_path);
-                }
+                (found_path, indexes)
+            };
+            if let Some((path, others)) = ecx_to_copy(vid, indexes).await.map_err(|e| {
+                Status::internal(format!("read the indexes of ec volume {}: {}", vid, e))
+            })? {
+                found_path = Some(path);
+                deleted = others;
             }
-            drop(store);
 
             match found_path {
                 Some(p) => file_name = p,
@@ -3009,9 +3021,17 @@ impl VolumeServer for VolumeGrpcService {
             let mut first = true;
 
             while bytes_to_read > 0 {
-                let chunk_size = std::cmp::min(bytes_to_read, buffer_size) as usize;
-                let mut buf = vec![0u8; chunk_size];
-                match reader.read(&mut buf) {
+                let read;
+                let mut buf;
+                if deleted.is_empty() {
+                    let chunk_size = std::cmp::min(bytes_to_read, buffer_size) as usize;
+                    buf = vec![0u8; chunk_size];
+                    read = reader.read(&mut buf);
+                } else {
+                    buf = Vec::new();
+                    read = read_ecx_rows(&mut reader, &mut buf, buffer_size, &deleted);
+                }
+                match read {
                     Ok(0) => break, // EOF
                     Ok(n) => {
                         cache.done(read_offset, n as u64);
@@ -8418,6 +8438,116 @@ fn track_ec_copy_created(created: &mut Vec<crate::server::store_ec::RemoveIncomp
     }
 }
 
+/// Needles that are marked as deleted in some .ecx files. At another offset it
+/// is not the needle that was deleted.
+type EcxDeletes = std::collections::HashSet<(NeedleId, Offset)>;
+
+fn read_ecx_deletes(path: &str, deleted: &mut EcxDeletes) -> std::io::Result<()> {
+    let mut file = std::fs::File::open(path)?;
+    crate::storage::idx::walk_index_file(&mut file, 0, |key, offset, size| {
+        if size.is_deleted() {
+            deleted.insert((key, offset));
+        }
+        Ok(())
+    })
+}
+
+/// A path that may have an .ecx of the volume to copy.
+#[derive(Default)]
+struct EcxSource {
+    path: String,
+    /// A disk that lists the path has the volume mounted.
+    mounted: bool,
+    /// The index of a mounted volume, so it does exist.
+    in_use: bool,
+    /// The volume is quarantined on all the disks that `mounted` is about.
+    quarantined: bool,
+}
+
+/// With a shared index directory, a path is that of several disks: one of them
+/// that works is enough to expect that the index can be read.
+fn add_ecx_source(
+    indexes: &mut Vec<EcxSource>,
+    path: String,
+    ecv: Option<&crate::storage::erasure_coding::ec_volume::EcVolume>,
+) {
+    let known = indexes.iter().position(|index| index.path == path);
+    let at = known.unwrap_or_else(|| {
+        indexes.push(EcxSource {
+            path,
+            ..Default::default()
+        });
+        indexes.len() - 1
+    });
+    let index = &mut indexes[at];
+    if let Some(ecv) = ecv {
+        let failed = ecv.get_io_error_state().2;
+        index.quarantined = failed && (index.quarantined || !index.mounted);
+        index.in_use |= ecv.ecx_file_name() == index.path;
+        index.mounted = true;
+    }
+}
+
+/// Picks the .ecx to send, and returns the deletes that the other disks have in
+/// theirs: a rebuild moves those of a journal into the index beside it only.
+async fn ecx_to_copy(
+    vid: VolumeId,
+    mut indexes: Vec<EcxSource>,
+) -> std::io::Result<Option<(String, EcxDeletes)>> {
+    tokio::task::spawn_blocking(move || {
+        indexes.retain(|index| match std::fs::metadata(&index.path) {
+            // A failed copy can leave an empty one.
+            Ok(metadata) => metadata.len() > 0,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) if index.in_use && !index.quarantined => true,
+            // A failed disk must not stop the copies of volumes it may not have.
+            Err(e) => {
+                let path = &index.path;
+                tracing::warn!(volume_id = vid.0, "copy the index without {path}: {e}");
+                false
+            }
+        });
+        indexes.sort_by_key(|index| !index.quarantined);
+        let Some(last) = indexes.pop() else {
+            return Ok(None);
+        };
+        let mut deleted = EcxDeletes::new();
+        for index in indexes {
+            let path = index.path;
+            match read_ecx_deletes(&path, &mut deleted) {
+                Err(e) if index.quarantined => tracing::warn!(
+                    volume_id = vid.0,
+                    "skip the deletes of quarantined {path}: {e}"
+                ),
+                read => read?,
+            }
+        }
+        Ok(Some((last.path, deleted)))
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
+/// Reads whole rows of an .ecx, up to `limit` bytes, with more needles marked as
+/// deleted.
+fn read_ecx_rows(
+    reader: &mut impl std::io::Read,
+    buf: &mut Vec<u8>,
+    limit: u64,
+    deleted: &EcxDeletes,
+) -> std::io::Result<usize> {
+    use std::io::Read;
+    let limit = limit - limit % NEEDLE_MAP_ENTRY_SIZE as u64;
+    let n = reader.take(limit).read_to_end(buf)?;
+    for row in buf.chunks_exact_mut(NEEDLE_MAP_ENTRY_SIZE) {
+        let (key, offset, size) = idx_entry_from_bytes(row);
+        if !size.is_deleted() && deleted.contains(&(key, offset)) {
+            TOMBSTONE_FILE_SIZE.to_bytes(&mut row[NEEDLE_ID_SIZE + OFFSET_SIZE..]);
+        }
+    }
+    Ok(n)
+}
+
 /// Marks the needles in a staged index that the mounted indexes of this server
 /// have as deleted. A rebuild moves the deletes of a journal into the index
 /// beside it, so the source may not have them.
@@ -8433,17 +8563,9 @@ async fn keep_ecx_deletes(
     tokio::task::spawn_blocking(move || {
         use crate::storage::idx::walk_index_file;
         use std::io::{Seek, SeekFrom, Write};
-        let mut deleted = std::collections::HashSet::new();
+        let mut deleted = EcxDeletes::new();
         for (path, quarantined) in indexes {
-            let read = std::fs::File::open(&path).and_then(|mut file| {
-                walk_index_file(&mut file, 0, |key, offset, size| {
-                    if size.is_deleted() {
-                        deleted.insert((key, offset));
-                    }
-                    Ok(())
-                })
-            });
-            match read {
+            match read_ecx_deletes(&path, &mut deleted) {
                 // A failed disk must not keep the others from taking shards.
                 Err(e) if quarantined => tracing::warn!(
                     volume_id = vid.0,
@@ -8463,7 +8585,6 @@ async fn keep_ecx_deletes(
         let mut entry = 0u64;
         let mut positions = Vec::new();
         walk_index_file(&mut file, 0, |key, offset, size| {
-            // At another offset it is not the needle that was deleted.
             if !size.is_deleted() && deleted.contains(&(key, offset)) {
                 positions.push(entry * NEEDLE_MAP_ENTRY_SIZE as u64);
             }
@@ -22536,6 +22657,196 @@ mod tests {
             std::fs::remove_file(format!("{dir}/1.ecj")).unwrap();
         }
         assert_eq!(copy(i64::MAX as u64).await, (Vec::new(), false));
+    }
+
+    #[tokio::test]
+    async fn test_copy_file_returns_the_index_deletes_of_all_disks() {
+        let (service, _tmp, dirs) = make_service_with_an_ec_index_on_two_disks();
+        let paths = dirs.map(|dir| format!("{dir}/1.ecx"));
+        let original = std::fs::read(&paths[0]).unwrap();
+        let index = |deleted: &[usize]| {
+            let mut content = original.clone();
+            for id in deleted {
+                let size = id * NEEDLE_MAP_ENTRY_SIZE - SIZE_SIZE;
+                TOMBSTONE_FILE_SIZE.to_bytes(&mut content[size..size + SIZE_SIZE]);
+            }
+            content
+        };
+        let copy = async |stop_offset: u64| {
+            let mut stream = service
+                .copy_file(Request::new(volume_server_pb::CopyFileRequest {
+                    volume_id: 1,
+                    ext: ".ecx".to_string(),
+                    compaction_revision: u32::MAX,
+                    stop_offset,
+                    is_ec_volume: true,
+                    ..Default::default()
+                }))
+                .await?
+                .into_inner();
+            let mut content = Vec::new();
+            while let Some(response) = stream.next().await {
+                content.extend(response?.file_content);
+            }
+            Ok::<_, Status>(content)
+        };
+        let all = i64::MAX as u64;
+        let quarantine = |disk: usize| {
+            let store = service.state.store.read().unwrap();
+            let ecv = store.locations[disk].find_ec_volume(VolumeId(1)).unwrap();
+            ecv.mark_io_quarantined();
+        };
+
+        for (first, last) in [(index(&[2]), index(&[3])), (index(&[2, 3]), index(&[]))] {
+            std::fs::write(&paths[0], first).unwrap();
+            std::fs::write(&paths[1], last).unwrap();
+            assert_eq!(copy(all).await.unwrap(), index(&[2, 3]));
+        }
+        for stop in [1, 2 * NEEDLE_MAP_ENTRY_SIZE - 1] {
+            assert_eq!(copy(stop as u64).await.unwrap(), index(&[2, 3])[..stop]);
+        }
+
+        let mut rewritten = index(&[2, 3]);
+        rewritten[NEEDLE_MAP_ENTRY_SIZE + NEEDLE_ID_SIZE] ^= 1;
+        std::fs::write(&paths[0], rewritten).unwrap();
+        assert_eq!(copy(all).await.unwrap(), index(&[3]), "2 at another offset");
+
+        std::fs::write(&paths[0], index(&[2])).unwrap();
+        std::fs::write(&paths[1], b"").unwrap();
+        assert_eq!(copy(all).await.unwrap(), index(&[2]), "the last is empty");
+
+        #[cfg(unix)]
+        for (broken, other) in [(0, 1), (1, 0)] {
+            std::fs::write(&paths[other], index(&[2])).unwrap();
+            std::fs::remove_file(&paths[broken]).unwrap();
+            // A link to itself: the lookup fails, and not with NotFound.
+            std::os::unix::fs::symlink(&paths[broken], &paths[broken]).unwrap();
+            let err = copy(all).await.unwrap_err();
+            assert_eq!(err.code(), tonic::Code::Internal, "{err}");
+            std::fs::remove_file(&paths[broken]).unwrap();
+            std::fs::write(&paths[broken], index(&[])).unwrap();
+        }
+
+        std::fs::write(&paths[0], index(&[2])).unwrap();
+        std::fs::remove_file(&paths[1]).unwrap();
+        std::fs::create_dir(&paths[1]).unwrap();
+        quarantine(1);
+        assert_eq!(copy(all).await.unwrap(), index(&[2]), "a failed disk");
+        std::fs::remove_dir(&paths[1]).unwrap();
+        std::fs::write(&paths[1], index(&[3])).unwrap();
+        assert_eq!(copy(all).await.unwrap(), index(&[2, 3]));
+
+        #[cfg(unix)]
+        {
+            let unmounted =
+                service.state.store.write().unwrap().locations[1].remove_ec_volume(VolumeId(1));
+            assert!(unmounted.is_some());
+            std::fs::remove_file(&paths[1]).unwrap();
+            std::os::unix::fs::symlink(&paths[1], &paths[1]).unwrap();
+            assert_eq!(copy(all).await.unwrap(), index(&[2]), "not mounted");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_copy_file_reads_a_shared_index_unless_all_its_disks_failed() {
+        let (service, tmp, [dir1, dir2]) = make_service_with_an_ec_index_on_two_disks();
+        let [no_volume, shared, dir3] = ["data2", "idx", "data3"].map(|name| {
+            let dir = tmp.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            dir.to_str().unwrap().to_string()
+        });
+        let original = std::fs::read(format!("{dir1}/1.ecx")).unwrap();
+        let index = |deleted: &[usize]| {
+            let mut content = original.clone();
+            for id in deleted {
+                let size = id * NEEDLE_MAP_ENTRY_SIZE - SIZE_SIZE;
+                TOMBSTONE_FILE_SIZE.to_bytes(&mut content[size..size + SIZE_SIZE]);
+            }
+            content
+        };
+        std::fs::rename(format!("{dir2}/1.ec13"), format!("{dir3}/1.ec13")).unwrap();
+        std::fs::copy(format!("{dir2}/1.vif"), format!("{dir3}/1.vif")).unwrap();
+        for dir in [&dir1, &dir2] {
+            std::fs::remove_file(format!("{dir}/1.ecx")).unwrap();
+            std::fs::remove_file(format!("{dir}/1.ecj")).unwrap();
+        }
+        for dir in [&shared, &dir3] {
+            std::fs::write(format!("{dir}/1.ecj"), b"").unwrap();
+        }
+        let shared_index = format!("{shared}/1.ecx");
+        std::fs::write(&shared_index, index(&[2])).unwrap();
+        std::fs::write(format!("{dir3}/1.ecx"), index(&[3])).unwrap();
+        let copy = async || {
+            let mut stream = service
+                .copy_file(Request::new(volume_server_pb::CopyFileRequest {
+                    volume_id: 1,
+                    ext: ".ecx".to_string(),
+                    compaction_revision: u32::MAX,
+                    stop_offset: i64::MAX as u64,
+                    is_ec_volume: true,
+                    ..Default::default()
+                }))
+                .await?
+                .into_inner();
+            let mut content = Vec::new();
+            while let Some(response) = stream.next().await {
+                content.extend(response?.file_content);
+            }
+            Ok::<_, Status>(content)
+        };
+
+        let (none, first) = ((&no_volume, &shared), (&dir1, &shared));
+        for [disk0, disk1] in [[none, first], [first, none]] {
+            let disks = [disk0, disk1, (&dir2, &shared), (&dir3, &dir3)];
+            let mut store = Store::new(NeedleMapKind::InMemory);
+            for (dir, idx_dir) in disks {
+                let free = MinFreeSpace::Percent(0.0);
+                store
+                    .add_location(dir, idx_dir, 100, DiskType::HardDrive, free, Vec::new())
+                    .unwrap();
+            }
+            for (loc, (dir, idx_dir)) in store.locations.iter().zip(disks) {
+                let index = loc.find_ec_volume(VolumeId(1)).map(|v| v.ecx_file_name());
+                let want = (dir != &no_volume).then(|| format!("{idx_dir}/1.ecx"));
+                assert_eq!(index, want);
+            }
+            *service.state.store.write().unwrap() = store;
+
+            for failed in [vec![], vec![&dir1], vec![&dir2], vec![&dir1, &dir2]] {
+                for loc in &service.state.store.read().unwrap().locations {
+                    if let Some(ecv) = loc.find_ec_volume(VolumeId(1)) {
+                        ecv.reset_io_error_state();
+                        if failed.contains(&&loc.directory) {
+                            ecv.mark_io_quarantined();
+                        }
+                    }
+                }
+                assert_eq!(copy().await.unwrap(), index(&[2, 3]), "{failed:?}");
+
+                std::fs::remove_file(&shared_index).unwrap();
+                std::fs::create_dir(&shared_index).unwrap();
+                let unreadable = copy().await;
+                std::fs::remove_dir(&shared_index).unwrap();
+                let mut results = vec![unreadable];
+                #[cfg(unix)]
+                {
+                    // A link to itself: the lookup fails, and not with NotFound.
+                    std::os::unix::fs::symlink(&shared_index, &shared_index).unwrap();
+                    results.push(copy().await);
+                    std::fs::remove_file(&shared_index).unwrap();
+                }
+                // On Windows a directory has no length, so it passes for an empty index.
+                for result in results {
+                    if failed.len() < 2 && cfg!(unix) {
+                        let err = result.expect_err(&format!("{failed:?}"));
+                        assert_eq!(err.code(), tonic::Code::Internal, "{err}");
+                    } else {
+                        assert_eq!(result.unwrap(), index(&[3]));
+                    }
+                }
+                std::fs::write(&shared_index, index(&[2])).unwrap();
+            }
+        }
     }
 
     #[tokio::test]

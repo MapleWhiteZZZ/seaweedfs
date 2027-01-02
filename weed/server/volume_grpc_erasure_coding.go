@@ -824,15 +824,39 @@ func (vs *VolumeServer) stageEcCopyFile(client volume_server_pb.VolumeServerClie
 	return staging, nil
 }
 
+type ecxNeedle struct {
+	key    types.NeedleId
+	offset types.Offset
+}
+
+// ecxDeletes has the needles that are marked as deleted in some .ecx files.
+type ecxDeletes map[ecxNeedle]struct{}
+
+func (d ecxDeletes) readFrom(ecxPath string) error {
+	ecxFile, err := os.Open(ecxPath)
+	if err != nil {
+		return err
+	}
+	defer ecxFile.Close()
+	return idx.WalkIndexFile(ecxFile, 0, func(key types.NeedleId, offset types.Offset, size types.Size) error {
+		if size.IsDeleted() {
+			d[ecxNeedle{key, offset}] = struct{}{}
+		}
+		return nil
+	})
+}
+
+// has is false at another offset: that is not the needle that was deleted.
+func (d ecxDeletes) has(key types.NeedleId, offset types.Offset) bool {
+	_, found := d[ecxNeedle{key, offset}]
+	return found
+}
+
 // keepEcxDeletes marks the needles in a staged index that the mounted indexes of
 // this server have as deleted. A rebuild moves the deletes of a journal into the
 // index beside it, so the source may not have them.
 func (vs *VolumeServer) keepEcxDeletes(vid needle.VolumeId, staged string) error {
-	type deletedNeedle struct {
-		key    types.NeedleId
-		offset types.Offset
-	}
-	deleted := make(map[deletedNeedle]struct{})
+	deleted := make(ecxDeletes)
 	visited := make(map[string]struct{})
 	for _, location := range vs.store.Locations {
 		ev, mounted := location.FindEcVolume(vid)
@@ -843,17 +867,7 @@ func (vs *VolumeServer) keepEcxDeletes(vid needle.VolumeId, staged string) error
 		if _, found := visited[ecxPath]; found {
 			continue
 		}
-		ecxFile, err := os.Open(ecxPath)
-		if err == nil {
-			err = idx.WalkIndexFile(ecxFile, 0, func(key types.NeedleId, offset types.Offset, size types.Size) error {
-				if size.IsDeleted() {
-					deleted[deletedNeedle{key, offset}] = struct{}{}
-				}
-				return nil
-			})
-			ecxFile.Close()
-		}
-		if err != nil {
+		if err := deleted.readFrom(ecxPath); err != nil {
 			// A failed disk must not keep the others from taking shards.
 			if _, _, quarantined := ev.GetIoErrorState(); quarantined {
 				glog.Warningf("ec volume %d: skip the deletes of quarantined %s: %v", vid, ecxPath, err)
@@ -876,8 +890,7 @@ func (vs *VolumeServer) keepEcxDeletes(vid needle.VolumeId, staged string) error
 	if err := idx.WalkIndexFile(stagedFile, 0, func(key types.NeedleId, offset types.Offset, size types.Size) error {
 		position := entry
 		entry += types.NeedleMapEntrySize
-		// At another offset it is not the needle that was deleted.
-		if _, found := deleted[deletedNeedle{key, offset}]; !found || size.IsDeleted() {
+		if size.IsDeleted() || !deleted.has(key, offset) {
 			return nil
 		}
 		return erasure_coding.MarkNeedleDeleted(stagedFile, position)

@@ -1318,6 +1318,7 @@ func (vs *VolumeServer) CopyFile(req *volume_server_pb.CopyFileRequest, stream v
 	}
 
 	var fileName string
+	var deleted ecxDeletes
 	if !req.IsEcVolume {
 		v := vs.store.GetVolume(needle.VolumeId(req.VolumeId))
 		if v == nil {
@@ -1360,6 +1361,15 @@ func (vs *VolumeServer) CopyFile(req *volume_server_pb.CopyFileRequest, stream v
 			}
 			return fmt.Errorf("CopyFile not found ec volume id %d", req.VolumeId)
 		}
+		if req.Ext == ".ecx" {
+			ecxPath, others, err := vs.ecxToCopy(needle.VolumeId(req.VolumeId), baseFileName)
+			if err != nil {
+				return err
+			}
+			if ecxPath != "" {
+				fileName, deleted = ecxPath, others
+			}
+		}
 	}
 
 	bytesToRead := int64(req.StopOffset)
@@ -1387,9 +1397,13 @@ func (vs *VolumeServer) CopyFile(req *volume_server_pb.CopyFileRequest, stream v
 	defer cacheDropper.Close()
 	var readOffset int64
 	buffer := make([]byte, BufferSizeLimit)
+	var reader io.Reader = file
+	if len(deleted) > 0 {
+		reader = &ecxReader{file, deleted}
+	}
 
 	for bytesToRead > 0 {
-		bytesread, err := file.Read(buffer)
+		bytesread, err := reader.Read(buffer)
 		cacheDropper.Done(readOffset, int64(bytesread))
 		readOffset += int64(bytesread)
 
@@ -1434,6 +1448,82 @@ func (vs *VolumeServer) CopyFile(req *volume_server_pb.CopyFileRequest, stream v
 	}
 
 	return nil
+}
+
+// ecxToCopy picks the .ecx to send, and returns the deletes that the other disks
+// have in theirs: a rebuild moves those of a journal into the index beside it only.
+// Without an index that has entries on a working disk, ecxPath is empty.
+func (vs *VolumeServer) ecxToCopy(vid needle.VolumeId, baseFileName string) (ecxPath string, deleted ecxDeletes, err error) {
+	var paths []string
+	// With a shared index directory, a path is that of several disks: one of them
+	// that works is enough to expect that the index can be read.
+	allFailed := make(map[string]bool)
+	for _, location := range vs.store.Locations {
+		if location.IsUnavailable() {
+			glog.Warningf("copy the index of ec volume %d without the deletes on %s, which is unavailable", vid, location.Directory)
+			continue
+		}
+		ev, mounted := location.FindEcVolume(vid)
+		for _, dir := range []string{location.Directory, location.IdxDirectory} {
+			path := util.Join(dir, baseFileName)
+			if mounted {
+				_, _, failed := ev.GetIoErrorState()
+				others, known := allFailed[path]
+				allFailed[path] = failed && (others || !known)
+			}
+			if slices.Contains(paths, path) {
+				continue
+			}
+			// A failed copy can leave an empty one.
+			if info, err := os.Stat(path); os.IsNotExist(err) || err == nil && info.Size() == 0 {
+				continue
+			}
+			paths = append(paths, path)
+		}
+	}
+	var healthy, quarantined []string
+	for _, path := range paths {
+		if allFailed[path] {
+			quarantined = append(quarantined, path)
+		} else {
+			healthy = append(healthy, path)
+		}
+	}
+	indexes := append(quarantined, healthy...)
+	if len(indexes) == 0 {
+		return "", nil, nil
+	}
+	last := len(indexes) - 1
+	deleted = make(ecxDeletes)
+	for i, path := range indexes[:last] {
+		if err := deleted.readFrom(path); err != nil {
+			if i < len(quarantined) {
+				glog.Warningf("ec volume %d: skip the deletes of quarantined %s: %v", vid, path, err)
+				continue
+			}
+			return "", nil, fmt.Errorf("read %s: %w", path, err)
+		}
+	}
+	return indexes[last], deleted, nil
+}
+
+// ecxReader reads an .ecx in whole rows, with more needles marked as deleted.
+type ecxReader struct {
+	ecxFile io.Reader
+	deleted ecxDeletes
+}
+
+func (r *ecxReader) Read(p []byte) (int, error) {
+	n, err := io.ReadFull(r.ecxFile, p[:len(p)-len(p)%types.NeedleMapEntrySize])
+	if err == io.ErrUnexpectedEOF {
+		err = nil
+	}
+	for rows := p[:n]; len(rows) >= types.NeedleMapEntrySize; rows = rows[types.NeedleMapEntrySize:] {
+		if key, offset, size := idx.IdxFileEntry(rows); !size.IsDeleted() && r.deleted.has(key, offset) {
+			types.SizeToBytes(rows[types.NeedleIdSize+types.OffsetSize:], types.TombstoneFileSize)
+		}
+	}
+	return n, err
 }
 
 // copyEcJournals sends the ids in the delete journals of all disks, each once.
