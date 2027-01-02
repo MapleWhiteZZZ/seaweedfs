@@ -117,7 +117,11 @@ func downloadToFile(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOpti
 		if err != nil {
 			return err
 		}
-		for _, partId := range strings.Split(string(content), "\n") {
+		partIds := strings.Fields(string(content))
+		if len(partIds) == 0 {
+			return fmt.Errorf("chunk list %s has no file id", fileId)
+		}
+		for _, partId := range partIds {
 			_, part, err := fetchContent(masterFn, grpcDialOption, partId)
 			if err != nil {
 				return err

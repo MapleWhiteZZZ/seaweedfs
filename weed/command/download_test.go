@@ -354,3 +354,65 @@ func TestSaveDownloadTarget(t *testing.T) {
 		requireDownloads(t, dir, nil)
 	})
 }
+
+func TestDownloadFileListSkipsBlankLines(t *testing.T) {
+	const (
+		listFid  = "41,01deadbeef"
+		part1Fid = "42,01deadbeef"
+		part2Fid = "43,01deadbeef"
+	)
+	for _, vid := range []string{"41", "42", "43"} {
+		operation.InvalidateVolumeIdLocationCache(vid)
+		t.Cleanup(func() { operation.InvalidateVolumeIdLocationCache(vid) })
+	}
+
+	volumeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch path.Base(r.URL.Path) {
+		case listFid:
+			w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": "archive.bin-list"}))
+			_, _ = w.Write([]byte(part1Fid + "\r\n\n" + part2Fid + "\n"))
+		case part1Fid:
+			_, _ = w.Write([]byte("hello "))
+		case part2Fid:
+			_, _ = w.Write([]byte("world"))
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer volumeServer.Close()
+
+	dir := t.TempDir()
+	setupDownload(t, volumeServer, dir)
+
+	err := downloadToFile(func(context.Context) pb.ServerAddress { return pb.ServerAddress(*d.master) },
+		grpc.WithTransportCredentials(insecure.NewCredentials()), listFid, dir)
+	require.NoError(t, err)
+
+	got, err := os.ReadFile(filepath.Join(dir, "archive.bin"))
+	require.NoError(t, err)
+	require.Equal(t, "hello world", string(got))
+}
+
+func TestDownloadFileListWithoutIdsKeepsTheFile(t *testing.T) {
+	const listFid = "44,01deadbeef"
+	operation.InvalidateVolumeIdLocationCache("44")
+	t.Cleanup(func() { operation.InvalidateVolumeIdLocationCache("44") })
+	volumeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Disposition", `attachment; filename="archive.bin-list"`)
+		_, _ = w.Write([]byte("\r\n\n"))
+	}))
+	defer volumeServer.Close()
+
+	dir := t.TempDir()
+	setupDownload(t, volumeServer, dir)
+	name := filepath.Join(dir, "archive.bin")
+	require.NoError(t, os.WriteFile(name, []byte("earlier download"), 0644))
+
+	err := downloadToFile(func(context.Context) pb.ServerAddress { return pb.ServerAddress(*d.master) },
+		grpc.WithTransportCredentials(insecure.NewCredentials()), listFid, dir)
+	require.ErrorContains(t, err, "has no file id")
+
+	got, err := os.ReadFile(name)
+	require.NoError(t, err)
+	require.Equal(t, "earlier download", string(got))
+}
