@@ -1,0 +1,26 @@
+image: {repository: registry.example/seaweed-block, tag: t1}
+csiImage: {repository: registry.example/seaweed-block, tag: t1}
+
+blockmaster:
+  nodeSelector: {kubernetes.io/hostname: n1}
+  iscsiPortalPort: 3259
+
+network:
+  externalISCSI: true
+  rejectLoopbackPublishTargets: true
+
+replication:
+  ackProfile: sync-quorum
+  expectedSlotsPerVolume: 3
+  writeThrough: true
+compat: {launcherReplicationAckFlag: true}
+storageClass: {create: false}
+
+chap: {enabled: true, username: zstack, secret: asecretof16ormore}
+
+csiController: {replicas: 0}
+
+blockNodes:
+  - {name: n1, serverID: n1, internalIP: 192.0.2.1, frontendIP: 192.0.2.1, poolID: pool-a, dataPort: 19101, controlPort: 19102, totalBytes: 1099511627776, freeBytes: 1099511627776}
+  - {name: n2, serverID: n2, internalIP: 192.0.2.2, frontendIP: 192.0.2.2, poolID: pool-a, dataPort: 19101, controlPort: 19102, totalBytes: 1099511627776, freeBytes: 1099511627776}
+  - {name: n3, serverID: n3, internalIP: 192.0.2.3, frontendIP: 192.0.2.3, poolID: pool-a, dataPort: 19101, controlPort: 19102, totalBytes: 1099511627776, freeBytes: 1099511627776}
