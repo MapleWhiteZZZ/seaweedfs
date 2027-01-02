@@ -61,6 +61,8 @@ type appendFiler struct {
 	afterRefused, loseCreate func()
 	// failAppends, when set, answers every append, which stores nothing
 	failAppends error
+	// renamedFrom is the name that a rename took from the file
+	renamedFrom string
 }
 
 func (s *appendFiler) entry() *filer_pb.Entry {
@@ -89,11 +91,14 @@ func (s *appendFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.Lo
 		return nil, ctx.Err()
 	}
 	entry := s.entry()
+	s.mu.Lock()
+	left := req.Name == s.renamedFrom
+	s.mu.Unlock()
 	if s.afterLookup != nil {
 		s.afterLookup()
 		s.afterLookup = nil
 	}
-	if entry == nil {
+	if entry == nil || left {
 		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
 	}
 	if s.noLogPosition {
@@ -141,7 +146,7 @@ func (s *appendFiler) AppendToEntry(ctx context.Context, req *filer_pb.AppendToE
 		s.beforeAppend = nil
 	}
 	s.lastAppend = proto.Clone(req).(*filer_pb.AppendToEntryRequest)
-	if req.MustExist && s.stored == nil {
+	if req.MustExist && (s.stored == nil || req.EntryName == s.renamedFrom) {
 		s.mu.Unlock()
 		return nil, status.Error(codes.NotFound, "no entry to append to")
 	}
@@ -1311,7 +1316,7 @@ func (s *appendFiler) renameAway(t *testing.T, wfs *WFS) <-chan struct{} {
 	moved := proto.Clone(old).(*filer_pb.Entry)
 	moved.Name = "moved"
 	s.mu.Lock()
-	s.stored = nil
+	s.stored, s.renamedFrom = nil, old.Name
 	s.mu.Unlock()
 	delivered := make(chan struct{})
 	time.AfterFunc(50*time.Millisecond, func() {
