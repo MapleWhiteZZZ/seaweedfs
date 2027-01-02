@@ -70,14 +70,15 @@ type ReconcileDeploymentAction struct {
 // Deployments that do not exist, and deletes the ones in Delete that are clearly
 // owned by the Seaweed Block launcher identity contract. One that exists and is
 // not desired stays: that is no reason to delete it. One that is there by the
-// time of the create stays as it is too. The rest of the pass is done then, and
-// the error names it: the next list has it, or its labels are not ours.
+// time of the create stays as it is too: the next list has it, or its labels are
+// not ours. One that fails does not keep it from the others; it returns the
+// errors together, and each names its Deployment.
 func ReconcileBlockVolumeDeployments(ctx context.Context, in ReconcileDeploymentsInput) (ReconcileDeploymentsResult, error) {
 	if in.Client == nil {
 		return ReconcileDeploymentsResult{}, fmt.Errorf("launcher: deployment client is required")
 	}
 	var result ReconcileDeploymentsResult
-	var exist []error
+	var failed []error
 	existingByKey := make(map[string]DeploymentIdentity, len(in.Existing))
 	for _, existing := range in.Existing {
 		existingByKey[deploymentKey(existing)] = existing
@@ -110,12 +111,12 @@ func ReconcileBlockVolumeDeployments(ctx context.Context, in ReconcileDeployment
 			})
 			continue
 		}
-		if err := in.Client.CreateDeployment(ctx, manifest); errors.Is(err, ErrDeploymentExists) {
-			result.Skipped++
-			exist = append(exist, fmt.Errorf("launcher: create %s: %w", manifest.Name, err))
+		if err := in.Client.CreateDeployment(ctx, manifest); err != nil {
+			if errors.Is(err, ErrDeploymentExists) {
+				result.Skipped++
+			}
+			failed = append(failed, fmt.Errorf("launcher: create %s: %w", manifest.Name, err))
 			continue
-		} else if err != nil {
-			return result, errors.Join(append(exist, fmt.Errorf("launcher: create %s: %w", manifest.Name, err))...)
 		}
 		result.Applied++
 		result.Actions = append(result.Actions, ReconcileDeploymentAction{
@@ -142,7 +143,8 @@ func ReconcileBlockVolumeDeployments(ctx context.Context, in ReconcileDeployment
 			result.Skipped++
 			continue
 		} else if err != nil {
-			return result, errors.Join(append(exist, fmt.Errorf("launcher: delete %s/%s: %w", existing.Namespace, existing.Name, err))...)
+			failed = append(failed, fmt.Errorf("launcher: delete %s/%s: %w", existing.Namespace, existing.Name, err))
+			continue
 		}
 		result.Deleted++
 		result.Actions = append(result.Actions, ReconcileDeploymentAction{
@@ -152,7 +154,7 @@ func ReconcileBlockVolumeDeployments(ctx context.Context, in ReconcileDeployment
 			Reason:    "stale-owned",
 		})
 	}
-	return result, errors.Join(exist...)
+	return result, errors.Join(failed...)
 }
 
 // SortLive sorts the live Deployments of namespace: those that are as planned,
@@ -164,7 +166,10 @@ func ReconcileBlockVolumeDeployments(ctx context.Context, in ReconcileDeployment
 // deleted only if this process has deleted the volume that it runs
 // (lifecycle.FileStore.WasDeleted). That the plan lacks it is no reason: the
 // records can be lost, older or incomplete.
-func SortLive(volumes *lifecycle.FileStore, namespace string, live []DeploymentIdentity, plan []RenderedManifest) (asPlanned, deletable, unexplained []DeploymentIdentity, err error) {
+//
+// held are the volumes that get no Deployment now, with the places and ports that
+// they have. Their Deployments are as planned, too.
+func SortLive(volumes *lifecycle.FileStore, namespace string, live []DeploymentIdentity, plan []RenderedManifest, held []lifecycle.BlockVolumeWorkloadPlan) (asPlanned, deletable, unexplained []DeploymentIdentity, err error) {
 	inUse := map[lifecycle.VolumeIdentity]bool{}
 	plannedID := map[string]string{}
 	for _, manifest := range plan {
@@ -179,6 +184,11 @@ func SortLive(volumes *lifecycle.FileStore, namespace string, live []DeploymentI
 		// A volume can be deleted after the plan was made: this pass may
 		// still make its Deployment, and the next one has to delete it.
 		inUse[lifecycle.VolumeIdentity{VolumeID: d.Labels[LabelVolume], LayoutID: d.LayoutID}] = true
+	}
+	for _, volume := range held {
+		for _, replica := range volume.Replicas {
+			plannedID[deploymentKey(DeploymentIdentity{Namespace: namespace, Name: workloadName(volume.VolumeID, replica.ReplicaID)})] = volume.LayoutID
+		}
 	}
 	for _, d := range live {
 		runs := lifecycle.VolumeIdentity{VolumeID: d.Labels[LabelVolume], LayoutID: d.LayoutID}
