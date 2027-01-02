@@ -63,6 +63,13 @@ func (fsw *FilerStoreWrapper) handleUpdateToHardLinks(ctx, findCtx context.Conte
 	}
 	// the name at entry's path is one of the file's names already
 	held := found && bytes.Equal(existingEntry.HardLinkId, entry.HardLinkId)
+	counted := found && len(existingEntry.HardLinkId) > 0
+	if counted {
+		if counted, err = fsw.countsName(ctx, existingEntry); err != nil {
+			return nil, nil, nil, err
+		}
+		held = held && counted
+	}
 
 	if len(entry.HardLinkId) > 0 {
 		// handle hard links
@@ -75,10 +82,37 @@ func (fsw *FilerStoreWrapper) handleUpdateToHardLinks(ctx, findCtx context.Conte
 	}
 
 	// the old hard link, dropped after the write
-	if found && len(existingEntry.HardLinkId) != 0 && !held {
+	if counted && !held {
 		return existingEntry, existingEntry.HardLinkId, names, nil
 	}
 	return existingEntry, nil, names, nil
+}
+
+// countsName tells whether row, a name as the store has it, is counted among the
+// names of its hard link. A directory is not. Older filers stored the link's id on
+// directories that hold an object: it was counted only where a file became one.
+func (fsw *FilerStoreWrapper) countsName(ctx context.Context, row *Entry) (bool, error) {
+	if len(row.HardLinkId) == 0 || !row.IsDirectory() {
+		return len(row.HardLinkId) > 0, nil
+	}
+	if !fsw.countsLinks {
+		return false, nil
+	}
+	paths, err := fsw.readLinkPaths(WithKvPath(ctx, row.FullPath), row.HardLinkId)
+	return slices.Contains(paths, string(row.FullPath)), err
+}
+
+// countsNameAt is countsName for the hard-linked name at p. A lookup shows it with
+// the file's mode, so the row is read. One that is gone was counted.
+func (fsw *FilerStoreWrapper) countsNameAt(ctx context.Context, p util.FullPath) (bool, error) {
+	row, err := fsw.getActualStore(p).FindEntry(ctx, p)
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read the hard link of %s: %w", p, err)
+	}
+	return fsw.countsName(ctx, row)
 }
 
 // writeWithHardLink saves entry's shared record, if it has one, and stores
@@ -127,6 +161,11 @@ func (fsw *FilerStoreWrapper) writeWithHardLink(ctx context.Context, entry *Entr
 		if old, replaced, names, err = fsw.handleUpdateToHardLinks(txCtx, findCtx, entry, existing, existingKnown); err != nil {
 			return err
 		}
+		if old == nil && IsUpdateOnly(txCtx) {
+			if old, err = fsw.findUpdated(findCtx, entry); err != nil {
+				return err
+			}
+		}
 		if err = fsw.putInodeRow(txCtx, entry, old); err != nil {
 			return err
 		}
@@ -142,6 +181,20 @@ func (fsw *FilerStoreWrapper) writeWithHardLink(ctx context.Context, entry *Entr
 		fsw.dropInodeRow(ctx, old)
 	}
 	return nil
+}
+
+// findUpdated returns what the store has for entry, of which an update, or a create over
+// a file, found nothing stored. One that is gone fails with ErrNotFound, also on a store
+// that cannot tell: its inode row can lead to the new name by now and has to stay, and
+// its chunks can belong to that.
+func (fsw *FilerStoreWrapper) findUpdated(ctx context.Context, entry *Entry) (*Entry, error) {
+	if !entry.IsDirectory() {
+		return nil, filer_pb.ErrNotFound
+	}
+	if !entry.Indexed {
+		return nil, nil
+	}
+	return fsw.getActualStore(entry.FullPath).FindEntry(ctx, entry.FullPath) // an update does not read a directory
 }
 
 // saveHardLink saves the shared record of entry, whose name joins the file's
@@ -307,6 +360,20 @@ func LinkRecordKey(key []byte) []byte {
 	return bytes.TrimPrefix(key, []byte("paths."))
 }
 
+// readLinkAhead reads all that is kept for a hard-linked file with one request, in the
+// transaction of ctx, which looks each of it up next. Without an answer the lookups ask for
+// themselves. It is for a store whose transactions keep what they have read.
+func (fsw *FilerStoreWrapper) readLinkAhead(ctx context.Context, hardLinkId HardLinkId) {
+	if _, ok := fsw.defaultStore.(PrefetchingStore); !ok || !fsw.countsLinks {
+		return
+	}
+	prefetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), prefetchTimeout)
+	defer cancel()
+	if _, err := fsw.defaultStore.KvBatchGet(prefetchCtx, LinkKeys(hardLinkId)); err != nil {
+		glog.V(1).InfofCtx(ctx, "read hard link %x ahead: %v", hardLinkId, err)
+	}
+}
+
 // readLinkNames reads the names counted for hardLinkId; known is false where
 // none were counted yet (a record from before the filer counted).
 func (fsw *FilerStoreWrapper) readLinkNames(ctx context.Context, hardLinkId HardLinkId) (count int32, known bool, err error) {
@@ -374,8 +441,7 @@ func (fsw *FilerStoreWrapper) writeLinkPaths(ctx context.Context, hardLinkId Har
 
 // linkedPaths returns those of paths that hold the hard link in the store. A
 // path-specific store is read with outerCtx, outside the transaction of ctx; a
-// name there counts as linked when outerCtx is in a transaction itself, which
-// may be taken for one of that store.
+// name there counts as linked when outerCtx is in a transaction itself.
 func (fsw *FilerStoreWrapper) linkedPaths(ctx, outerCtx context.Context, hardLinkId HardLinkId, paths []string) (linked []string, err error) {
 	for _, path := range paths {
 		store, findCtx := fsw.getActualStore(util.FullPath(path)), ctx
@@ -406,6 +472,13 @@ func (fsw *FilerStoreWrapper) linkedPaths(ctx, outerCtx context.Context, hardLin
 func (fsw *FilerStoreWrapper) countLink(ctx context.Context, entry *Entry, joins bool) (*linkNames, error) {
 	oldPath, moved := ctx.Value(movedLinkKey{}).(util.FullPath)
 	names := &linkNames{id: entry.HardLinkId, joined: joins && !moved, recorded: -1}
+	if joins && moved {
+		counted, err := fsw.countsNameAt(ctx, oldPath)
+		if err != nil {
+			return nil, err
+		}
+		names.joined = !counted
+	}
 	count, known, err := fsw.readLinkNames(ctx, entry.HardLinkId)
 	if err != nil {
 		return nil, err
@@ -672,13 +745,9 @@ func (fsw *FilerStoreWrapper) lockLinkRecord(ctx context.Context, hardLinkId Har
 // isolates them does not take it (lockLinkRecord), so the owner of such a
 // transaction may hold it around the whole transaction.
 func (fsw *FilerStoreWrapper) holdLinkRecord(hardLinkId HardLinkId) (release func()) {
-	var h uint32
-	for _, b := range hardLinkId {
-		h = h*31 + uint32(b)
-	}
-	lock := &fsw.linkLocks[h%uint32(len(fsw.linkLocks))]
-	lock.Lock()
-	return lock.Unlock
+	id := string(hardLinkId)
+	lock := fsw.linkLocks.AcquireLock("holdLinkRecord", id, util.ExclusiveLock)
+	return func() { fsw.linkLocks.ReleaseLock(id, lock) }
 }
 
 // commitLinkRecord runs change in a transaction of its own where the store
@@ -686,7 +755,11 @@ func (fsw *FilerStoreWrapper) holdLinkRecord(hardLinkId HardLinkId) (release fun
 // record's lock.
 func (fsw *FilerStoreWrapper) commitLinkRecord(ctx context.Context, hardLinkId HardLinkId, change func(ctx context.Context) error) error {
 	refusing, ok := fsw.defaultStore.(ConflictRefusingStore)
-	if !ok || !refusing.RefusesConflictingCommits() || ctx.Value(storeTransactionKey{}) != nil {
+	if !ok || !refusing.RefusesConflictingCommits() {
+		return change(ctx)
+	}
+	if ctx.Value(storeTransactionKey{}) != nil {
+		fsw.readLinkAhead(ctx, hardLinkId)
 		return change(ctx)
 	}
 	for attempt := 1; ; attempt++ {
@@ -694,6 +767,7 @@ func (fsw *FilerStoreWrapper) commitLinkRecord(ctx context.Context, hardLinkId H
 		if err != nil {
 			return err
 		}
+		fsw.readLinkAhead(txCtx, hardLinkId)
 		if err = change(txCtx); err != nil {
 			fsw.RollbackTransaction(txCtx)
 			return err
@@ -702,17 +776,14 @@ func (fsw *FilerStoreWrapper) commitLinkRecord(ctx context.Context, hardLinkId H
 			return nil
 		}
 		fsw.RollbackTransaction(txCtx)
-		if !errors.Is(err, ErrTransactionConflict) || attempt == linkRecordAttempts {
+		if !errors.Is(err, ErrTransactionConflict) || attempt == ConflictAttempts {
 			return err
 		}
-		glog.V(1).InfofCtx(ctx, "hard link %x: changing its record again (%d of %d): %v", hardLinkId, attempt+1, linkRecordAttempts, err)
-		time.Sleep(time.Duration(attempt) * 10 * time.Millisecond)
+		glog.V(1).InfofCtx(ctx, "hard link %x: changing its record again (%d of %d): %v", hardLinkId, attempt+1, ConflictAttempts, err)
+		fsw.contendedLinks.note(hardLinkId)
+		WaitAfterConflict(attempt)
 	}
 }
-
-// linkRecordAttempts bounds how often a change of a hard link's record runs
-// its transaction while the store refuses the commit.
-const linkRecordAttempts = 5
 
 // dropLink takes the name at p off its file's hard link once the store no
 // longer holds the name: deleted, or replaced by a write of another file.
@@ -766,6 +837,9 @@ func (fsw *FilerStoreWrapper) maybeReadHardLink(ctx context.Context, entry *Entr
 
 	glog.V(1).InfofCtx(ctx, "maybeReadHardLink %s HardLinkId %x", entry.FullPath, entry.HardLinkId)
 
+	if ctx.Value(storeTransactionKey{}) != nil { // which is there to write the name
+		fsw.readLinkAhead(ctx, key)
+	}
 	value, err := fsw.KvGet(WithKvPath(ctx, entry.FullPath), key)
 	if err != nil {
 		if errors.Is(err, ErrKvNotFound) {

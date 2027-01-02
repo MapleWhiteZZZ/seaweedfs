@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -23,6 +24,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/constants"
 )
 
 /**
@@ -153,8 +155,7 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 	// Create bypasses AcquireHandle, so attach the lock acquired above.
 	// A surviving handle may already hold one; ours is redundant then.
 	if dlmLock != nil {
-		if fileHandle.dlmLock == nil {
-			fileHandle.dlmLock = dlmLock
+		if fileHandle.giveLock(dlmLock) {
 			glog.V(1).Infof("DLM lock acquired for new file %s", entryFullPath)
 		} else {
 			dlmLock.Stop()
@@ -620,6 +621,9 @@ func (wfs *WFS) Unlink(cancel <-chan struct{}, header *fuse.InHeader, name strin
 	if err != nil {
 		unlockHandle()
 		glog.V(0).Infof("remove %s: %v", entryFullPath, err)
+		if strings.Contains(err.Error(), constants.ErrMsgOperationNotPermitted) {
+			return fuse.EPERM // it became write-once on another mount
+		}
 		return fuse.EIO
 	}
 	wfs.noteAnswer(resp)
@@ -734,6 +738,7 @@ func (wfs *WFS) createRegularFile(ctx context.Context, dirFullPath util.FullPath
 		},
 	}
 
+	inheritGroup(parentEntry, newEntry)
 	wfs.markIndexed(newEntry.Attributes)
 
 	if deferFilerCreate || wfs.option.WritebackCache {
@@ -1115,17 +1120,21 @@ func (wfs *WFS) markNameTaken(inode uint64, rename meta_cache.EntryInvalidation)
 // file that no filer has. Published at its old path, a file would be missing in the
 // renamed directory, and the filer would make one of the old name for it.
 func (wfs *WFS) followDirectories() {
-	var created []*FileHandle
+	for _, fh := range wfs.unpublishedCreates() {
+		wfs.followDirectoryOf(fh)
+	}
+}
+
+// unpublishedCreates returns the handles of the files that no filer has yet.
+func (wfs *WFS) unpublishedCreates() (created []*FileHandle) {
 	wfs.fhMap.RLock()
+	defer wfs.fhMap.RUnlock()
 	for _, fh := range wfs.fhMap.inode2fh {
 		if fh.unpublishedCreate() {
 			created = append(created, fh)
 		}
 	}
-	wfs.fhMap.RUnlock()
-	for _, fh := range created {
-		wfs.followDirectoryOf(fh)
-	}
+	return created
 }
 
 // followDirectoryOf is followDirectory for a caller without the handle's lock.
@@ -1272,10 +1281,10 @@ func (wfs *WFS) dropVacatedName(rename meta_cache.EntryInvalidation, fileInode u
 // lock the old handle's write takes. Caller holds fh's lock, so the release
 // RPC runs on its own: the metadata invalidation worker calls this too.
 func (wfs *WFS) dropNameLease(fh *FileHandle) {
-	if wfs.option.SSES3CSIWrite && fh.dlmLock != nil {
-		lease := fh.dlmLock
-		fh.dlmLock = nil
-		go lease.Stop()
+	if wfs.option.SSES3CSIWrite {
+		if lease := fh.dlmLock.Swap(nil); lease != nil {
+			go lease.Stop()
+		}
 	}
 }
 

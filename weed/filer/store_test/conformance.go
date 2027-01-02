@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"sync"
 	"testing"
 	"time"
 
@@ -83,6 +84,22 @@ func TestFilerStoreConformance(t *testing.T, store filer.FilerStore) {
 		require.NoError(t, err)
 		require.True(t, e.IsDirectory())
 		notFound(t, "/buckets/bkt1/missing")
+		require.NoError(t, store.UpdateEntry(filer.WithUpdateOnly(ctx), e), "the value that it has")
+
+		// Another filer deletes the entry between the lookup and the update.
+		for _, p := range []string{"/buckets/bkt1/a/gone.txt", "/topics/gone.txt"} {
+			insert(t, file(p, 3))
+			require.NoError(t, store.DeleteEntry(ctx, util.FullPath(p)))
+			err := store.UpdateEntry(filer.WithUpdateOnly(ctx), file(p, 4))
+			d, name := util.FullPath(p).DirAndName()
+			if names := list(t, d, "", false, 100, "gone"); errors.Is(err, filer_pb.ErrNotFound) {
+				require.Empty(t, names)
+			} else { // a store that puts a value by its key
+				require.NoError(t, err)
+				require.Equal(t, []string{name}, names)
+			}
+			require.NoError(t, store.DeleteEntry(ctx, util.FullPath(p)))
+		}
 	})
 
 	t.Run("list", func(t *testing.T) {
@@ -172,13 +189,28 @@ func TestFilerStoreConformance(t *testing.T, store filer.FilerStore) {
 
 	if scanner, ok := store.(filer.EntryScanner); ok {
 		t.Run("scan", func(t *testing.T) {
+			inOrder, _ := store.(filer.InOrderScanner)
 			scan := func(root string) map[string]bool {
-				seen := map[string]bool{}
+				var mu sync.Mutex // the store may read several directories at once
+				seen, twice, early := map[string]bool{}, []string{}, map[string]string{}
 				require.NoError(t, scanner.ScanEntries(ctx, util.FullPath(root), func(_ context.Context, e *filer.Entry) error {
-					require.False(t, seen[string(e.FullPath)], "%s seen twice", e.FullPath)
-					seen[string(e.FullPath)] = true
+					mu.Lock()
+					defer mu.Unlock()
+					path := string(e.FullPath)
+					if seen[path] {
+						twice = append(twice, path)
+					}
+					seen[path] = true
+					if child, found := early[path]; found && inOrder != nil && inOrder.ScansInOrder() {
+						return fmt.Errorf("%s came after %s", path, child)
+					}
+					dir, _ := e.FullPath.DirAndName()
+					if !seen[dir] {
+						early[dir] = path
+					}
 					return nil
 				}))
+				require.Empty(t, twice, "seen twice")
 				return seen
 			}
 			all := scan("/")

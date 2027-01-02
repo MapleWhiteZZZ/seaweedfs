@@ -15,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/version"
 )
@@ -100,6 +101,10 @@ func (fs *FilerServer) Ping(ctx context.Context, req *filer_pb.PingRequest) (res
 	resp = &filer_pb.PingResponse{
 		StartTimeNs: time.Now().UnixNano(),
 	}
+	if req.WithLogTsNs {
+		resp.LogTsNs = fs.filer.LogReachedTsNs()
+		resp.LogCompleteTsNs = fs.logCompleteTsNs()
+	}
 	// Empty target is a self-liveness probe. In compatibility mode it remains
 	// available without a bearer; require-token enforcement runs before this
 	// handler and rejects tokenless calls.
@@ -109,7 +114,7 @@ func (fs *FilerServer) Ping(ctx context.Context, req *filer_pb.PingRequest) (res
 	}
 	if req.TargetType == cluster.FilerType {
 		pingErr = pb.WithFilerClient(false, 0, pb.ServerAddress(req.Target), fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
-			pingResp, err := client.Ping(withCallerAuthContext(ctx), &filer_pb.PingRequest{})
+			pingResp, err := client.Ping(fs.withCallerAuthContext(ctx), &filer_pb.PingRequest{})
 			if pingResp != nil {
 				resp.RemoteTimeNs = pingResp.StartTimeNs
 			}
@@ -155,10 +160,14 @@ func (fs *FilerServer) GetFilerConfiguration(ctx context.Context, req *filer_pb.
 		MetricsIntervalSec: int32(fs.metricsIntervalSec),
 		Version:            version.Version(),
 		FilerGroup:         fs.option.FilerGroup,
+		MetaLogCollection:  fs.filer.MetaLogCollection(),
 		MajorVersion:       version.MAJOR_VERSION,
 		MinorVersion:       version.MINOR_VERSION,
 		Digest:             util.Digest(),
 		Capabilities:       []string{filer_pb.CapabilityLockRequiredMark, filer_pb.CapabilityAppendConditions, filer_pb.CapabilityAppendResend, filer_pb.CapabilityCreateChecksDirectory, filer_pb.CapabilityRenameNoReplace, filer_pb.CapabilityRenameByTarget, filer_pb.CapabilityRenameRunsAgain, filer_pb.CapabilityLinkEntry, filer_pb.CapabilityInodeIndex, filer_pb.CapabilityInodeIndexFromRoot, filer_pb.CapabilityInodeCondition},
+	}
+	if len(req.GetChallenge()) > 0 {
+		t.Proofs = security.ProvePeer(req.Challenge, fs.option.Host.ToGrpcAddress(), fs.filerKeys()...)
 	}
 	if ma := fs.filer.MetaAggregator; ma != nil {
 		for _, capability := range []string{filer_pb.CapabilityCreateChecksDirectory, filer_pb.CapabilityRenameNoReplace, filer_pb.CapabilityRenameRunsAgain, filer_pb.CapabilityLinkEntry, filer_pb.CapabilityInodeIndex, filer_pb.CapabilityInodeIndexFromRoot} {

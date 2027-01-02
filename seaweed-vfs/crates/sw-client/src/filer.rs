@@ -501,7 +501,7 @@ impl FilerClient {
     pub async fn get_configuration(&mut self) -> Result<FilerConfig> {
         let resp = self
             .inner
-            .get_filer_configuration(GetFilerConfigurationRequest {})
+            .get_filer_configuration(GetFilerConfigurationRequest::default())
             .await
             .context("GetFilerConfiguration RPC failed")?;
         Ok(resp.into_inner().into())
@@ -1237,6 +1237,7 @@ impl FilerClient {
             lock: Some(lock),
             locks: keepalive,
             cooling_probe: false,
+            ..Default::default()
         };
         let resp = self
             .inner

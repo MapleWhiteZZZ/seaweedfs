@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -13,11 +15,14 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -30,7 +35,8 @@ type replaceableObject struct {
 	mu       sync.Mutex
 	content  string // "" once it is deleted
 	version  int
-	noHead   bool // a HEAD is denied
+	size     int64 // optional: what a HEAD reports
+	noHead   bool  // a HEAD is denied
 	requests map[string]int
 	after    func(method string, n int) // optional: runs after the nth request with method, under mu
 }
@@ -40,6 +46,9 @@ func (o *replaceableObject) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer o.mu.Unlock()
 	if o.noHead && r.Method == http.MethodHead {
 		w.WriteHeader(http.StatusForbidden)
+	} else if o.size > 0 && r.Method == http.MethodHead {
+		w.Header().Set("ETag", fmt.Sprintf(`"v%d"`, o.version))
+		w.Header().Set("Content-Length", strconv.FormatInt(o.size, 10))
 	} else if o.content == "" {
 		w.WriteHeader(http.StatusNotFound)
 	} else {
@@ -85,6 +94,23 @@ func (v *readingVolume) FetchAndWriteNeedle(_ context.Context, req *volume_serve
 	}
 	v.chunks[req.VolumeId] = string(data)
 	return &volume_server_pb.FetchAndWriteNeedleResponse{ETag: "etag"}, nil
+}
+
+func (v *readingVolume) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	fid, err := needle.ParseFileIdFromString(strings.TrimPrefix(r.URL.Path, "/"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if r.Method == http.MethodPut {
+		data, _ := io.ReadAll(r.Body)
+		v.chunks[uint32(fid.VolumeId)] = string(data)
+		w.WriteHeader(http.StatusCreated)
+		return
+	}
+	io.WriteString(w, v.chunks[uint32(fid.VolumeId)])
 }
 
 func (v *readingVolume) content(chunks []*filer_pb.FileChunk) (content string) {
@@ -153,6 +179,17 @@ func TestCacheRemoteObjectFollowsAReplacedObject(t *testing.T) {
 			require.True(t, proto.Equal(cached, store.entries[string(entry.FullPath)].ToProtoEntry()))
 		})
 	}
+}
+
+// The entry of a remote object never expires, so what it lists may not either.
+func TestCachedRemoteObjectDoesNotExpire(t *testing.T) {
+	volume := &readingVolume{}
+	fs, _, _ := newReplacedObjectServer(t, &replaceableObject{content: "0123456789", version: 1}, volume)
+	require.NoError(t, fs.filer.FilerConf.AddLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/b", Ttl: "3m"}))
+
+	cached, err := cacheObject(fs)
+	require.NoError(t, err)
+	require.Equal(t, "0123456789", volume.content(cached.GetChunks()))
 }
 
 // Each of up to a thousand chunks of a replaced object would be refused.
@@ -235,6 +272,36 @@ func TestCacheRemoteObjectPrunesAnObjectDeletedMeanwhile(t *testing.T) {
 	require.NotContains(t, store.entries, string(entry.FullPath))
 }
 
+// The size that does not fit can be that of an object the remote no longer has.
+func TestCacheRemoteObjectOverTheFreeSpaceByAStaleSize(t *testing.T) {
+	cacheOversized := func(t *testing.T, object *replaceableObject) (*filer_pb.Entry, *readingVolume, *renameTestStore, *filer.Entry, error) {
+		volume := &readingVolume{}
+		fs, store, entry := newReplacedObjectServer(t, object, volume)
+		startRemoteCacheCluster(t, fs, volume).space.Store(&master_pb.StatisticsResponse{LogicalTotalSize: 512 << 20})
+		entry.Remote.RemoteSize, entry.FileSize = 2<<30, 2<<30
+		cached, err := cacheObject(fs)
+		return cached, volume, store, entry, err
+	}
+
+	t.Run("replaced", func(t *testing.T) {
+		cached, volume, _, _, err := cacheOversized(t, &replaceableObject{content: "new", version: 2})
+		require.NoError(t, err)
+		require.Equal(t, "new", volume.content(cached.GetChunks()))
+		require.EqualValues(t, 3, cached.RemoteEntry.RemoteSize)
+	})
+	t.Run("deleted", func(t *testing.T) {
+		_, _, store, entry, err := cacheOversized(t, &replaceableObject{})
+		require.Equal(t, codes.NotFound, status.Code(err), "err: %v", err)
+		require.NotContains(t, store.entries, string(entry.FullPath))
+	})
+	t.Run("stat denied", func(t *testing.T) {
+		_, volume, store, entry, err := cacheOversized(t, &replaceableObject{content: "new", version: 2, noHead: true})
+		require.ErrorContains(t, err, "not caching")
+		require.Zero(t, volume.fetches)
+		require.Same(t, entry, store.entries[string(entry.FullPath)])
+	})
+}
+
 func TestCacheRemoteObjectKeepsAnEntryThatIsMoreThanAViewOfTheObject(t *testing.T) {
 	for name, mutate := range map[string]func(entry *filer.Entry){
 		"locked": func(entry *filer.Entry) {
@@ -259,6 +326,21 @@ func TestCacheRemoteObjectKeepsAnEntryThatIsMoreThanAViewOfTheObject(t *testing.
 			require.True(t, proto.Equal(want, store.entries[string(entry.FullPath)].ToProtoEntry()))
 		})
 	}
+}
+
+func TestCacheRemoteObjectDoesNotFollowAVersion(t *testing.T) {
+	fs, store, entry := newReplacedObjectServer(t, &replaceableObject{content: "a version of it", version: 2}, &readingVolume{})
+	folder := newFileEntry(string(entry.FullPath)+s3_constants.VersionsFolder, 1)
+	folder.Mode |= os.ModeDir
+	store.entries[string(folder.FullPath)] = folder
+	const versionId = "6761c63812bd9b64704acf08a3ba5800"
+	version := newFileEntry(string(folder.FullPath)+"/v_"+versionId, 2)
+	version.Extended = map[string][]byte{s3_constants.ExtVersionIdKey: []byte(versionId)}
+	store.entries[string(version.FullPath)] = version
+
+	_, err := cacheObject(fs)
+	require.Equal(t, codes.NotFound, status.Code(err), "err: %v", err)
+	require.Same(t, entry, store.entries[string(entry.FullPath)])
 }
 
 func TestCacheRemoteObjectKeepsALocalWriteMadeMeanwhile(t *testing.T) {
@@ -402,4 +484,47 @@ func TestReadOfAReplacedRemoteObject(t *testing.T) {
 			require.Equal(t, http.StatusServiceUnavailable, recorder.Code, "%s: %s", header, recorder.Body.String())
 		}
 	})
+}
+
+// A copy of a file that is only on the remote used to succeed with the size of
+// the file and nothing in it.
+func TestCopyOfARemoteOnlyFileHasItsContent(t *testing.T) {
+	forget := func() {
+		for _, vid := range []string{"1", "2"} {
+			operation.InvalidateVolumeIdLocationCache(vid)
+		}
+	}
+	for name, query := range map[string]string{"copy": "", "data only": "&overwrite=true&dataOnly=true"} {
+		t.Run(name, func(t *testing.T) {
+			forget()
+			t.Cleanup(forget)
+			volume := &readingVolume{}
+			fs, store, entry := newReplacedObjectServer(t, &replaceableObject{content: "0123456789", version: 1}, volume)
+			store.entries["/copy.bin"] = newFileEntry("/copy.bin", 11)
+			if query == "" {
+				delete(store.entries, "/copy.bin")
+			}
+
+			w := httptest.NewRecorder()
+			fs.PostHandler(w, httptest.NewRequest(http.MethodPost, "/copy.bin?cp.from="+string(entry.FullPath)+query, http.NoBody), 0)
+			require.Equal(t, http.StatusNoContent, w.Code, w.Body.String())
+			require.Equal(t, "0123456789", volume.content(store.entries["/copy.bin"].ToProtoEntry().GetChunks()))
+		})
+	}
+}
+
+// A source that is a directory by the time it is cached is not copied.
+func TestCopyOfARemoteOnlyFileThatBecomesADirectory(t *testing.T) {
+	volume := &readingVolume{}
+	fs, store, entry := newReplacedObjectServer(t, &replaceableObject{content: "0123456789", version: 1}, volume)
+	path := string(entry.FullPath)
+	volume.fail = func(int) error {
+		store.entries[path] = newDirectoryEntry(path, 12)
+		return nil
+	}
+
+	w := httptest.NewRecorder()
+	fs.PostHandler(w, httptest.NewRequest(http.MethodPost, "/copy.bin?cp.from="+path, http.NoBody), 0)
+	require.Equal(t, http.StatusServiceUnavailable, w.Code, w.Body.String())
+	require.NotContains(t, store.entries, "/copy.bin")
 }

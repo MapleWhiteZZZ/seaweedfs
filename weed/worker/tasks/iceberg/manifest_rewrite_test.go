@@ -1,15 +1,20 @@
 package iceberg
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"path"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topictable"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
+	"github.com/twmb/avro/ocf"
 )
 
 var threeManifestsConfig = Config{Operations: "rewrite_manifests", MinInputFiles: 3, MinManifestsToRewrite: 3, MaxCommitRetries: 3}
@@ -166,5 +171,79 @@ func TestRewriteManifestsAddsNoFile(t *testing.T) {
 				t.Errorf("the merged manifest counts %d added and %d existing files, want 0 and 3", added, existing)
 			}
 		})
+	}
+}
+
+func TestCollectSnapshotFilesReadsASharedManifestOnce(t *testing.T) {
+	fs, client := startFakeFiler(t)
+	setup := populateSmallManifests(t, fs)
+	lookups := make(map[string]int)
+	fs.beforeLookup = func(_ *fakeFilerServer, req *filer_pb.LookupDirectoryEntryRequest) { lookups[req.Name]++ }
+
+	snapshots := []table.Snapshot{{SnapshotID: 1, ManifestList: "metadata/snap-1.avro"}, {SnapshotID: 2, ManifestList: "metadata/snap-1.avro"}}
+	files, err := collectSnapshotFiles(context.Background(), client, setup.BucketName, setup.dataPath(), snapshots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lookups["snap-1.avro"] != 1 {
+		t.Errorf("the manifest list was read %d times", lookups["snap-1.avro"])
+	}
+	for i := 1; i <= 5; i++ {
+		manifest := fmt.Sprintf("small-manifest-%d.avro", i)
+		if lookups[manifest] != 1 {
+			t.Errorf("%s was read %d times", manifest, lookups[manifest])
+		}
+		for _, file := range []string{"metadata/" + manifest, fmt.Sprintf("data/rewrite-%d.parquet", i)} {
+			if _, ok := files[file]; !ok {
+				t.Errorf("%s is missing", file)
+			}
+		}
+	}
+}
+
+// A delete decision must not be based on the part of a manifest that could be
+// read before the damage.
+func TestCollectSnapshotFilesRefusesAManifestDamagedAfterItsFirstEntry(t *testing.T) {
+	fs, client := startFakeFiler(t)
+	setup := populateSmallManifests(t, fs)
+	dir := path.Join(s3tables.TablesPath, setup.BucketName, setup.tablePath(), "metadata")
+	entry := fs.getEntry(dir, "small-manifest-3.avro")
+
+	reader, err := ocf.NewReader(bytes.NewReader(entry.Content))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record map[string]any
+	if err := reader.Decode(&record); err != nil {
+		t.Fatal(err)
+	}
+	metadata := make(map[string][]byte)
+	for key, value := range reader.Metadata() {
+		if !strings.HasPrefix(key, "avro.") {
+			metadata[key] = value
+		}
+	}
+	var damaged bytes.Buffer
+	writer, err := ocf.NewWriter(&damaged, reader.Schema(), ocf.WithSchema(string(reader.Metadata()["avro.schema"])), ocf.WithMetadata(metadata))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, status := range []int32{int32(iceberg.EntryStatusADDED), 7} {
+		record["status"] = status
+		if err := writer.Encode(record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	fs.putEntry(dir, entry.Name, &filer_pb.Entry{Name: entry.Name, Content: damaged.Bytes(), Attributes: entry.Attributes})
+
+	files, err := collectSnapshotFiles(context.Background(), client, setup.BucketName, setup.dataPath(), []table.Snapshot{{SnapshotID: 1, ManifestList: "metadata/snap-1.avro"}})
+	if err == nil || !strings.Contains(err.Error(), "invalid status: 7") {
+		t.Errorf("got error %v, want the invalid status", err)
+	}
+	if files != nil {
+		t.Errorf("got %d files from a damaged manifest", len(files))
 	}
 }

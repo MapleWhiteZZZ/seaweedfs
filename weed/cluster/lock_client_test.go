@@ -24,6 +24,18 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+// listenLocal listens on a free port for a test server. An earlier test can have left
+// a failed connection to that port in the cache, which fails every call for a while.
+func listenLocal(t *testing.T) net.Listener {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	pb.InvalidateGrpcConnection(listener.Addr().String())
+	return listener
+}
+
 // The gateway must resolve a lock key to the same primary the filers do,
 // otherwise it dials the wrong filer and the lock still gets forwarded. Both
 // sides use the same HashRing over the same server set, so for every key the
@@ -220,10 +232,7 @@ func (s *noLockServerFiler) DistributedLock(ctx context.Context, req *filer_pb.L
 // When every filer reports an empty lock ring, lock acquisition must fail
 // after a bounded period instead of hanging the write forever.
 func TestNewShortLivedLockFailsFastOnNoLockServer(t *testing.T) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	listener := listenLocal(t)
 	grpcServer := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(grpcServer, &noLockServerFiler{})
 	go grpcServer.Serve(listener)
@@ -250,6 +259,26 @@ func TestNewShortLivedLockFailsFastOnNoLockServer(t *testing.T) {
 	}
 }
 
+// The pause after a failed attempt is part of NoServerWait.
+func TestNoServerWaitIncludesTheRetryPause(t *testing.T) {
+	listener := listenLocal(t)
+	grpcServer := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(grpcServer, &noLockServerFiler{})
+	go grpcServer.Serve(listener)
+	defer grpcServer.Stop()
+
+	lc := NewLockClient(grpc.WithTransportCredentials(insecure.NewCredentials()),
+		pb.ServerAddress(fmt.Sprintf("127.0.0.1:0.%d", listener.Addr().(*net.TCPAddr).Port)))
+	lc.NoServerWait = 200 * time.Millisecond
+	start := time.Now()
+	if _, err := lc.NewBlockingLongLivedLockContext(context.Background(), "test-key", "test-owner", 0, 0); err == nil {
+		t.Fatal("got a lock where no lock server exists")
+	}
+	if elapsed := time.Since(start); elapsed >= lockRetryPause {
+		t.Errorf("gave up after %v, want %v", elapsed, lc.NoServerWait)
+	}
+}
+
 type contendedLockFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
 }
@@ -260,10 +289,7 @@ func (s *contendedLockFiler) DistributedLock(ctx context.Context, req *filer_pb.
 
 func newContendedLockClient(t *testing.T) *LockClient {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	listener := listenLocal(t)
 	grpcServer := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(grpcServer, &contendedLockFiler{})
 	go grpcServer.Serve(listener)
@@ -312,10 +338,7 @@ func TestNewBlockingLongLivedLockWithinGivesUpOnContention(t *testing.T) {
 // A ring member that refuses connections is unavailability, not contention:
 // acquisition fails on the same bound as "no lock server found".
 func TestNewShortLivedLockFailsFastOnUnreachableFiler(t *testing.T) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	listener := listenLocal(t)
 	addr := listener.Addr().String()
 	listener.Close()
 
@@ -409,10 +432,7 @@ func lockTestSigningKey(t *testing.T) security.SigningKey {
 
 func TestLockClientResolvesFilerTokenForEachAttempt(t *testing.T) {
 	keys := []security.SigningKey{lockTestSigningKey(t), lockTestSigningKey(t)}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	listener := listenLocal(t)
 	filer := &rotatingAuthLockFiler{keys: keys, authorizations: make(chan int, 2)}
 	grpcServer := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(grpcServer, filer)
@@ -449,10 +469,7 @@ func TestLockClientResolvesFilerTokenForEachAttempt(t *testing.T) {
 }
 
 func TestLockClientTokenSourceErrorDoesNotDispatch(t *testing.T) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	listener := listenLocal(t)
 	filer := &rotatingAuthLockFiler{authorizations: make(chan int, 1)}
 	grpcServer := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(grpcServer, filer)
@@ -484,10 +501,7 @@ func TestLockClientTokenSourceErrorDoesNotDispatch(t *testing.T) {
 }
 
 func TestLockClientNilTokenSourcePreservesRequestContext(t *testing.T) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	listener := listenLocal(t)
 	filer := &identityLockFiler{seen: make(chan bool, 1)}
 	grpcServer := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(grpcServer, filer)
@@ -522,19 +536,13 @@ func TestLockClientNilTokenSourcePreservesRequestContext(t *testing.T) {
 func TestNewShortLivedLockFallsBackToSeedOnHangingPrimary(t *testing.T) {
 	dialOption := grpc.WithTransportCredentials(insecure.NewCredentials())
 
-	hangListener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	hangListener := listenLocal(t)
 	hangServer := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(hangServer, &hangingLockFiler{})
 	go hangServer.Serve(hangListener)
 	defer hangServer.Stop()
 
-	seedListener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	seedListener := listenLocal(t)
 	seedServer := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(seedServer, &grantingLockFiler{})
 	go seedServer.Serve(seedListener)
@@ -577,13 +585,9 @@ func TestNewShortLivedLockFallsBackToSeedOnHangingPrimary(t *testing.T) {
 // tell, a connection to it is made and never hears a word.
 func goneFilerAddress(t *testing.T) pb.ServerAddress {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	listener := listenLocal(t)
 	t.Cleanup(func() { listener.Close() })
 	address := pb.NewServerAddressWithGrpcPort("127.0.0.1:2", listener.Addr().(*net.TCPAddr).Port)
-	pb.InvalidateGrpcConnection(address.ToGrpcAddress())
 	return address
 }
 
@@ -624,6 +628,47 @@ func TestLockFollowsTheRingAfterFailedAttempt(t *testing.T) {
 	if lock == nil || !lock.hostFiler.Equals(next) {
 		t.Fatalf("no lock from %s: %+v", next, lock)
 	}
+}
+
+// A lock that a process keeps for as long as it runs can be on a seed filer that is gone
+// and never was in the ring. It goes on with the filer that the ring names.
+func TestLockLeavesGoneSeedFiler(t *testing.T) {
+	attempt := func(lock *LiveLock) bool {
+		_, granted, _ := lock.doLock(5*time.Second, 300*time.Millisecond, 0)
+		return granted
+	}
+	t.Run("the ring comes after the lock was made", func(t *testing.T) {
+		lc := newGrantingLockClient(t)
+		next := lc.seedFiler
+		lc.seedFiler = goneFilerAddress(t)
+		lock := &LiveLock{key: "test-key", self: "test-owner", hostFiler: lc.hostForKey("test-key"), grpcDialOption: lc.grpcDialOption, lc: lc}
+		if attempt(lock) {
+			t.Fatal("a lock from a filer that is gone")
+		}
+		lc.SetRing([]pb.ServerAddress{next}, 1)
+		for n := 0; !attempt(lock); n++ {
+			if n == 5 {
+				t.Fatalf("the lock still asks %s, the ring names %s", lock.hostFiler, next)
+			}
+		}
+	})
+	t.Run("the filer in the ring fails for a while", func(t *testing.T) {
+		lc := newGrantingLockClient(t)
+		next, away := lc.seedFiler, goneFilerAddress(t)
+		away = pb.ServerAddress(strings.Replace(string(away), ":2.", ":3.", 1)) // Equals compares the http port
+		lc.seedFiler = goneFilerAddress(t)
+		lc.SetRing([]pb.ServerAddress{away}, 1)
+		lock := &LiveLock{key: "test-key", self: "test-owner", hostFiler: lc.hostForKey("test-key"), grpcDialOption: lc.grpcDialOption, lc: lc}
+		for n := 0; n < 3; n++ {
+			attempt(lock)
+		}
+		lc.SetRing([]pb.ServerAddress{next}, 2)
+		for n := 0; !attempt(lock); n++ {
+			if n == 5 {
+				t.Fatalf("the lock still asks %s, the ring names %s", lock.hostFiler, next)
+			}
+		}
+	})
 }
 
 // An acquisition that was given up while it waited for the filer that is gone takes no
@@ -721,10 +766,7 @@ func (s *redirectingLockFiler) DistributedLock(ctx context.Context, req *filer_p
 func TestNewShortLivedLockBoundsSeedRedirectCycle(t *testing.T) {
 	dialOption := grpc.WithTransportCredentials(insecure.NewCredentials())
 
-	hangListener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	hangListener := listenLocal(t)
 	hangServer := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(hangServer, &hangingLockFiler{})
 	go hangServer.Serve(hangListener)
@@ -736,10 +778,7 @@ func TestNewShortLivedLockBoundsSeedRedirectCycle(t *testing.T) {
 	}
 	primaryAddr := pb.ServerAddress(fmt.Sprintf("%s:2.%s", hangHost, hangPort))
 
-	seedListener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	seedListener := listenLocal(t)
 	seedServer := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(seedServer, &redirectingLockFiler{movedTo: string(primaryAddr)})
 	go seedServer.Serve(seedListener)
@@ -783,14 +822,8 @@ func (s *cleanRedirectLockFiler) DistributedLock(ctx context.Context, req *filer
 func TestNewShortLivedLockBoundsCleanRedirectCycle(t *testing.T) {
 	dialOption := grpc.WithTransportCredentials(insecure.NewCredentials())
 
-	listenerA, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	listenerB, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	listenerA := listenLocal(t)
+	listenerB := listenLocal(t)
 	hostA, portA, err := net.SplitHostPort(listenerA.Addr().String())
 	if err != nil {
 		t.Fatalf("split host port: %v", err)
@@ -833,10 +866,7 @@ func TestNewShortLivedLockBoundsCleanRedirectCycle(t *testing.T) {
 // lease server-side before its response was lost, and a retry with the last
 // token can still succeed. Only a definitive rejection may clear it.
 func TestDoLockKeepsRenewTokenOnError(t *testing.T) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	listener := listenLocal(t)
 	addr := listener.Addr().String()
 	listener.Close()
 
@@ -886,10 +916,7 @@ func TestDoLockClearsRenewTokenOnRejection(t *testing.T) {
 // request may have committed a renewal before the ring moved, so the held
 // token survives to renew against the new host.
 func TestDoLockKeepsRenewTokenOnCleanRedirect(t *testing.T) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	listener := listenLocal(t)
 	grpcServer := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(grpcServer, &cleanRedirectLockFiler{movedTo: "127.0.0.1:1.1"})
 	go grpcServer.Serve(listener)
@@ -940,10 +967,7 @@ func newGrantingLockClient(t *testing.T) *LockClient {
 
 func newLockClientOf(t *testing.T, filer filer_pb.SeaweedFilerServer) *LockClient {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	listener := listenLocal(t)
 	grpcServer := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(grpcServer, filer)
 	go grpcServer.Serve(listener)
@@ -1081,10 +1105,7 @@ func (s *countingLockFiler) DistributedUnlock(ctx context.Context, req *filer_pb
 // A lock taken through a filer client acquires, renews and releases through
 // that client, even when the filer names another primary: it forwards.
 func TestLockClientViaFilerClient(t *testing.T) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	listener := listenLocal(t)
 	server := &countingLockFiler{}
 	grpcServer := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(grpcServer, server)
@@ -1123,10 +1144,7 @@ func (ownedLockFiler) DistributedLock(ctx context.Context, req *filer_pb.LockReq
 // A blocking acquisition stops waiting for another owner when its context
 // ends.
 func TestBlockingLockStopsWithItsContext(t *testing.T) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	listener := listenLocal(t)
 	grpcServer := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(grpcServer, ownedLockFiler{})
 	go grpcServer.Serve(listener)
@@ -1195,10 +1213,7 @@ func (s *handoffLockFiler) DistributedUnlock(ctx context.Context, req *filer_pb.
 
 func takeHandedOffLock(t *testing.T, busy int32, contendedPause time.Duration) time.Duration {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	listener := listenLocal(t)
 	server := &handoffLockFiler{busy: busy}
 	grpcServer := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(grpcServer, server)
@@ -1271,10 +1286,7 @@ func (s *dlmLockFiler) DistributedUnlock(ctx context.Context, req *filer_pb.Unlo
 // waits for it.
 func takeLockFromBusyHolder(t *testing.T, releaseWait time.Duration) time.Duration {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	listener := listenLocal(t)
 	dlm := lock_manager.NewDistributedLockManager("filer1:8888")
 	dlm.LockRing.SetSnapshot([]pb.ServerAddress{"filer1:8888"}, 0)
 	grpcServer := grpc.NewServer()

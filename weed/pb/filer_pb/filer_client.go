@@ -92,12 +92,17 @@ const ListSnapshotTsNsTrailerKey = "sw-list-snapshot-ts-ns"
 
 // TraverseModeHeaderKey is gRPC metadata on a TraverseBfsMetadata stream. As
 // request metadata, TraverseModeSnapshot asks for the entries from one store
-// snapshot (any order, entry_ts_ns left 0) instead of a breadth-first walk; as
-// a response header it says what the filer did. An older filer sends none.
+// snapshot (any order, entry_ts_ns left 0) instead of a breadth-first walk.
+// TraverseModeSnapshotAsListed asks for what a walk of that snapshot would give:
+// each directory before what is in it, and no entry that has expired or whose
+// directory is gone. As a
+// response header it says what the filer did, TraverseModeSnapshot for both or
+// TraverseModeBfs. An older filer sends none.
 const (
-	TraverseModeHeaderKey = "sw-traverse-mode"
-	TraverseModeSnapshot  = "snapshot"
-	TraverseModeBfs       = "bfs"
+	TraverseModeHeaderKey        = "sw-traverse-mode"
+	TraverseModeSnapshot         = "snapshot"
+	TraverseModeSnapshotAsListed = "snapshot-as-listed"
+	TraverseModeBfs              = "bfs"
 )
 
 // FilerCopiesKey asks for a change to be answered once this many copies of the
@@ -314,7 +319,7 @@ func MkdirExclusive(ctx context.Context, filerClient FilerClient, parentDirector
 	var taken error
 	err := filerClient.WithFilerClient(false, func(client SeaweedFilerClient) error {
 		err := doMkdir(ctx, client, parentDirectoryPath, dirName, true, nil, fn)
-		if errors.Is(err, ErrEntryAlreadyExists) {
+		if errors.Is(err, ErrEntryAlreadyExists) || errors.Is(err, ErrBucketNameTaken) {
 			taken = err
 			return nil
 		}
@@ -389,7 +394,14 @@ func doMkdir(ctx context.Context, client SeaweedFilerClient, parentDirectoryPath
 }
 
 func MkFile(ctx context.Context, filerClient FilerClient, parentDirectoryPath string, fileName string, chunks []*FileChunk, fn func(entry *Entry)) error {
-	return filerClient.WithFilerClient(false, func(client SeaweedFilerClient) error {
+	return MkFileIf(ctx, filerClient, parentDirectoryPath, fileName, nil, chunks, fn)
+}
+
+// MkFileIf creates the file only while cond holds for the entry at the path, as
+// MkdirIf does a directory.
+func MkFileIf(ctx context.Context, filerClient FilerClient, parentDirectoryPath string, fileName string, cond *WriteCondition, chunks []*FileChunk, fn func(entry *Entry)) error {
+	var refused error
+	err := filerClient.WithFilerClient(false, func(client SeaweedFilerClient) error {
 
 		entry := &Entry{
 			Name:        fileName,
@@ -411,16 +423,25 @@ func MkFile(ctx context.Context, filerClient FilerClient, parentDirectoryPath st
 		request := &CreateEntryRequest{
 			Directory: parentDirectoryPath,
 			Entry:     entry,
+			Condition: cond,
 		}
 
 		glog.V(1).InfofCtx(ctx, "create file: %s/%s", parentDirectoryPath, fileName)
 		if err := CreateEntry(ctx, client, request); err != nil {
+			if errors.Is(err, ErrPreconditionFailed) {
+				refused = fmt.Errorf("create file %s/%s: %w", parentDirectoryPath, fileName, err)
+				return nil
+			}
 			glog.V(0).InfofCtx(ctx, "create file %s/%s: %v", parentDirectoryPath, fileName, err)
 			return fmt.Errorf("create file %s/%s: %w", parentDirectoryPath, fileName, err)
 		}
 
 		return nil
 	})
+	if err == nil {
+		err = refused
+	}
+	return err
 }
 
 func Remove(ctx context.Context, filerClient FilerClient, parentDirectoryPath, name string, isDeleteData, isRecursive, ignoreRecursiveErr, isFromOtherCluster bool, signatures []int32) error {

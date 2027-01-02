@@ -470,16 +470,42 @@ func (t *Target) acceptLoop(ln net.Listener) {
 				return
 			default:
 				t.logger.Printf("nvme: accept: %v", err)
-				return
+				if errors.Is(err, net.ErrClosed) {
+					return // CutConnections closed it
+				}
+				// Out of file descriptors or of memory, for example. The next call can
+				// succeed, and nobody would start this loop again.
+				time.Sleep(time.Second)
+				continue
 			}
+		}
+		if err := frontend.EndIfHostVanishes(conn); err != nil {
+			t.logger.Printf("nvme: a host that vanishes will keep its place: %v", err)
+		}
+		if !t.addSession() {
+			_ = conn.Close()
+			return
 		}
 		login, ok := t.takePlace()
 		if !ok {
+			t.sessions.Done()
 			_ = conn.Close() // without an answer: a real host tries again
 			continue
 		}
-		t.sessions.Add(1)
 		go t.handleConn(conn, login)
+	}
+}
+
+// addSession counts a session that Close waits for; false: Close was before.
+func (t *Target) addSession() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	select {
+	case <-t.closed:
+		return false
+	default:
+		t.sessions.Add(1)
+		return true
 	}
 }
 

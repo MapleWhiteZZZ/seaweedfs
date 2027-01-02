@@ -74,6 +74,11 @@ type TargetConfig struct {
 	// an iSCSI login-negotiated value.
 	DataOutTimeout time.Duration
 
+	// SessionEndWait bounds how long a login waits for the
+	// earlier session of its initiator port. Zero is
+	// sessionEndWait; tests set less.
+	SessionEndWait time.Duration
+
 	// Logger. Nil → log.Default wrapped for the session layer.
 	Logger *log.Logger
 }
@@ -89,6 +94,7 @@ type Target struct {
 	closed   chan struct{}
 
 	normal atomic.Int64 // Normal sessions past login, live now
+	ports  initiatorPorts
 }
 
 // NormalSessions is how many initiators are connected now: the Normal
@@ -112,10 +118,14 @@ func NewTarget(cfg TargetConfig) *Target {
 	if cfg.DataOutTimeout == 0 {
 		cfg.DataOutTimeout = 30 * time.Second
 	}
+	if cfg.SessionEndWait == 0 {
+		cfg.SessionEndWait = sessionEndWait
+	}
 	return &Target{
 		cfg:    cfg,
 		logger: stdlogAdapter{l: lg},
 		closed: make(chan struct{}),
+		ports:  initiatorPorts{wait: cfg.SessionEndWait},
 	}
 }
 
@@ -190,12 +200,34 @@ func (t *Target) acceptLoop(ln net.Listener) {
 			case <-t.closed:
 				return
 			default:
+				// Out of file descriptors or of memory, for example. The next call can
+				// succeed, and nobody would start this loop again.
 				t.logger.Printf("iscsi: accept: %v", err)
-				return
+				time.Sleep(time.Second)
+				continue
 			}
 		}
-		t.sessions.Add(1)
+		if err := frontend.EndIfHostVanishes(conn); err != nil {
+			t.logger.Printf("iscsi: a host that vanishes will stay connected: %v", err)
+		}
+		if !t.addSession() {
+			_ = conn.Close()
+			return
+		}
 		go t.handleConn(conn)
+	}
+}
+
+// addSession counts a session that Close waits for; false: Close was before.
+func (t *Target) addSession() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	select {
+	case <-t.closed:
+		return false
+	default:
+		t.sessions.Add(1)
+		return true
 	}
 }
 
@@ -206,16 +238,20 @@ func (t *Target) handleConn(conn net.Conn) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// Close session when target is closing. Crucially, cancel
-	// the session's ctx in addition to closing conn — otherwise
-	// a session blocked inside Provider.Open (waiting on
-	// projection readiness) would keep t.sessions.Wait pinned
-	// forever because Open's only wakeup channel is the ctx.
+	// Ending a session cancels its ctx in addition to closing
+	// conn — otherwise a session blocked inside Provider.Open
+	// (waiting on projection readiness) would keep
+	// t.sessions.Wait pinned forever because Open's only wakeup
+	// channel is the ctx.
+	end := func() {
+		cancel()
+		_ = conn.Close()
+	}
+	// Close session when target is closing.
 	go func() {
 		select {
 		case <-t.closed:
-			cancel()
-			_ = conn.Close()
+			end()
 		case <-ctx.Done():
 		}
 	}()
@@ -230,6 +266,7 @@ func (t *Target) handleConn(conn net.Conn) {
 	sess := newSession(conn, t.cfg.Provider, t.cfg.ProbeProvider, t.cfg.VolumeID, t.cfg.Handler,
 		t.cfg.Negotiation, t.cfg.DataOutTimeout, t, t, t.logger)
 	sess.normalLive = &t.normal
+	sess.ports, sess.end = &t.ports, end
 	if err := sess.serve(ctx); err != nil && !errors.Is(err, net.ErrClosed) {
 		t.logger.Printf("iscsi: session error (%s): %v", conn.RemoteAddr(), err)
 	}

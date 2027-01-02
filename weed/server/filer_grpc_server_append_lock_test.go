@@ -56,8 +56,7 @@ func newAppendLockServer(t *testing.T) (*FilerServer, *appendHoldStore) {
 		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
 	}
 
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
+	lis := listenLocal(t)
 	addr := pb.NewServerAddressWithGrpcPort(lis.Addr().String(), lis.Addr().(*net.TCPAddr).Port)
 	withRing(fs, addr, addr)
 	srv := grpc.NewServer()
@@ -122,8 +121,7 @@ func TestAppendToEntryWithoutItsLockMaySendAgain(t *testing.T) {
 	t.Parallel()
 	fs, store := newAppendLockServer(t)
 	close(store.release)
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
+	lis := listenLocal(t)
 	gone := pb.NewServerAddressWithGrpcPort(lis.Addr().String(), lis.Addr().(*net.TCPAddr).Port)
 	require.NoError(t, lis.Close())
 	withRing(fs, fs.option.Host, fs.option.Host, gone)
@@ -136,7 +134,7 @@ func TestAppendToEntryWithoutItsLockMaySendAgain(t *testing.T) {
 		}
 	}
 	dir, name := path.DirAndName()
-	_, err = fs.AppendToEntry(context.Background(), &filer_pb.AppendToEntryRequest{
+	_, err := fs.AppendToEntry(context.Background(), &filer_pb.AppendToEntryRequest{
 		Directory: dir,
 		EntryName: name,
 		Chunks:    []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: 10}},
