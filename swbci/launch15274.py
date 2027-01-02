@@ -1,0 +1,16 @@
+M = [
+ ('the first volume that fails ends the pass', 'cmd/blockmaster/main.go', '\t\t\tmissing[plan.VolumeID] = err\n\t\t\theld = append(held, plan)\n\t\t\tcontinue\n', '\t\t\treturn err\n'),
+ ('a refused Deployment hides the volumes without a plan', 'cmd/blockmaster/main.go', '\t\t\tfailed = append(failed, err)\n\t\t}\n\t\tlauncherSays', '\t\t\treturn err\n\t\t}\n\t\tlauncherSays'),
+ ('a refused create ends the pass', 'core/launcher/k8s_reconciler.go', '\t\t\tfailed = append(failed, fmt.Errorf("launcher: apply %s: %w", manifest.Name, err))\n\t\t\tcontinue\n', '\t\t\treturn result, fmt.Errorf("launcher: apply %s: %w", manifest.Name, err)\n'),
+ ('a refused delete ends the pass', 'core/launcher/k8s_reconciler.go', '\t\t\tfailed = append(failed, fmt.Errorf("launcher: delete %s/%s: %w", existing.Namespace, existing.Name, err))\n\t\t\tcontinue\n', '\t\t\treturn result, fmt.Errorf("launcher: delete %s/%s: %w", existing.Namespace, existing.Name, err)\n'),
+ ('held volumes are not passed on', 'cmd/blockmaster/launcher_replicas.go', 'existing, wanted, held)', 'existing, wanted, nil)'),
+ ('a volume without manifests is not held', 'cmd/blockmaster/main.go', '\t\t\theld = append(held, plan)\n', ''),
+ ('the layout id of a held volume does not count', 'core/launcher/k8s_reconciler.go', 'case clear && isPlanned && id == d.LayoutID:', 'case clear && isPlanned:'),
+ ('a volume is held without its ports', 'core/host/master/launcher_plan.go', '\t\t\t\tif known {\n', '\t\t\t\tif known || true {\n'),
+ ('no volume is held', 'core/host/master/launcher_plan.go', '\t\t\t\tif known {\n', '\t\t\t\tif false {\n'),
+ ('the iSCSI port of a server that left does not count', 'core/host/master/launcher_plan.go', ' && slot.ISCSIListenPort != 0', ''),
+ ('the NVMe port of a server that left does not count', 'core/host/master/launcher_plan.go', ' && slot.NVMeListenPort != 0', ''),
+ ('the data address of a server that left does not count', 'core/host/master/launcher_plan.go', 'known = known && slot.DataAddr != ""', 'known = known'),
+ ('the control address of a server that left does not count', 'core/host/master/launcher_plan.go', ' && slot.CtrlAddr != ""', ''),
+ ('every pass prints its line', 'cmd/blockmaster/main.go', '(news || last != line)', '(news || last != line || true)'),
+]
