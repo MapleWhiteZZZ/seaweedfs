@@ -129,13 +129,30 @@ func (c *KubernetesDeploymentClient) ListBlockVolumeDeployments(ctx context.Cont
 	var out struct {
 		Items []struct {
 			Metadata struct {
-				Name      string            `json:"name"`
-				Namespace string            `json:"namespace"`
-				Labels    map[string]string `json:"labels"`
+				Name        string            `json:"name"`
+				Namespace   string            `json:"namespace"`
+				Labels      map[string]string `json:"labels"`
+				Annotations map[string]string `json:"annotations"`
+				Generation  int64             `json:"generation"`
+				Deletion    *string           `json:"deletionTimestamp"`
 			} `json:"metadata"`
 			Spec struct {
 				Replicas *int `json:"replicas"`
+				Template struct {
+					Spec struct {
+						Volumes []struct {
+							Name     string          `json:"name"`
+							HostPath json.RawMessage `json:"hostPath"`
+						} `json:"volumes"`
+					} `json:"spec"`
+				} `json:"template"`
 			} `json:"spec"`
+			Status struct {
+				ObservedGeneration int64 `json:"observedGeneration"`
+				Replicas           int   `json:"replicas"`
+				UpdatedReplicas    int   `json:"updatedReplicas"`
+				AvailableReplicas  int   `json:"availableReplicas"`
+			} `json:"status"`
 		} `json:"items"`
 	}
 	if err := c.doJSON(req, http.StatusOK, &out); err != nil {
@@ -143,12 +160,23 @@ func (c *KubernetesDeploymentClient) ListBlockVolumeDeployments(ctx context.Cont
 	}
 	identities := make([]DeploymentIdentity, 0, len(out.Items))
 	for _, item := range out.Items {
-		identities = append(identities, DeploymentIdentity{
+		d := DeploymentIdentity{
 			Namespace:    item.Metadata.Namespace,
 			Name:         item.Metadata.Name,
 			Labels:       item.Metadata.Labels,
 			SpecReplicas: item.Spec.Replicas,
-		})
+			Ending:       item.Metadata.Deletion != nil,
+			Removes:      item.Metadata.Annotations[annotationRemoves] != "",
+		}
+		for _, v := range item.Spec.Template.Spec.Volumes {
+			if v.Name == "state" {
+				d.StateHostPath = v.HostPath
+			}
+		}
+		// Its one pod is of the present template, and all of its first containers have ended.
+		st := item.Status
+		d.Removed = d.Removes && st.ObservedGeneration >= item.Metadata.Generation && st.Replicas == 1 && st.UpdatedReplicas == 1 && st.AvailableReplicas == 1
+		identities = append(identities, d)
 	}
 	return identities, nil
 }
@@ -173,6 +201,12 @@ func (c *KubernetesDeploymentClient) ApplyDeployment(ctx context.Context, manife
 
 func (c *KubernetesDeploymentClient) DeleteDeployment(ctx context.Context, identity DeploymentIdentity) error {
 	endpoint := c.apiPath(identity.Namespace, "deployments/"+url.PathEscape(identity.Name))
+	if identity.VolumeDeleted {
+		// It stays in the list until the kubelets have seen its containers
+		// exit. A lost node never reports that, so the replica of a volume that
+		// lives on would never get to another node.
+		endpoint.RawQuery = "propagationPolicy=Foreground"
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, endpoint.String(), nil)
 	if err != nil {
 		return err
