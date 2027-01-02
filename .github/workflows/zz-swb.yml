@@ -1,0 +1,41 @@
+name: swb
+on:
+  push:
+    branches: ['swb-ci/**']
+permissions:
+  contents: read
+concurrency:
+  group: swb-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  run:
+    strategy:
+      fail-fast: false
+      matrix:
+        job: [{"kind": "check", "os": "ubuntu-24.04", "minutes": 60, "name": "check"}, {"kind": "go", "name": "csi", "args": "test -race -count=1 -timeout 40m ./core/csi/... ./core/rpc/... ./cmd/blockcsi/...", "os": "ubuntu-24.04", "minutes": 60}, {"kind": "mut", "name": "mt", "pkg": "./core/csi", "run": "CurrentToken|Registrar|ResolvePVC|OtherAttachment", "file": "token.py", "os": "ubuntu-24.04", "minutes": 60}, {"kind": "go", "name": "all", "args": "test -count=1 -timeout 50m ./core/host/master/... ./core/ops/... ./core/authority/... ./scripts/... ./cmd/blockmaster/... ./cmd/sw-block/...", "os": "ubuntu-24.04", "minutes": 60}]
+    name: ${{ matrix.job.name }}
+    runs-on: ${{ matrix.job.os }}
+    timeout-minutes: ${{ matrix.job.minutes }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            seaweed-block
+            swbbase
+            swbalso
+            swbci
+            .github
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: seaweed-block/go.mod
+          cache: false
+      - run: python3 -I swbci/run.py
+        env:
+          JOB: ${{ toJSON(matrix.job) }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: out-${{ matrix.job.name }}
+          path: out/
+          retention-days: 5
