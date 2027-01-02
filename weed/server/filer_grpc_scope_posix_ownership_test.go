@@ -3,7 +3,6 @@ package weed_server
 import (
 	"context"
 	"fmt"
-	"net"
 	"reflect"
 	"sync"
 	"sync/atomic"
@@ -58,10 +57,7 @@ func newPosixOwnershipHarness(t *testing.T, leeway time.Duration) *posixOwnershi
 		},
 		leeway: func() time.Duration { return leeway },
 	}, h.fs)
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	lis := listenLocal(t)
 	srv := grpc.NewServer(sc.ServerOptions()...)
 	filer_pb.RegisterSeaweedFilerServer(srv, h.fs)
 	go func() { _ = srv.Serve(lis) }()

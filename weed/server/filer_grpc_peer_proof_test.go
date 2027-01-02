@@ -68,8 +68,7 @@ func TestFilersProveThatTheyHaveTheKey(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, resp.Proofs, "nobody asked")
 
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
+	listener := listenLocal(t)
 	rogue := &relayingFiler{followed: make(chan struct{}), ask: func(req *filer_pb.GetFilerConfigurationRequest) (resp *filer_pb.GetFilerConfigurationResponse, err error) {
 		err = pb.WithFilerClient(false, 0, c.addrB, c.dial, func(client filer_pb.SeaweedFilerClient) error {
 			resp, err = client.GetFilerConfiguration(c.fsA.peerContext(ctx), req) // with the token that it was sent
@@ -162,8 +161,7 @@ func TestLatePeersWithoutAProof(t *testing.T) {
 		each.filer.GrpcDialOption = c.dial
 		each.filer.PeerProofKeys = each.peerProofKeys
 	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
+	listener := listenLocal(t)
 	server := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(server, &relayingFiler{ask: func(*filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
 		return &filer_pb.GetFilerConfigurationResponse{}, nil

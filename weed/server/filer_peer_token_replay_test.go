@@ -24,8 +24,7 @@ import (
 // returns the bearers that it gets.
 func startRogueFiler(t *testing.T) (pb.ServerAddress, chan string) {
 	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
+	lis := listenLocal(t)
 	captured := make(chan string, 10)
 	server := grpc.NewServer(grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
 		for _, value := range metadata.ValueFromIncomingContext(stream.Context(), "authorization") {

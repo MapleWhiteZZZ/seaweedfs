@@ -113,10 +113,7 @@ func TestPosixLockForwardsToOwner(t *testing.T) {
 	now := time.Unix(1000, 0)
 	owner.posixLocks = posixlock.NewManagerWithClock(func() time.Time { return now })
 
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	lis := listenLocal(t)
 	port := lis.Addr().(*net.TCPAddr).Port
 	ownerAddr := pb.NewServerAddressWithGrpcPort(lis.Addr().String(), port)
 	sender := pb.ServerAddress("127.0.0.1:1")

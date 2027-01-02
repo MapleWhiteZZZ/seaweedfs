@@ -86,8 +86,7 @@ func startRemoteCacheCluster(t *testing.T, fs *FilerServer, volume volume_server
 	dialOption := grpc.WithTransportCredentials(insecure.NewCredentials())
 	fs.grpcDialOption = dialOption
 
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
+	lis := listenLocal(t)
 	port := lis.Addr().(*net.TCPAddr).Port
 	volumeAddr := pb.NewServerAddressWithGrpcPort(lis.Addr().String(), port)
 	volumeServer := grpc.NewServer()

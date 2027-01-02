@@ -109,8 +109,7 @@ func newShardTestFilerOn(t *testing.T, master pb.ServerAddress, store filer.File
 	t.Cleanup(cancel)
 	fs.masterCtx, fs.masterCancel = ctx, cancel
 	go fs.filer.MasterClient.KeepConnectedToMaster(ctx)
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
+	listener := listenLocal(t)
 	fs.option = &FilerOption{Masters: pb.NewServiceDiscoveryFromMap(map[string]pb.ServerAddress{"m": master}), Host: pb.NewServerAddressWithGrpcPort("127.0.0.1:1", listener.Addr().(*net.TCPAddr).Port)}
 	server := grpc.NewServer(fs.GrpcBucketServerOptions()...)
 	filer_pb.RegisterSeaweedFilerServer(server, fs)
@@ -383,8 +382,7 @@ func (f *linkRecordFiler) KvGet(ctx context.Context, _ *filer_pb.KvGetRequest) (
 }
 
 func TestLinkRecordFromAnOwnerWhileAnotherIsDown(t *testing.T) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
+	listener := listenLocal(t)
 	server := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(server, &linkRecordFiler{value: []byte("record")})
 	go server.Serve(listener)
@@ -435,8 +433,7 @@ func (metadataFiler) ListEntries(_ *filer_pb.ListEntriesRequest, stream filer_pb
 }
 
 func TestForwardedStreamKeepsItsMetadata(t *testing.T) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
+	listener := listenLocal(t)
 	server := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(server, metadataFiler{})
 	go server.Serve(listener)
@@ -468,8 +465,7 @@ func TestForwardedStreamKeepsItsMetadata(t *testing.T) {
 // The token of a scoped caller, or of an HTTP one, may not allow these calls.
 func TestOwnerIsAskedAsAFiler(t *testing.T) {
 	owner := &linkRecordFiler{value: []byte("record")}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
+	listener := listenLocal(t)
 	server := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(server, owner)
 	go server.Serve(listener)
@@ -484,7 +480,7 @@ func TestOwnerIsAskedAsAFiler(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	ctx = metadata.NewIncomingContext(ctx, metadata.Pairs("authorization", "Bearer caller"))
-	_, err = fs.scopeFindEntry(ctx, "/buckets/b")
+	_, err := fs.scopeFindEntry(ctx, "/buckets/b")
 	require.NoError(t, err)
 	_, err = fs.scopeKvGet(ctx, filer.NewHardLinkId())
 	require.NoError(t, err)
@@ -581,8 +577,7 @@ func serveFiler(t *testing.T, listener net.Listener, service filer_pb.SeaweedFil
 // it learns of only later.
 func TestNestedCallsWaitForTheNextOwner(t *testing.T) {
 	gone := pb.NewServerAddressWithGrpcPort("127.0.0.1:3", refusedPort)
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
+	listener := listenLocal(t)
 	next := serveFiler(t, listener, &linkRecordFiler{value: []byte("record")})
 
 	link := filer.NewHardLinkId()
@@ -691,8 +686,7 @@ func TestLostAnswersAreNotAskedForAgain(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			listener, err := net.Listen("tcp", "127.0.0.1:0")
-			require.NoError(t, err)
+			listener := listenLocal(t)
 			owner := &droppingFiler{Listener: listener, conns: make(chan net.Conn, 100)}
 			address := serveFiler(t, owner, owner)
 			if name == "HTTP" {

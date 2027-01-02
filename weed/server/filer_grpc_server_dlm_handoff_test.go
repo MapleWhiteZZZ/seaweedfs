@@ -22,8 +22,7 @@ import (
 
 func newDLMHandoffServer(t *testing.T, interceptor grpc.UnaryServerInterceptor) (*FilerServer, pb.ServerAddress) {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
+	listener := listenLocal(t)
 	addr := pb.NewServerAddressWithGrpcPort(listener.Addr().String(), listener.Addr().(*net.TCPAddr).Port)
 	fs := &FilerServer{
 		filer:  &filer.Filer{Dlm: lock_manager.NewDistributedLockManager(addr)},
