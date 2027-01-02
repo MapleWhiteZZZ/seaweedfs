@@ -79,6 +79,7 @@ type IOResult struct {
 	Data      []byte // read payload (nil for writes / errors)
 	Reason    string
 	retryable bool // transient pressure or readiness refusal clears wire DNR
+	refused   bool // the readiness refusal of the two: see frontend.Refusals
 }
 
 func (r IOResult) completionStatus() uint16 { return MakeStatusField(r.SCT, r.SC, !r.retryable) }
@@ -303,7 +304,7 @@ func (h *IOHandler) write(ctx context.Context, cmd IOCommand) IOResult {
 	if rec, ok := h.backend.(targetWriteRecorder); ok {
 		rec.RecordTargetWrite(n, time.Since(start))
 	}
-	if cmd.FUA {
+	if cmd.FUA && !h.writeThrough() {
 		if err := h.backend.Sync(ctx); err != nil {
 			return mapBackendError(ctx, err, "FUA sync")
 		}
@@ -329,6 +330,9 @@ func (h *IOHandler) discardUnit() uint32 {
 	}
 	return 0
 }
+
+// writeThrough reports whether the volume has no volatile write cache.
+func (h *IOHandler) writeThrough() bool { return h != nil && frontend.WritesThrough(h.backend) }
 
 // discard checks every range and the total before the first write.
 func (h *IOHandler) discard(ctx context.Context, cmd IOCommand) IOResult {
@@ -359,9 +363,9 @@ func (h *IOHandler) discard(ctx context.Context, cmd IOCommand) IOResult {
 
 // mapBackendError only maps the shared retry class to NVMe protocol status.
 func mapBackendError(ctx context.Context, err error, op string) IOResult {
-	switch frontend.ClassifyBackendError(ctx, err) {
+	switch class := frontend.ClassifyBackendError(ctx, err); class {
 	case frontend.BackendErrorBusy, frontend.BackendErrorNotReady:
-		return IOResult{SCT: SCTGeneric, SC: SCNamespaceNotReady, retryable: true, Reason: "backend temporarily unavailable on " + op + ": " + err.Error()}
+		return IOResult{SCT: SCTGeneric, SC: SCNamespaceNotReady, retryable: true, refused: class == frontend.BackendErrorNotReady, Reason: "backend temporarily unavailable on " + op + ": " + err.Error()}
 	case frontend.BackendErrorStale:
 		return IOResult{SCT: SCTPathRelated, SC: SCPathAsymAccessTransition, Reason: "stale primary lineage on " + op}
 	case frontend.BackendErrorClosed:
