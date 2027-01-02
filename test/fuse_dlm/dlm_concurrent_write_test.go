@@ -221,6 +221,57 @@ func TestDLMRenameWhileWriteOpen(t *testing.T) {
 // pending Close. Same-mount coordination is already handled by the per-mount
 // fhLockTable and FUSE kernel serialization, so DLM is not needed for it.
 
+// TestDLMDirectoryRenameWhileWriteOpen renames the directory of a file that is open
+// for writing. That takes no lock of the file, which stays locked at its new path.
+func TestDLMDirectoryRenameWhileWriteOpen(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping DLM integration test in short mode")
+	}
+
+	cluster := startDLMTestCluster(t)
+	t.Cleanup(cluster.Stop)
+
+	for renamer := range 2 {
+		dir, moved := fmt.Sprintf("dir%d", renamer), fmt.Sprintf("moved%d", renamer)
+		require.NoError(t, os.Mkdir(filepath.Join(cluster.mountPoints[0], dir), 0755))
+		f, err := os.Create(filepath.Join(cluster.mountPoints[0], dir, "file"))
+		require.NoError(t, err, "mount0 create")
+		_, err = f.WriteString("mount0")
+		require.NoError(t, err, "mount0 write")
+		require.NoError(t, f.Sync(), "mount0 sync")
+		require.Eventually(t, func() bool {
+			_, err := os.Stat(filepath.Join(cluster.mountPoints[1], dir, "file"))
+			return err == nil
+		}, 30*time.Second, 100*time.Millisecond, "mount1 should see the file")
+
+		require.NoError(t, os.Rename(filepath.Join(cluster.mountPoints[renamer], dir), filepath.Join(cluster.mountPoints[renamer], moved)))
+		path1 := filepath.Join(cluster.mountPoints[1], moved, "file")
+		require.Eventually(t, func() bool {
+			_, err0 := os.Stat(filepath.Join(cluster.mountPoints[0], moved, "file"))
+			_, err1 := os.Stat(path1)
+			return err0 == nil && err1 == nil
+		}, 30*time.Second, 100*time.Millisecond, "both mounts should see the new path")
+		time.Sleep(2 * time.Second) // the lock follows in the background
+
+		done := make(chan error, 1)
+		go func() { done <- os.WriteFile(path1, []byte("mount1-waited"), 0644) }()
+		select {
+		case err := <-done:
+			t.Errorf("renamed by mount%d: mount1 wrote (%v) while mount0 has the file open for writing", renamer, err)
+			require.NoError(t, f.Close(), "mount0 close")
+			continue
+		case <-time.After(3 * time.Second):
+		}
+		require.NoError(t, f.Close(), "mount0 close")
+		select {
+		case err := <-done:
+			assert.NoError(t, err, "mount1 write after mount0 close")
+		case <-time.After(30 * time.Second):
+			t.Fatal("mount1 write did not complete within 30s after mount0 closed")
+		}
+	}
+}
+
 // TestDLMConcurrentRenames verifies that two concurrent renames of the same
 // file from different mounts don't corrupt metadata. DLM locks on both old
 // and new paths ensure renames are serialized.

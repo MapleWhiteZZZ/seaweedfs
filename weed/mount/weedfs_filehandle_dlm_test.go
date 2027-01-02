@@ -540,3 +540,210 @@ func closeWithLockAtMoved(t *testing.T, wfs *WFS, filer *wholeFileLocks, openFh 
 		t.Error("a lock was not given back at the last close")
 	}
 }
+
+func eventually(t *testing.T, what string, is func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); !is(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("not seen: %s", what)
+		}
+	}
+}
+
+func movedByAnotherMount(wfs *WFS) {
+	wfs.onEntryInvalidation(meta_cache.EntryInvalidation{Path: "/file", RenamedTo: "/moved", TsNs: 5, Inode: 90, Crtime: 1})
+}
+
+// The lock of an open file goes along when another mount renames the file. A write
+// open that comes before it is there waits, and both end with the last close.
+func TestDlmLockFollowsARenameByAnotherMount(t *testing.T) {
+	wfs, filer := newWholeFileLocks(t, "file", "moved")
+	inode := wfs.inodeToPath.Lookup("/file", 1, false, false, 90, false)
+	first := mustOpen(t, openToWrite(t, wfs, inode))
+	filer.mu.Lock()
+	filer.held["/moved"] = "another mount"
+	filer.mu.Unlock()
+	movedByAnotherMount(wfs)
+	// the other mount that has the new path can want the old one
+	eventually(t, "the lock of the old path given back", func() bool { return !filer.holds("/file") })
+	second := openToWrite(t, wfs, inode)
+	select {
+	case <-second:
+		t.Fatal("a write open went on while another mount has the file")
+	case <-time.After(300 * time.Millisecond):
+	}
+	filer.mu.Lock()
+	delete(filer.held, "/moved")
+	filer.mu.Unlock()
+	other := mustOpen(t, second)
+	if filer.holds("/file") || !filer.holds("/moved") {
+		t.Errorf("lock on /file %v, on /moved %v, want the one of the file's path", filer.holds("/file"), filer.holds("/moved"))
+	}
+	wfs.ReleaseHandle(first)
+	if !filer.holds("/moved") {
+		t.Error("the lock was given back with the file still open for writing")
+	}
+	wfs.ReleaseHandle(other)
+	if filer.holds("/file") || filer.holds("/moved") {
+		t.Error("a lock was not given back at the last close")
+	}
+}
+
+// The last close does not wait for a lock that is still to follow a rename, and
+// leaves none behind.
+func TestDlmCloseBeforeTheLockFollowedARename(t *testing.T) {
+	for _, given := range []bool{false, true} {
+		t.Run(fmt.Sprintf("given during the close %v", given), func(t *testing.T) {
+			wfs, filer := newWholeFileLocks(t, "file", "moved")
+			inode := wfs.inodeToPath.Lookup("/file", 1, false, false, 90, false)
+			openFh := mustOpen(t, openToWrite(t, wfs, inode))
+			fh := wfs.GetHandle(openFh)
+			if given {
+				filer.granting = func(string) { wfs.ReleaseHandle(openFh) }
+				movedByAnotherMount(wfs)
+			} else {
+				filer.mu.Lock()
+				filer.held["/moved"] = "another mount"
+				filer.mu.Unlock()
+				movedByAnotherMount(wfs)
+				<-filer.refused
+				wfs.ReleaseHandle(openFh)
+				filer.mu.Lock()
+				delete(filer.held, "/moved")
+				filer.mu.Unlock()
+			}
+			eventually(t, "the end of the wait", func() bool { return fh.dlmAsk.Load() == nil && !fh.dlmFollows.Load() })
+			if filer.holds("/file") || filer.holds("/moved") || fh.dlmLock.Load() != nil {
+				t.Error("a closed file has a lock")
+			}
+		})
+	}
+}
+
+// A rename of a directory by this mount takes the locks of the open files in it along.
+func TestDlmLockFollowsARenameOfTheDirectory(t *testing.T) {
+	wfs, filer := newWholeFileLocks(t, "file", "moved")
+	inode := wfs.inodeToPath.Lookup("/file", 1, false, false, 90, false)
+	openFh := mustOpen(t, openToWrite(t, wfs, inode))
+	moveFileLocally(wfs, inode)
+	eventually(t, "the lock of the new path", func() bool { return filer.holds("/moved") })
+	eventually(t, "the end of the wait", func() bool { return wfs.GetHandle(openFh).dlmAsk.Load() == nil })
+	closeWithLockAtMoved(t, wfs, filer, openFh)
+}
+
+// A rename looks for the locks of the open files at its two paths, and asks the filer
+// for the others. A write open of one of the files that comes in between has to wait,
+// or the rename waits for the lock that the open got until the file is closed.
+func TestDlmWriteOpenWhileARenameAsksForItsLocks(t *testing.T) {
+	for _, c := range []struct{ from, to string }{{"file", "a"}, {"a", "file"}} {
+		t.Run(c.from+" to "+c.to, func(t *testing.T) {
+			wfs, filer := newWholeFileLocks(t, "file", "a")
+			inode := wfs.inodeToPath.Lookup("/file", 1, false, false, 90, false)
+			wfs.inodeToPath.Lookup("/a", 1, false, false, 91, false)
+			_, readFh, code := wfs.AcquireHandle(context.Background(), inode, syscall.O_RDONLY, 0, 0)
+			if code != fuse.OK {
+				t.Fatalf("open to read: %v", code)
+			}
+			defer wfs.ReleaseHandle(readFh)
+			var opened chan FileHandleId
+			filer.granting = func(name string) {
+				if name == "/a" && opened == nil { // the first of the two
+					opened = openToWrite(t, wfs, inode)
+					for i := 0; i < 300 && !filer.holds("/file"); i++ {
+						time.Sleep(time.Millisecond)
+					}
+				}
+			}
+			filer.renaming = func() {}
+			renamed := make(chan fuse.Status, 1)
+			go func() {
+				renamed <- wfs.Rename(nil, &fuse.RenameIn{InHeader: fuse.InHeader{NodeId: 1}, Newdir: 1}, c.from, c.to)
+			}()
+			select {
+			case <-renamed:
+			case <-time.After(5 * time.Second):
+				t.Error("the rename waits for the lock of a file that is open here")
+			}
+			wfs.ReleaseHandle(mustOpen(t, opened))
+		})
+	}
+}
+
+// Between two asks for the lock that follows a rename the handle has neither, and a
+// mount that took it over would write without the lock.
+func TestDlmHandoverWaitsForTheLockThatFollows(t *testing.T) {
+	wfs, _ := newWholeFileLocks(t, "file")
+	inode := wfs.inodeToPath.Lookup("/file", 1, false, false, 90, false)
+	fh, readFh, code := wfs.AcquireHandle(context.Background(), inode, syscall.O_RDONLY, 0, 0)
+	if code != fuse.OK {
+		t.Fatalf("open to read: %v", code)
+	}
+	defer wfs.ReleaseHandle(readFh)
+	if why := fh.handoverBlocker(); why != "" {
+		t.Fatalf("a handle without a lock stays: %s", why)
+	}
+	fh.dlmFollows.Store(true)
+	if fh.handoverBlocker() == "" {
+		t.Error("a handle whose lock is still to come crosses")
+	}
+}
+
+// A rename during the read after the lock has the open wait for the lock of the new
+// path, also when that is asked for as soon as the read is done.
+func TestDlmWriteOpenRenamedDuringTheRead(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		wfs, filer := newWholeFileLocks(t, "file", "moved")
+		inode := wfs.inodeToPath.Lookup("/file", 1, false, false, 90, false)
+		filer.held["/moved"] = "another mount"
+		lookup := filer.lookupEntry
+		var once sync.Once
+		filer.lookupEntry = func(r *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+			if filer.holds("/file") {
+				once.Do(func() { moveFileLocally(wfs, inode) })
+			}
+			return lookup(r)
+		}
+		opened := openToWrite(t, wfs, inode)
+		<-filer.refused
+		select {
+		case <-opened:
+			t.Fatal("a write open went on while another mount has the file")
+		case <-time.After(20 * time.Millisecond):
+		}
+		filer.mu.Lock()
+		delete(filer.held, "/moved")
+		filer.mu.Unlock()
+		closeWithLockAtMoved(t, wfs, filer, mustOpen(t, opened))
+	}
+}
+
+// A file renamed again, while another mount has the path it was renamed to first, is
+// locked where it is now.
+func TestDlmLockFollowsASecondRename(t *testing.T) {
+	for _, opening := range []bool{false, true} {
+		t.Run(fmt.Sprintf("with a write open waiting %v", opening), func(t *testing.T) {
+			wfs, filer := newWholeFileLocks(t, "file", "moved", "again")
+			inode := wfs.inodeToPath.Lookup("/file", 1, false, false, 90, false)
+			openFh := mustOpen(t, openToWrite(t, wfs, inode))
+			filer.mu.Lock()
+			filer.held["/moved"] = "another mount"
+			filer.mu.Unlock()
+			movedByAnotherMount(wfs)
+			<-filer.refused
+			var second chan FileHandleId
+			if opening {
+				second = openToWrite(t, wfs, inode)
+			}
+			wfs.onEntryInvalidation(meta_cache.EntryInvalidation{Path: "/moved", RenamedTo: "/again", TsNs: 6, Inode: 90, Crtime: 1})
+			eventually(t, "the lock of the last path", func() bool { return filer.holds("/again") })
+			if opening {
+				wfs.ReleaseHandle(mustOpen(t, second))
+			}
+			eventually(t, "the end of the wait", func() bool { return wfs.GetHandle(openFh).dlmAsk.Load() == nil })
+			wfs.ReleaseHandle(openFh)
+			if filer.holds("/file") || filer.holds("/again") {
+				t.Error("a lock was not given back at the last close")
+			}
+		})
+	}
+}

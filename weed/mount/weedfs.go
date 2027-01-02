@@ -1843,6 +1843,7 @@ func (wfs *WFS) followRename(fh *FileHandle, to util.FullPath, tsNs int64) {
 	// A read-only handle never reaches SetEntry, AddChunks, or truncate
 	// again, so its token refreshes must look up the new name.
 	wfs.readAuth.TrackHandle(to, fh)
+	wfs.lockFollowsRename(fh)
 }
 
 // invalidateOpenFileHandle applies one event to the handle that has the entry

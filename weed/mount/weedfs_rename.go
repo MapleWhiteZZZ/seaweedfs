@@ -923,30 +923,35 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 		}()
 		owner := fmt.Sprintf("mount-%d", wfs.signature)
 
-		// Check if the source file handle already holds a DLM lock on oldPath
-		oldPathAlreadyLocked := false
 		sourceInode, sourceMapped := wfs.inodeToPath.GetInode(oldPath)
 		if !sourceMapped && oldEntry != nil && oldEntry.Attributes != nil {
 			sourceInode = oldEntry.Attributes.Inode
-		}
-		if sourceInode != 0 {
-			if fh, ok := wfs.fhMap.FindFileHandle(sourceInode); ok {
-				lk := wfs.fhLockTable.AcquireLock("renameDLM", fh.fh, util.ExclusiveLock)
-				oldPathAlreadyLocked = fh.dlmLock.Load() != nil
-				wfs.fhLockTable.ReleaseLock(fh.fh, lk)
-			}
 		}
 		targetInode, targetMapped := wfs.inodeToPath.GetInode(newPath)
 		if !targetMapped && newEntry != nil && newEntry.Attributes != nil {
 			targetInode = newEntry.Attributes.Inode
 		}
+		var sourceFh, targetFh *FileHandle
+		if sourceInode != 0 {
+			sourceFh, _ = wfs.fhMap.FindFileHandle(sourceInode)
+		}
 		if targetInode != 0 && targetInode != sourceInode {
-			if targetFh, ok := wfs.fhMap.FindFileHandle(targetInode); ok {
-				targetFhLock := wfs.fhLockTable.AcquireLock("renameDLM", targetFh.fh, util.ExclusiveLock)
-				if newPathLock = targetFh.dlmLock.Swap(nil); newPathLock != nil {
-					newPathLockFh = targetFh
-				}
-				wfs.fhLockTable.ReleaseLock(targetFh.fh, targetFhLock)
+			targetFh, _ = wfs.fhMap.FindFileHandle(targetInode)
+		}
+		// A write open that got the lock of a path after the look at its handle
+		// would keep it until the close, and this would wait for that.
+		endAsks := wfs.claimAsks(sourceFh, targetFh)
+		defer func() { endAsks() }()
+
+		// Check if the source file handle already holds a DLM lock on oldPath
+		oldPathAlreadyLocked := false
+		if sourceFh != nil {
+			lock := sourceFh.dlmLock.Load()
+			oldPathAlreadyLocked = lock != nil && lock.Key() == string(oldPath)
+		}
+		if targetFh != nil {
+			if lock := targetFh.dlmLock.Load(); lock != nil && lock.Key() == string(newPath) && targetFh.dlmLock.CompareAndSwap(lock, nil) {
+				newPathLock, newPathLockFh = lock, targetFh
 			}
 		}
 
@@ -975,6 +980,8 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 			}
 		}
 		glog.V(1).Infof("DLM locks acquired for rename %s => %s (oldPathAlreadyLocked=%v)", oldPath, newPath, oldPathAlreadyLocked)
+		endAsks()
+		endAsks = func() {}
 	}
 
 	// Ensure the source file's metadata exists on the filer before renaming.
@@ -1575,39 +1582,18 @@ func (wfs *WFS) moveRenamedLocally(oldPath, newPath util.FullPath, event *filer_
 			}
 			wfs.fhLockTable.ReleaseLock(fh.fh, noteLock)
 
-			// Migrate the DLM lock from old path to new path so the
-			// lock key matches the current file location. Hold the
-			// fhLockTable to prevent ReleaseHandle from concurrently
-			// stopping the lock during migration. Acquire before
-			// releasing: a failed migration keeps the old lock rather
-			// than leaving the handle unlocked.
-			if wfs.lockClient != nil && oldPath != newPath {
-				fhActiveLock := wfs.fhLockTable.AcquireLock("renameDLM", fh.fh, util.ExclusiveLock)
-				// A write open that found the file at newPath already has locked it there.
-				if oldLock := fh.dlmLock.Load(); oldLock != nil && oldLock.Key() != string(newPath) {
-					var newLock *cluster.LiveLock
-					if newPath == renameNewPath && renameNewPathLock != nil && *renameNewPathLock != nil {
-						// The rename already holds a lock on the target;
-						// adopt it — re-acquiring our own lock would block
-						// until this handle is released.
-						newLock = *renameNewPathLock
-						*renameNewPathLock = nil
-					} else {
-						owner := fmt.Sprintf("mount-%d", wfs.signature)
-						newLock = wfs.lockClient.NewBlockingLongLivedLock(
-							string(newPath), owner, lock_manager.LiveLockTTL,
-						)
-					}
-					if newLock != nil {
-						oldLock.Stop()
-						fh.dlmLock.Store(newLock)
-						glog.V(1).Infof("DLM lock migrated from %s to %s", oldPath, newPath)
-					} else {
-						glog.Warningf("DLM lock migration to %s failed; keeping lock on %s", newPath, oldPath)
-					}
-				}
-				wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+			// The DLM lock goes along, so that its key is the file's path. The
+			// rename itself has the one of its target.
+			if oldLock := fh.dlmLock.Load(); oldLock != nil && fh.hasLeft(oldLock) && newPath == renameNewPath && fh.FullPath() == newPath &&
+				renameNewPathLock != nil && *renameNewPathLock != nil && fh.dlmLock.CompareAndSwap(oldLock, *renameNewPathLock) {
+				*renameNewPathLock = nil
+				oldLock.Stop()
+				glog.V(1).Infof("DLM lock migrated from %s to %s", oldPath, newPath)
 			}
+			// Not in the middle of the last close, which would leave a lock behind.
+			followLock := wfs.fhLockTable.AcquireLock("renameDLM", fh.fh, util.ExclusiveLock)
+			wfs.lockFollowsRename(fh)
+			wfs.fhLockTable.ReleaseLock(fh.fh, followLock)
 		}
 		// invalidate attr and data
 		// wfs.fuseServer.InodeNotify(sourceInode, 0, -1)

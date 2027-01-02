@@ -34,9 +34,10 @@ import (
 // sequential writer without it keeps the ordinary flush. The handle falls
 // back to that flush as well when it is not a pure append over the entry the
 // filer acknowledged (a rewrite, a truncate, a manifest), under the writeback
-// cache, under a -dlm handle lock (AppendToEntry takes a lock of the same
-// name), for an unpublished create (one that is refused goes on as an append,
-// see joinCreatedFile), inline content, a hard link or an encrypted object, and
+// cache, under -dlm (AppendToEntry takes a lock of the same name as the
+// handle's, which may be there or still to follow a rename), for an
+// unpublished create (one that is refused goes on as an append, see
+// joinCreatedFile), inline content, a hard link or an encrypted object, and
 // with a filer that has no AppendToEntry or does not advertise the append
 // conditions.
 //
@@ -172,7 +173,7 @@ func (wfs *WFS) appendFlushBase(fh *FileHandle) (*filer_pb.Entry, bool) {
 // appendsTo reports whether what fh has not published yet can go out as an append
 // through the filer to base: its own base, or the file that joinCreatedFile found.
 func (wfs *WFS) appendsTo(fh *FileHandle, base *filer_pb.Entry) bool {
-	if wfs.option.WritebackCache || fh.dlmLock.Load() != nil || fh.nonAppendWrite || !wfs.fhMap.hasAppendOpen(fh) {
+	if wfs.option.WritebackCache || wfs.lockClient != nil || fh.nonAppendWrite || !wfs.fhMap.hasAppendOpen(fh) {
 		return false
 	}
 	// The filer appends to chunks only: not to inline content nor to a file

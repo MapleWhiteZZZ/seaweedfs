@@ -281,6 +281,13 @@ func peerAppends(fake *appendFiler) {
 	fake.mu.Unlock()
 }
 
+// dropPeerRecord has the filer hold the handle's base again: no other mount wrote.
+func dropPeerRecord(fake *appendFiler) {
+	fake.mu.Lock()
+	fake.stored = appendBaseEntry()
+	fake.mu.Unlock()
+}
+
 // writeOwnRecord writes ownRecord at the end fh knows, as the kernel does for
 // an O_APPEND write.
 func writeOwnRecord(t *testing.T, fh *FileHandle) {
@@ -333,6 +340,22 @@ func wantFileOfThreeRecords(t *testing.T, fh *FileHandle, fake *appendFiler) {
 	}
 	if fh.dirtyMetadata.Load() {
 		t.Fatal("handle still dirty: a later flush would append the record again")
+	}
+}
+
+// wantOwnRecordStored checks the stored file holds the first record, then this
+// mount's, and the handle has nothing left to flush.
+func wantOwnRecordStored(t *testing.T, fh *FileHandle, fake *appendFiler) {
+	t.Helper()
+	stored := fake.entry()
+	if len(stored.Chunks) != 2 || stored.Chunks[0].Offset != 0 || stored.Chunks[1].Offset != int64(len(firstRecord)) {
+		t.Fatalf("stored chunks = %v, want the first record and this mount's", stored.Chunks)
+	}
+	if got, want := stored.Attributes.FileSize, uint64(len(firstRecord)+len(ownRecord)); got != want {
+		t.Fatalf("stored size = %d, want %d", got, want)
+	}
+	if fh.dirtyMetadata.Load() {
+		t.Fatal("handle still dirty after the flush")
 	}
 }
 
@@ -920,6 +943,7 @@ func (grantingLockFiler) DistributedLock(ctx context.Context, req *filer_pb.Lock
 // held the flush is the ordinary one.
 func TestAppendOpenUnderDlmTakesHandleLock(t *testing.T) {
 	wfs, fh, fake := newAppendFlush(t, true)
+	dropPeerRecord(fake)
 	wfs.option.DefaultPermissions = true
 	filers := wfs.option.FilerAddresses
 	startFakeFiler(t, wfs, grantingLockFiler{})
@@ -937,10 +961,49 @@ func TestAppendOpenUnderDlmTakesHandleLock(t *testing.T) {
 	if fh.dlmLock.Load() == nil {
 		t.Fatal("O_APPEND open under -dlm took no handle lock")
 	}
-	flushAppendHandle(wfs, fh)
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("flush = %v, want OK", got)
+	}
 	if n := fake.appends.Load(); n != 0 {
 		t.Fatalf("the flush under the handle lock sent %d appends, want the ordinary flush", n)
 	}
+	wantOwnRecordStored(t, fh, fake)
+}
+
+// The flush is the ordinary one too while the handle lock has yet to follow a
+// rename: an append would wait at the filer for the lock this mount then gets.
+func TestAppendFlushWhileItsLockFollowsARename(t *testing.T) {
+	wfs, fh, fake := newAppendFlush(t, true)
+	dropPeerRecord(fake)
+	wfs.option.DefaultPermissions = true
+	filers := wfs.option.FilerAddresses
+	locks := &wholeFileLocks{createEntryTestServer: &createEntryTestServer{}, refused: make(chan string, 1),
+		held: map[string]string{"/dir/moved": "another mount"}}
+	startFakeFiler(t, wfs, locks)
+	wfs.lockClient = cluster.NewLockClient(wfs.option.GrpcDialOption, wfs.option.FilerAddresses[0])
+	wfs.option.FilerAddresses = filers
+
+	_, openFh, st := wfs.AcquireHandle(context.Background(), fh.inode, syscall.O_WRONLY|syscall.O_APPEND, 0, 0)
+	if st != fuse.OK {
+		t.Fatalf("open = %v, want OK", st)
+	}
+	defer wfs.ReleaseHandle(openFh)
+	wfs.onEntryInvalidation(meta_cache.EntryInvalidation{Path: "/dir/file", RenamedTo: "/dir/moved", TsNs: appendLogTsNs + 1, Inode: appendFileInode})
+	select {
+	case <-locks.refused:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the lock of the new path was not asked for")
+	}
+	if fh.dlmLock.Load() != nil {
+		t.Fatal("the handle has a lock while another mount has the new path")
+	}
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("flush = %v, want OK", got)
+	}
+	if n := fake.appends.Load(); n != 0 {
+		t.Fatalf("the flush sent %d appends, want the ordinary flush", n)
+	}
+	wantOwnRecordStored(t, fh, fake)
 }
 
 // The reply is lost and the read after it fails too: the handle does not know

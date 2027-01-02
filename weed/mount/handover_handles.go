@@ -60,8 +60,9 @@ import (
 //	pendingAttrs                empty: only an unlinked file's handle crosses dirty, and it never flushes.
 //	asyncFlushPending/Uid/Gid   empty: a deferred close flush has to finish first.
 //	dlmLock                     empty: a lease held by a live renewal goroutine of this process.
-//	dlmAsk                      empty: it ends with the open that waits.
+//	dlmAsk                      empty: it ends with the open that waits, or gets dlmLock.
 //	dlmUnread                   empty: set with dlmLock only.
+//	dlmFollows                  empty: the lock is still to come when neither of them is set.
 //	entryChunkGroup, chunkViewStale, reader
 //	                            rebuilt: read state.
 //	former                      dropped: read state of a few seconds, the content of the file before
@@ -93,7 +94,7 @@ func (fh *FileHandle) handoverBlocker() string {
 	switch {
 	case fh.counter <= 0 || fh.asyncFlushPending.Load():
 		return fmt.Sprintf("%s: close flush still deferred", name)
-	case fh.dlmLock.Load() != nil:
+	case fh.dlmAsk.Load() != nil || fh.dlmLock.Load() != nil || fh.dlmFollows.Load():
 		return fmt.Sprintf("%s: holds a distributed lock", name)
 	case fh.dirtyPages.HasPendingUploads():
 		return fmt.Sprintf("%s: dirty pages or uploads in flight", name)

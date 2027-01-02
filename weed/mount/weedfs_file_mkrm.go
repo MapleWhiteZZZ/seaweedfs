@@ -1282,7 +1282,7 @@ func (wfs *WFS) dropVacatedName(rename meta_cache.EntryInvalidation, fileInode u
 // RPC runs on its own: the metadata invalidation worker calls this too.
 func (wfs *WFS) dropNameLease(fh *FileHandle) {
 	if wfs.option.SSES3CSIWrite {
-		if lease := fh.dlmLock.Swap(nil); lease != nil {
+		if lease := fh.dropLock(); lease != nil {
 			go lease.Stop()
 		}
 	}

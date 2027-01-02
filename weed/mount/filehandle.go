@@ -211,12 +211,16 @@ type FileHandle struct {
 	// An empty one is filled by giveLock.
 	dlmLock atomic.Pointer[cluster.LiveLock]
 
-	// dlmAsk is the open that waits for dlmLock at the filer, or reads the entry
-	// after it, if any.
+	// dlmAsk is who waits for dlmLock at the filer, or reads the entry after it,
+	// if any.
 	dlmAsk atomic.Pointer[dlmAsk]
 
 	// dlmUnread is set from when an open gets dlmLock until the entry is read.
 	dlmUnread atomic.Bool
+
+	// dlmFollows is set from when a rename leaves dlmLock behind (see
+	// lockFollowsRename) until the handle needs no lock any more.
+	dlmFollows atomic.Bool
 
 	// remoteInstallMu keeps a remote install from splitting an upload's
 	// append to the entry and its chunk group. An invalidate can
@@ -1047,7 +1051,7 @@ func (fh *FileHandle) ReleaseHandle() {
 
 	// Release distributed lock before cleaning up, so other mounts can
 	// proceed as soon as this handle is done flushing.
-	if lock := fh.dlmLock.Swap(nil); lock != nil {
+	if lock := fh.dropLock(); lock != nil {
 		lock.Stop()
 		glog.V(1).Infof("DLM lock released for inode %d", fh.inode)
 	}
