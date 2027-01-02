@@ -126,7 +126,11 @@ func TestAPlannedStopWith32WritesInFlight(t *testing.T) {
 	view.goOn.Mark()
 	status := map[int]uint8{}
 	for tag, p := range answers(t, cli, writes) {
-		status[block[tag]] = p.SCSIStatusByte()
+		i, sent := block[tag]
+		if !sent {
+			t.Fatalf("an answer for task %d, which is not in flight", tag)
+		}
+		status[i] = p.SCSIStatusByte()
 	}
 	if got, err := waits.Recv(ctx, "the stop", stopped); err != nil || got != nil {
 		t.Fatalf("the stop: %v, %v", got, err)

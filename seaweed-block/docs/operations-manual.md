@@ -806,8 +806,10 @@ until `sudo systemctl restart sw-blockmaster`.
    - **An initiator that takes a new ISID for each login.** libiscsi does this, and QEMU uses it for `iscsi://` disks.
      Its new login does not end its old session. The old session ends when the target sees the end of its
      connection, and after a network cut that can be later than the new login. Until then a write that still waits
-     in the target can land after the new login, for as long as a write may wait (4 seconds). Up to 32 writes of a
-     session can wait at the same time. Linux (`iscsid`) keeps its ISID, so its new login ends the old session first.
+     in the target can land after the new login. Up to 32 writes of a session run at the same time. Each may wait
+     for 4 seconds after it began, but that is no limit for all of them: one that waited for its turn begins later,
+     and one that the disk is writing already is not given up. Linux (`iscsid`) keeps its ISID, so its new login
+     ends the old session first.
    - **Boot.** Discovery records the target with `node.startup = automatic`, so the initiator logs in again at boot,
      possibly before the volume serves. To log in yourself once the volume serves, set it to manual:
      `sudo iscsiadm -m node -T iqn.2026-12.io.seaweedfs:v1 -p 127.0.0.1:3260 --op update -n node.startup -v manual`.
