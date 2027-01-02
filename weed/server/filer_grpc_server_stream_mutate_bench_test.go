@@ -3,7 +3,6 @@ package weed_server
 import (
 	"context"
 	"io"
-	"net"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -127,10 +126,7 @@ func (s *fakeConcurrentFilerServer) StreamMutateEntry(stream grpc.BidiStreamingS
 // startFakeConcurrentFilerServer spins up the concurrent-handler variant.
 func startFakeConcurrentFilerServer(t testing.TB, serviceDelay time.Duration, concurrency int) (string, *fakeConcurrentFilerServer, func()) {
 	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	lis := listenLocal(t)
 	srv := grpc.NewServer()
 	fake := &fakeConcurrentFilerServer{serviceDelay: serviceDelay, concurrency: concurrency}
 	filer_pb.RegisterSeaweedFilerServer(srv, fake)
@@ -209,10 +205,7 @@ func (s *fakeSchedulerFilerServer) StreamMutateEntry(stream grpc.BidiStreamingSe
 
 func startFakeSchedulerFilerServer(t testing.TB, serviceDelay time.Duration, concurrency int) (string, *fakeSchedulerFilerServer, func()) {
 	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	lis := listenLocal(t)
 	srv := grpc.NewServer()
 	fake := &fakeSchedulerFilerServer{serviceDelay: serviceDelay, concurrency: concurrency}
 	filer_pb.RegisterSeaweedFilerServer(srv, fake)
@@ -227,10 +220,7 @@ func startFakeSchedulerFilerServer(t testing.TB, serviceDelay time.Duration, con
 // request service delay, returns the dial target and a shutdown func.
 func startFakeFilerServer(t testing.TB, serviceDelay time.Duration) (string, *fakeFilerServer, func()) {
 	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	lis := listenLocal(t)
 	srv := grpc.NewServer()
 	fake := &fakeFilerServer{serviceDelay: serviceDelay}
 	filer_pb.RegisterSeaweedFilerServer(srv, fake)

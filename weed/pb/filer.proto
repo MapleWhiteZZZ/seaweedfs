@@ -630,6 +630,7 @@ message LinkEntryRequest {
     string new_name = 5;
     repeated int32 signatures = 6;
     bool is_moved = 7; // set on a forwarded request so the owner applies it locally
+    int64 old_commit_ts_ns = 8; // commit_ts_ns of the file where the request was forwarded: the owner waits for it
 }
 // A file that is not there is NOT_FOUND, another one than inode
 // FAILED_PRECONDITION, and one that never holds still ABORTED.
@@ -896,14 +897,18 @@ message StatisticsResponse {
 message PingRequest {
     string target = 1; // default to ping itself
     string target_type = 2;
+    bool with_log_ts_ns = 3; // filers that ask each other for the time leave it out: log_ts_ns can wait for that
 }
 message PingResponse {
     int64 start_time_ns = 1;
     int64 remote_time_ns = 2;
     int64 stop_time_ns = 3;
+    int64 log_ts_ns = 4; // how far the metadata log of this filer has come, by the clock that stamps its changes
+    int64 log_complete_ts_ns = 5; // the log has every change up to here, also those of the other filers on the store
 }
 
 message GetFilerConfigurationRequest {
+    bytes challenge = 1; // random, for the filer to prove with that it has the signing key
 }
 message GetFilerConfigurationResponse {
     repeated string masters = 1;
@@ -923,6 +928,7 @@ message GetFilerConfigurationResponse {
     string digest = 16; // "md5" or "sha256": the hash behind ETags and chunk digests
     repeated string capabilities = 17; // guarantees a caller may require of the filer, such as "lock-required-mark"
     string meta_log_collection = 18; // where this filer keeps its metadata logs
+    repeated bytes proofs = 19; // one per signing key, over the challenge and the gRPC address that this filer registers
 }
 
 message SubscribeMetadataRequest {

@@ -351,6 +351,8 @@ core/storage/wal_write_hold.go	WithWALWriteHold	context.WithDeadline	1	availabil
 core/storage/walstore.go	WALStore.admitExtentWrite	time.After	1	control-timer	NONE: outside-model-scope: Local operation timing and protocol budgets at this site are outside the signed Block12 transitions.	held extent write's hard-mark re-check
 core/storage/walstore.go	WALStore.tryCaptureLockWhileHeld	time.Now().Add	1	per-call	NONE: outside-model-scope: Local operation timing and protocol budgets at this site are outside the signed Block12 transitions.	the barrier's bounded try for its lock while the flusher hold is on
 core/storage/walstore.go	WALStore.lockCaptureExclusive	time.NewTimer	1	per-call	NONE: outside-model-scope: Local operation timing and protocol budgets at this site are outside the signed Block12 transitions.	the rewrite's wait for the exclusive capture lock, to the write deadline
+core/storage/walstore.go	WALStore.awaitRoomV3	time.NewTimer	1	per-call	NONE: outside-model-scope: Local operation timing and protocol budgets at this site are outside the signed Block12 transitions.	one replicated entry's wait for log space; the primary gives a write to a replica up after as long
+core/storage/walstore.go	WALStore.awaitRoomV3	time.After	1	control-timer	NONE: outside-model-scope: Local operation timing and protocol budgets at this site are outside the signed Block12 transitions.	log space re-check poll
 core/transport/barrier.go	sendBarrierReq	SetDeadline	1	per-call	NONE: no model row maps this file yet	one connection exchange or frame
 core/transport/barrier.go	recvBarrierResp	SetDeadline	1	per-call	NONE: no model row maps this file yet	one connection exchange or frame
 core/transport/catchup_sender.go	BlockExecutor.doCatchUp	SetDeadline	1	per-call	ReplicationPeer.CatchUp	catch-up lane start
@@ -361,6 +363,7 @@ core/transport/executor.go	BlockExecutor.walShipperEntryFor	SetWriteDeadline	1	p
 core/transport/executor.go	BlockExecutor.PublishRecoveryPrefix	SetDeadline	1	per-call	NONE: no model row maps this file yet	one connection exchange or frame
 core/transport/rebuild_sender.go	BlockExecutor.doRebuild	SetDeadline	1	per-call	ReplicationPeer.Rebuild	one connection exchange or frame
 core/transport/rebuild_sender.go	BlockExecutor.doRebuild	SetDeadline	2	per-call	ReplicationPeer.Rebuild	one connection exchange or frame
+core/transport/replica.go	ReplicaListener.Stop	SetReadDeadline	1	control-timer	FencingRound.Recv; ReplicationPeer.CatchUp; ReplicationPeer.Rebuild; ReplicationPeer.Ship	a time in the past, not a budget: it ends the next read of a connection when the listener stops
 core/transport/replica.go	ReplicaListener.floorAndDrain	time.AfterFunc	1	per-call	FencingRound.Recv; ReplicationPeer.CatchUp; ReplicationPeer.Rebuild; ReplicationPeer.Ship	one drain wait of the replica listener
 core/transport/wal_shipper.go	WalShipper.DrainBacklog	time.After	1	control-timer	NONE: no model row maps this file yet	idle pause between drain rounds
 core/transport/wal_shipper.go	WalShipper.DrainBacklog	time.After	2	control-timer	NONE: no model row maps this file yet	idle pause between drain rounds

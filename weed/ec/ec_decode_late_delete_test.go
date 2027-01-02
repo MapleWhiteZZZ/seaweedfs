@@ -26,6 +26,7 @@ type decodingVolumeServer struct {
 	volume_server_pb.UnimplementedVolumeServerServer
 	mu       sync.Mutex
 	journal  []types.NeedleId
+	index    []byte // the .ecx; without it, one of a live needle
 	mounted  bool
 	unsynced []string // deleted in the decoded volume
 	deleted  []string // the same, and on disk
@@ -34,15 +35,32 @@ type decodingVolumeServer struct {
 	exposed  bool // shards were unmounted while it took some
 	purged   bool
 
+	noLive        bool // in the index, says the server
+	noShards      bool // none on its disks either
 	failMounts    bool
 	failJournal   bool
 	failUnmounts  int // how many unmounts fail, after taking the shards down
 	volumeDeleted bool
 }
 
-func (s *decodingVolumeServer) CopyFile(_ *volume_server_pb.CopyFileRequest, stream volume_server_pb.VolumeServer_CopyFileServer) error {
+func (s *decodingVolumeServer) CopyFile(req *volume_server_pb.CopyFileRequest, stream volume_server_pb.VolumeServer_CopyFileServer) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.noShards || s.purged {
+		return nil
+	}
+	if req.Ext == ".ecx" {
+		index := s.index
+		if index == nil {
+			index = ecxOf(4, 100)
+		}
+		for chunk := range slices.Chunk(index[:min(uint64(len(index)), req.StopOffset)], 7) {
+			if err := stream.Send(&volume_server_pb.CopyFileResponse{FileContent: chunk}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	if s.failJournal {
 		return status.Error(codes.Unavailable, "no journal")
 	}
@@ -56,12 +74,25 @@ func (s *decodingVolumeServer) CopyFile(_ *volume_server_pb.CopyFileRequest, str
 func (s *decodingVolumeServer) VolumeEcShardsToVolume(context.Context, *volume_server_pb.VolumeEcShardsToVolumeRequest) (*volume_server_pb.VolumeEcShardsToVolumeResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.noLive {
+		return nil, status.Error(codes.FailedPrecondition, erasure_coding.EcNoLiveEntriesSubstring)
+	}
 	s.journal = append(s.journal, 2)
 	return &volume_server_pb.VolumeEcShardsToVolumeResponse{}, nil
 }
 
+func (s *decodingVolumeServer) VolumeEcShardsCopy(context.Context, *volume_server_pb.VolumeEcShardsCopyRequest) (*volume_server_pb.VolumeEcShardsCopyResponse, error) {
+	return &volume_server_pb.VolumeEcShardsCopyResponse{}, nil
+}
+
 func (s *decodingVolumeServer) VolumeMount(context.Context, *volume_server_pb.VolumeMountRequest) (*volume_server_pb.VolumeMountResponse, error) {
 	return &volume_server_pb.VolumeMountResponse{}, nil
+}
+
+func (s *decodingVolumeServer) VolumeStatus(context.Context, *volume_server_pb.VolumeStatusRequest) (*volume_server_pb.VolumeStatusResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return &volume_server_pb.VolumeStatusResponse{IsReadOnly: s.readonly}, nil
 }
 
 func (s *decodingVolumeServer) VolumeMarkReadonly(_ context.Context, req *volume_server_pb.VolumeMarkReadonlyRequest) (*volume_server_pb.VolumeMarkReadonlyResponse, error) {
@@ -142,7 +173,7 @@ func (s *decodingVolumeServer) VolumeEcShardsDelete(context.Context, *volume_ser
 }
 
 // startDecodingVolumeServer serves the whole volume 5 from one server.
-func startDecodingVolumeServer(t *testing.T, server *decodingVolumeServer) (*Env, *master_pb.TopologyInfo) {
+func startDecodingVolumeServer(t *testing.T, server volume_server_pb.VolumeServerServer) (*Env, *master_pb.TopologyInfo) {
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -243,6 +274,146 @@ func TestEcDecodeMountsTheShardsOfTheOtherServersAgain(t *testing.T) {
 		}
 		if !servers[0].mounted || !servers[2].mounted || servers[1].mounted {
 			t.Fatalf("mounted again: %v, %v, want both", servers[0].mounted, servers[2].mounted)
+		}
+	}
+}
+
+// ecxOf returns an index of the needles from 1 on with these sizes.
+func ecxOf(offsetSize int, sizes ...types.Size) (index []byte) {
+	for i, size := range sizes {
+		row := make([]byte, types.NeedleIdSize+offsetSize+types.SizeSize)
+		types.NeedleIdToBytes(row, types.NeedleId(i+1))
+		row[types.NeedleIdSize+3] = byte(i + 1)
+		types.SizeToBytes(row[types.NeedleIdSize+offsetSize:], size)
+		index = append(index, row...)
+	}
+	return index
+}
+
+// An ec.rebuild moves the deletes of a server from its .ecj into its .ecx.
+func TestEcDecodeKeepsTheDeletesInTheIndexOfAnyServer(t *testing.T) {
+	for _, offsetSize := range []int{4, 5} {
+		sizes := slices.Repeat([]types.Size{100}, 16*17)
+		sizes[4], sizes[6], sizes[7] = types.TombstoneFileSize, types.TombstoneFileSize, 0
+		server := &decodingVolumeServer{index: ecxOf(offsetSize, sizes...), mounted: true}
+		env, topology := startDecodingVolumeServer(t, server)
+		if err := DoEcDecode(env, topology, "", 5, types.HardDriveType, false, nil); err != nil {
+			t.Fatal(err)
+		}
+		slices.Sort(server.deleted)
+		var want []string
+		for _, id := range []uint64{2, 3, 5, 7} { // 2 and 3 while the decode ran
+			want = append(want, needle.NewFileId(5, id, 0).String())
+		}
+		if !slices.Equal(server.deleted, want) {
+			t.Errorf("offsets of %d bytes: deleted in the decoded volume: %v, want %v", offsetSize, server.deleted, want)
+		}
+	}
+}
+
+func TestEcDecodeDeletesNothingByAnIndexItCannotRead(t *testing.T) {
+	index := ecxOf(4, 100, types.TombstoneFileSize, 100)
+	for name, content := range map[string][]byte{
+		"cut off":    index[:len(index)-3],
+		"not sorted": append(ecxOf(4, 100, 100), index...),
+	} {
+		server := &decodingVolumeServer{index: content, mounted: true}
+		env, topology := startDecodingVolumeServer(t, server)
+		if err := DoEcDecode(env, topology, "", 5, types.HardDriveType, false, nil); err == nil {
+			t.Errorf("%s: no error", name)
+		}
+		if len(server.unsynced) > 0 || server.purged || !server.mounted {
+			t.Errorf("%s: deleted %v, shards deleted %v, mounted %v; want none, false, true", name, server.unsynced, server.purged, server.mounted)
+		}
+	}
+}
+
+// A cut-off index can read as whole rows of the other size, or end between rows.
+func TestEcDecodeStopsAtAnIndexOfAnotherSize(t *testing.T) {
+	type cut struct{ rowSize, rows, size int }
+	var cuts []cut
+	for _, rowSize := range []int{16, 17} {
+		for rows := 1; rows <= 6; rows++ {
+			for size := 1; size < rows*rowSize; size++ {
+				cuts = append(cuts, cut{rowSize, rows, size})
+			}
+		}
+	}
+	servers := []*decodingVolumeServer{{}, {}, {}}
+	holders := make(map[pb.ServerAddress]*erasure_coding.ShardsInfo)
+	var env *Env
+	var target pb.ServerAddress
+	for _, server := range servers {
+		var topology *master_pb.TopologyInfo
+		env, topology = startDecodingVolumeServer(t, server)
+		shards, _ := collectEcNodeShardsInfo(topology, 5)
+		maps.Copy(holders, shards)
+		for target = range shards {
+		}
+	}
+	for _, c := range cuts {
+		// Over 8 MB, the size field read one byte off has the sign bit set.
+		index := ecxOf(c.rowSize-types.NeedleIdSize-types.SizeSize, slices.Repeat([]types.Size{9 << 20}, c.rows)...)
+		for i, server := range servers {
+			*server = decodingVolumeServer{index: index, mounted: true}
+			if i == 1 {
+				server.index = index[:c.size]
+			}
+		}
+		if err := finishDeletesOfDecodedVolume(env.GrpcDialOption, target, holders, "", 5); err == nil {
+			t.Errorf("%d rows of %d bytes cut to %d: no error", c.rows, c.rowSize, c.size)
+		}
+		for i, server := range servers {
+			if len(server.unsynced) > 0 || !server.mounted {
+				t.Errorf("%d rows of %d bytes cut to %d: server %d deleted %v, mounted %v", c.rows, c.rowSize, c.size, i, server.unsynced, server.mounted)
+			}
+		}
+	}
+}
+
+// The index of a server that ran out of space can be empty.
+func TestEcDecodeIgnoresAnEmptyIndex(t *testing.T) {
+	index := ecxOf(4, 100, types.TombstoneFileSize, 100)
+	for _, indexes := range [][][]byte{{{}, index, index}, {index, {}, index}, {{}, {}, {}}} {
+		holders := make([]pb.ServerAddress, 0, len(indexes))
+		var env *Env
+		for _, content := range indexes {
+			var topology *master_pb.TopologyInfo
+			env, topology = startDecodingVolumeServer(t, &decodingVolumeServer{index: content})
+			shards, _ := collectEcNodeShardsInfo(topology, 5)
+			holders = slices.AppendSeq(holders, maps.Keys(shards))
+		}
+		deleted, err := collectEcDeletes(env.GrpcDialOption, holders, "", 5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, found := deleted[2]; found == (len(indexes[2]) == 0) {
+			t.Errorf("deleted: %v", deleted)
+		}
+	}
+}
+
+// An index cut off after its deleted needles has no live ones, and the shards of
+// a volume without live needles are deleted undecoded.
+func TestEcDecodeKeepsTheShardsIfTheIndexLostTheLiveNeedles(t *testing.T) {
+	index := ecxOf(4, types.TombstoneFileSize, 100)
+	for _, size := range []int{len(index) / 2, len(index)} {
+		servers := []*decodingVolumeServer{{index: index[:size], noLive: true}, {index: index, noLive: true}}
+		var env *Env
+		var topology *master_pb.TopologyInfo
+		for _, server := range servers {
+			var one *master_pb.TopologyInfo
+			env, one = startDecodingVolumeServer(t, server)
+			if topology == nil {
+				topology = one
+				continue
+			}
+			rack := topology.DataCenterInfos[0].RackInfos[0]
+			rack.DataNodeInfos = append(rack.DataNodeInfos, one.DataCenterInfos[0].RackInfos[0].DataNodeInfos...)
+		}
+		err := DoEcDecode(env, topology, "", 5, types.HardDriveType, false, nil)
+		if complete := size == len(index); (err == nil) != complete || servers[0].purged != complete || servers[1].purged != complete {
+			t.Errorf("index of %d of %d bytes: shards deleted %v, %v: %v", size, len(index), servers[0].purged, servers[1].purged, err)
 		}
 	}
 }

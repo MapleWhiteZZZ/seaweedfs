@@ -41,8 +41,7 @@ func newBucketMountServer(t *testing.T) (fs *FilerServer, client *mountTestRemot
 	}
 	store.entries["/buckets/b/dir/f"] = remoteOnlyFileEntry("/buckets/b/dir/f")
 
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
+	listener := listenLocal(t)
 	fs.option.Host = pb.NewServerAddressWithGrpcPort("127.0.0.1:1", listener.Addr().(*net.TCPAddr).Port)
 	fs.grpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
 	fs.filer.EndMountsUnder = fs.endMountsUnder

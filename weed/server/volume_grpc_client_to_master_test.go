@@ -59,10 +59,7 @@ func (s *fakeLeaderConfigServer) GetMasterConfiguration(_ context.Context, _ *ma
 
 func startFakeMasterServerForLeaderLookup(t *testing.T, srv master_pb.SeaweedServer) pb.ServerAddress {
 	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	lis := listenLocal(t)
 	grpcServer := grpc.NewServer()
 	master_pb.RegisterSeaweedServer(grpcServer, srv)
 	go func() { _ = grpcServer.Serve(lis) }()
@@ -462,10 +459,7 @@ func TestRefreshLeaderFromPeersClearsLeaderWithoutAnswer(t *testing.T) {
 // just a connection that never becomes usable.
 func startUnresponsiveMaster(t *testing.T) pb.ServerAddress {
 	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	lis := listenLocal(t)
 	t.Cleanup(func() { _ = lis.Close() })
 	return fakeMasterAddress(lis.Addr())
 }
@@ -545,10 +539,7 @@ func (f *switchableFollower) GetMasterConfiguration(_ context.Context, _ *master
 // its seed list after the failure.
 func TestHeartbeatAfterLosingLeaderDialsTheNewLeader(t *testing.T) {
 	oldLeader := &fakeHeartbeatMaster{heartbeats: make(chan *master_pb.Heartbeat, 8)}
-	oldLis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	oldLis := listenLocal(t)
 	oldServer := grpc.NewServer()
 	master_pb.RegisterSeaweedServer(oldServer, oldLeader)
 	go func() { _ = oldServer.Serve(oldLis) }()

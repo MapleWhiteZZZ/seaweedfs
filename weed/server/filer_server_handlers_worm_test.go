@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -389,10 +388,7 @@ func TestCreateAtOwnerKeepsWriteOnceFile(t *testing.T) {
 		{name: "created write-once", absent: true, change: func(entry *filer.Entry) { entry.WORMEnforcedAtTsNs = time.Now().UnixNano() }, kept: true, requests: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			listener, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
-			}
+			listener := listenLocal(t)
 			store := newRenameTestStore()
 			owner, sender := newShardTestFilerOn(t, "127.0.0.1:1", store), newShardTestFiler(t, "127.0.0.1:1")
 			for _, fs := range []*FilerServer{owner, sender} {
@@ -423,7 +419,7 @@ func TestCreateAtOwnerKeepsWriteOnceFile(t *testing.T) {
 			sender.bucketShards.version, sender.bucketShards.leaseEnd = 1, time.Now().Add(time.Hour)
 			sender.bucketShards.shards = map[string]*master_pb.BucketShard{"files": {Bucket: "files", Version: 1, Owner: string(address)}}
 
-			err = sender.createEntryAtOwner(ctx, stored("new"), 255)
+			err := sender.createEntryAtOwner(ctx, stored("new"), 255)
 			if errors.Is(err, ErrWormEnforced) != tc.kept || !tc.kept && err != nil {
 				t.Errorf("create: %v", err)
 			}

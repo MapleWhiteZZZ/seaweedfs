@@ -3,7 +3,6 @@ package weed_server
 import (
 	"context"
 	"io"
-	"net"
 	"reflect"
 	"sync"
 	"testing"
@@ -306,10 +305,7 @@ func newScopeSubscriptionGRPCServerWithService(t *testing.T, serviceFactory func
 	v.Set("jwt.filer_signing.subscribe.key", scopeSubscriptionSubscribeKey)
 	t.Cleanup(func() { v.Set("jwt.filer_signing.subscribe.key", previousSubscribeKey) })
 
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	listener := listenLocal(t)
 	server := grpc.NewServer(h.fs.grpcScope.ServerOptions()...)
 	service := filer_pb.SeaweedFilerServer(h.fs)
 	if serviceFactory != nil {

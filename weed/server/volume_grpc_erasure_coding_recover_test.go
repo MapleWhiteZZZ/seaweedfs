@@ -56,10 +56,7 @@ const refusedPort = 1
 // grpc port, stopping the server on test cleanup.
 func serveGrpc(t *testing.T, register func(*grpc.Server)) int {
 	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	lis := listenLocal(t)
 	address := lis.Addr().String()
 	pb.InvalidateGrpcConnection(address)
 	srv := grpc.NewServer()
@@ -133,10 +130,7 @@ func TestFetchEcIndexFromPeers_CopiesIndexOverGrpc(t *testing.T) {
 	}
 
 	// Serve the source over a real TCP gRPC listener.
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	lis := listenLocal(t)
 	grpcServer := grpc.NewServer()
 	volume_server_pb.RegisterVolumeServerServer(grpcServer, &VolumeServer{store: srcStore})
 	go grpcServer.Serve(lis)
@@ -193,10 +187,7 @@ func TestFetchEcIndexFromPeers_SkipsPeerWithoutIndex(t *testing.T) {
 	srcDir := filepath.Join(t.TempDir(), "src")
 	srcStore := newRecoverTestStore(t, srcDir)
 
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	lis := listenLocal(t)
 	grpcServer := grpc.NewServer()
 	volume_server_pb.RegisterVolumeServerServer(grpcServer, &VolumeServer{store: srcStore})
 	go grpcServer.Serve(lis)

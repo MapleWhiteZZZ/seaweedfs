@@ -34,10 +34,7 @@ func startEcCopySource(t *testing.T, srcDir string) string {
 
 func serveEcCopySource(t *testing.T, srv volume_server_pb.VolumeServerServer) string {
 	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	lis := listenLocal(t)
 	grpcServer := grpc.NewServer()
 	volume_server_pb.RegisterVolumeServerServer(grpcServer, srv)
 	go grpcServer.Serve(lis)

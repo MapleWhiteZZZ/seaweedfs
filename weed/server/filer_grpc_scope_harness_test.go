@@ -11,6 +11,7 @@ import (
 	"time"
 
 	jwt "github.com/golang-jwt/jwt/v5"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"google.golang.org/grpc"
@@ -281,6 +282,18 @@ type scopeHarness struct {
 	addr  string
 }
 
+// listenLocal listens on a free port for a test server. An earlier test can have left
+// a failed connection to that port in the cache, which fails every call for a while.
+func listenLocal(t testing.TB) net.Listener {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	pb.InvalidateGrpcConnection(listener.Addr().String())
+	return listener
+}
+
 func newScopeHarness(t *testing.T) *scopeHarness {
 	t.Helper()
 	fake := newScopeFakeFiler()
@@ -289,10 +302,7 @@ func newScopeHarness(t *testing.T) *scopeHarness {
 	h.scope = newFilerGrpcScope(scopeConfig{
 		signingKey: func() security.SigningKey { return security.SigningKey(h.key.Load().(string)) },
 	}, fake)
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	listener := listenLocal(t)
 	server := grpc.NewServer(h.scope.ServerOptions()...)
 	filer_pb.RegisterSeaweedFilerServer(server, fake)
 	go func() { _ = server.Serve(listener) }()

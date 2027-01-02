@@ -3029,7 +3029,8 @@ type LinkEntryRequest struct {
 	NewDirectory  string  `protobuf:"bytes,4,opt,name=new_directory,json=newDirectory,proto3" json:"new_directory,omitempty"`
 	NewName       string  `protobuf:"bytes,5,opt,name=new_name,json=newName,proto3" json:"new_name,omitempty"`
 	Signatures    []int32 `protobuf:"varint,6,rep,packed,name=signatures,proto3" json:"signatures,omitempty"`
-	IsMoved       bool    `protobuf:"varint,7,opt,name=is_moved,json=isMoved,proto3" json:"is_moved,omitempty"` // set on a forwarded request so the owner applies it locally
+	IsMoved       bool    `protobuf:"varint,7,opt,name=is_moved,json=isMoved,proto3" json:"is_moved,omitempty"`                       // set on a forwarded request so the owner applies it locally
+	OldCommitTsNs int64   `protobuf:"varint,8,opt,name=old_commit_ts_ns,json=oldCommitTsNs,proto3" json:"old_commit_ts_ns,omitempty"` // commit_ts_ns of the file where the request was forwarded: the owner waits for it
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3111,6 +3112,13 @@ func (x *LinkEntryRequest) GetIsMoved() bool {
 		return x.IsMoved
 	}
 	return false
+}
+
+func (x *LinkEntryRequest) GetOldCommitTsNs() int64 {
+	if x != nil {
+		return x.OldCommitTsNs
+	}
+	return 0
 }
 
 // A file that is not there is NOT_FOUND, another one than inode
@@ -5128,6 +5136,7 @@ type PingRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Target        string                 `protobuf:"bytes,1,opt,name=target,proto3" json:"target,omitempty"` // default to ping itself
 	TargetType    string                 `protobuf:"bytes,2,opt,name=target_type,json=targetType,proto3" json:"target_type,omitempty"`
+	WithLogTsNs   bool                   `protobuf:"varint,3,opt,name=with_log_ts_ns,json=withLogTsNs,proto3" json:"with_log_ts_ns,omitempty"` // filers that ask each other for the time leave it out: log_ts_ns can wait for that
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -5176,13 +5185,22 @@ func (x *PingRequest) GetTargetType() string {
 	return ""
 }
 
+func (x *PingRequest) GetWithLogTsNs() bool {
+	if x != nil {
+		return x.WithLogTsNs
+	}
+	return false
+}
+
 type PingResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	StartTimeNs   int64                  `protobuf:"varint,1,opt,name=start_time_ns,json=startTimeNs,proto3" json:"start_time_ns,omitempty"`
-	RemoteTimeNs  int64                  `protobuf:"varint,2,opt,name=remote_time_ns,json=remoteTimeNs,proto3" json:"remote_time_ns,omitempty"`
-	StopTimeNs    int64                  `protobuf:"varint,3,opt,name=stop_time_ns,json=stopTimeNs,proto3" json:"stop_time_ns,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	StartTimeNs     int64                  `protobuf:"varint,1,opt,name=start_time_ns,json=startTimeNs,proto3" json:"start_time_ns,omitempty"`
+	RemoteTimeNs    int64                  `protobuf:"varint,2,opt,name=remote_time_ns,json=remoteTimeNs,proto3" json:"remote_time_ns,omitempty"`
+	StopTimeNs      int64                  `protobuf:"varint,3,opt,name=stop_time_ns,json=stopTimeNs,proto3" json:"stop_time_ns,omitempty"`
+	LogTsNs         int64                  `protobuf:"varint,4,opt,name=log_ts_ns,json=logTsNs,proto3" json:"log_ts_ns,omitempty"`                           // how far the metadata log of this filer has come, by the clock that stamps its changes
+	LogCompleteTsNs int64                  `protobuf:"varint,5,opt,name=log_complete_ts_ns,json=logCompleteTsNs,proto3" json:"log_complete_ts_ns,omitempty"` // the log has every change up to here, also those of the other filers on the store
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *PingResponse) Reset() {
@@ -5236,8 +5254,23 @@ func (x *PingResponse) GetStopTimeNs() int64 {
 	return 0
 }
 
+func (x *PingResponse) GetLogTsNs() int64 {
+	if x != nil {
+		return x.LogTsNs
+	}
+	return 0
+}
+
+func (x *PingResponse) GetLogCompleteTsNs() int64 {
+	if x != nil {
+		return x.LogCompleteTsNs
+	}
+	return 0
+}
+
 type GetFilerConfigurationRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
+	Challenge     []byte                 `protobuf:"bytes,1,opt,name=challenge,proto3" json:"challenge,omitempty"` // random, for the filer to prove with that it has the signing key
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -5272,6 +5305,13 @@ func (*GetFilerConfigurationRequest) Descriptor() ([]byte, []int) {
 	return file_filer_proto_rawDescGZIP(), []int{60}
 }
 
+func (x *GetFilerConfigurationRequest) GetChallenge() []byte {
+	if x != nil {
+		return x.Challenge
+	}
+	return nil
+}
+
 type GetFilerConfigurationResponse struct {
 	state              protoimpl.MessageState `protogen:"open.v1"`
 	Masters            []string               `protobuf:"bytes,1,rep,name=masters,proto3" json:"masters,omitempty"`
@@ -5291,6 +5331,7 @@ type GetFilerConfigurationResponse struct {
 	Digest             string                 `protobuf:"bytes,16,opt,name=digest,proto3" json:"digest,omitempty"`                                                  // "md5" or "sha256": the hash behind ETags and chunk digests
 	Capabilities       []string               `protobuf:"bytes,17,rep,name=capabilities,proto3" json:"capabilities,omitempty"`                                      // guarantees a caller may require of the filer, such as "lock-required-mark"
 	MetaLogCollection  string                 `protobuf:"bytes,18,opt,name=meta_log_collection,json=metaLogCollection,proto3" json:"meta_log_collection,omitempty"` // where this filer keeps its metadata logs
+	Proofs             [][]byte               `protobuf:"bytes,19,rep,name=proofs,proto3" json:"proofs,omitempty"`                                                  // one per signing key, over the challenge and the gRPC address that this filer registers
 	unknownFields      protoimpl.UnknownFields
 	sizeCache          protoimpl.SizeCache
 }
@@ -5442,6 +5483,13 @@ func (x *GetFilerConfigurationResponse) GetMetaLogCollection() string {
 		return x.MetaLogCollection
 	}
 	return ""
+}
+
+func (x *GetFilerConfigurationResponse) GetProofs() [][]byte {
+	if x != nil {
+		return x.Proofs
+	}
+	return nil
 }
 
 type SubscribeMetadataRequest struct {
@@ -9315,7 +9363,7 @@ const file_filer_proto_rawDesc = "" +
 	"\x13UpdateEntryResponse\x12J\n" +
 	"\x0emetadata_event\x18\x01 \x01(\v2#.filer_pb.SubscribeMetadataResponseR\rmetadataEvent\x12\x1a\n" +
 	"\tlog_ts_ns\x18\x02 \x01(\x03R\alogTsNs\x12#\n" +
-	"\rlog_signature\x18\x03 \x01(\x05R\flogSignature\"\xe3\x01\n" +
+	"\rlog_signature\x18\x03 \x01(\x05R\flogSignature\"\x8c\x02\n" +
 	"\x10LinkEntryRequest\x12#\n" +
 	"\rold_directory\x18\x01 \x01(\tR\foldDirectory\x12\x19\n" +
 	"\bold_name\x18\x02 \x01(\tR\aoldName\x12\x14\n" +
@@ -9325,7 +9373,8 @@ const file_filer_proto_rawDesc = "" +
 	"\n" +
 	"signatures\x18\x06 \x03(\x05R\n" +
 	"signatures\x12\x19\n" +
-	"\bis_moved\x18\a \x01(\bR\aisMoved\"\x83\x01\n" +
+	"\bis_moved\x18\a \x01(\bR\aisMoved\x12'\n" +
+	"\x10old_commit_ts_ns\x18\b \x01(\x03R\roldCommitTsNs\"\x83\x01\n" +
 	"\x11LinkEntryResponse\x125\n" +
 	"\x06source\x18\x01 \x01(\v2\x1d.filer_pb.UpdateEntryResponseR\x06source\x127\n" +
 	"\acreated\x18\x02 \x01(\v2\x1d.filer_pb.CreateEntryResponseR\acreated\"\xda\x01\n" +
@@ -9522,17 +9571,21 @@ const file_filer_proto_rawDesc = "" +
 	"\n" +
 	"file_count\x18\x06 \x01(\x04R\tfileCount\x12,\n" +
 	"\x12logical_total_size\x18\a \x01(\x04R\x10logicalTotalSize\x12*\n" +
-	"\x11logical_used_size\x18\b \x01(\x04R\x0flogicalUsedSize\"F\n" +
+	"\x11logical_used_size\x18\b \x01(\x04R\x0flogicalUsedSize\"k\n" +
 	"\vPingRequest\x12\x16\n" +
 	"\x06target\x18\x01 \x01(\tR\x06target\x12\x1f\n" +
 	"\vtarget_type\x18\x02 \x01(\tR\n" +
-	"targetType\"z\n" +
+	"targetType\x12#\n" +
+	"\x0ewith_log_ts_ns\x18\x03 \x01(\bR\vwithLogTsNs\"\xc3\x01\n" +
 	"\fPingResponse\x12\"\n" +
 	"\rstart_time_ns\x18\x01 \x01(\x03R\vstartTimeNs\x12$\n" +
 	"\x0eremote_time_ns\x18\x02 \x01(\x03R\fremoteTimeNs\x12 \n" +
 	"\fstop_time_ns\x18\x03 \x01(\x03R\n" +
-	"stopTimeNs\"\x1e\n" +
-	"\x1cGetFilerConfigurationRequest\"\xd4\x04\n" +
+	"stopTimeNs\x12\x1a\n" +
+	"\tlog_ts_ns\x18\x04 \x01(\x03R\alogTsNs\x12+\n" +
+	"\x12log_complete_ts_ns\x18\x05 \x01(\x03R\x0flogCompleteTsNs\"<\n" +
+	"\x1cGetFilerConfigurationRequest\x12\x1c\n" +
+	"\tchallenge\x18\x01 \x01(\fR\tchallenge\"\xec\x04\n" +
 	"\x1dGetFilerConfigurationResponse\x12\x18\n" +
 	"\amasters\x18\x01 \x03(\tR\amasters\x12 \n" +
 	"\vreplication\x18\x02 \x01(\tR\vreplication\x12\x1e\n" +
@@ -9556,7 +9609,8 @@ const file_filer_proto_rawDesc = "" +
 	"\rminor_version\x18\x0f \x01(\x05R\fminorVersion\x12\x16\n" +
 	"\x06digest\x18\x10 \x01(\tR\x06digest\x12\"\n" +
 	"\fcapabilities\x18\x11 \x03(\tR\fcapabilities\x12.\n" +
-	"\x13meta_log_collection\x18\x12 \x01(\tR\x11metaLogCollection\"\xfd\x03\n" +
+	"\x13meta_log_collection\x18\x12 \x01(\tR\x11metaLogCollection\x12\x16\n" +
+	"\x06proofs\x18\x13 \x03(\fR\x06proofs\"\xfd\x03\n" +
 	"\x18SubscribeMetadataRequest\x12\x1f\n" +
 	"\vclient_name\x18\x01 \x01(\tR\n" +
 	"clientName\x12\x1f\n" +

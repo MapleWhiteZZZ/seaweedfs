@@ -9,6 +9,8 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
@@ -43,31 +45,18 @@ func DoEcDecode(env *Env, topoInfo *master_pb.TopologyInfo, collection string, v
 
 	fmt.Printf("ec volume %d shard locations: %+v\n", vid, nodeToEcShardsInfo)
 
-	if len(nodeToEcShardsInfo) == 0 {
-		return fmt.Errorf("no EC shards found for volume %d", vid)
-	}
-
-	// A decode interrupted while deleting the shards leaves the regenerated
-	// volume in place with the set half gone, so a re-run finds both and fails
-	// re-collecting the first shard the interrupted run removed.
+	// A decode interrupted after it mounted the regenerated volume leaves it in
+	// place beside what is left of the shards, so a re-run finds both.
 	//
 	// Finding a volume beside the shards is not enough to act on: an encode
 	// interrupted before it deleted the original leaves the same shape, as does
 	// a decode killed while generating, whose volume may be half written. Both
-	// of those leave the shard set COMPLETE. Only the deletion phase can remove
-	// a data shard, so require one to be gone -- that is also exactly the state
-	// no decode can recover from, which makes finishing the cleanup the only
-	// move left rather than a choice between two.
+	// of those leave the shard set COMPLETE. A data shard goes missing only when
+	// the decode unmounts the shards, which it does once the volume is verified,
+	// so require one to be gone. Nothing can be decoded then, which makes
+	// finishing the interrupted run the only move left.
 	if _, found := missingDataShard(nodeToEcShardsInfo, dataShards); found {
-		holder, hasVolume := regularVolumeHolder(topoInfo, vid)
-		if !hasVolume {
-			return fmt.Errorf("volume %d cannot be decoded: data shards are missing and no decoded volume exists to finish", vid)
-		}
-		if err := verifyDecodedVolumeBeforeDelete(env.GrpcDialOption, holder, vid); err != nil {
-			return fmt.Errorf("volume %d is already decoded on %s but did not verify, keeping its ec shards: %v", vid, holder, err)
-		}
-		fmt.Printf("volume %d is already decoded on %s; deleting the ec shards the interrupted run left behind\n", vid, holder)
-		return deleteDecodedEcShards(env.GrpcDialOption, collection, nodeToEcShardsInfo, vid, holder)
+		return finishInterruptedDecode(env.GrpcDialOption, topoInfo, vid, nodeToEcShardsInfo)
 	}
 
 	var originalShardCounts map[pb.ServerAddress]int
@@ -110,6 +99,10 @@ func DoEcDecode(env *Env, topoInfo *master_pb.TopologyInfo, collection string, v
 		// Special case: if the EC index has no live entries, decoding is a no-op.
 		// Just purge EC shards and return success without generating/mounting an empty volume.
 		if isEcDecodeEmptyVolumeErr(err) {
+			// The target's index may have lost the live ones.
+			if _, err := collectEcDeletes(env.GrpcDialOption, slices.Collect(maps.Keys(nodeToEcShardsInfo)), collection, vid); err != nil {
+				return fmt.Errorf("volume %d: no live entries on %s, but its ec shards are kept: %w", vid, targetNodeLocation, err)
+			}
 			if err := unmountAndDeleteEcShards(env.GrpcDialOption, collection, nodeToEcShardsInfo, vid); err != nil {
 				return err
 			}
@@ -150,6 +143,85 @@ func DoEcDecode(env *Env, topoInfo *master_pb.TopologyInfo, collection string, v
 	}
 
 	return nil
+}
+
+// finishInterruptedDecode repeats the journaled deletes in the volume that an
+// interrupted decode left, and deletes the ec shards. They may all be unmounted.
+func finishInterruptedDecode(grpcDialOption grpc.DialOption, topoInfo *master_pb.TopologyInfo, vid needle.VolumeId, nodeToShardsInfo map[pb.ServerAddress]*erasure_coding.ShardsInfo) error {
+	decoded, collection, hasVolume := regularVolumeHolder(topoInfo, vid)
+	if !hasVolume && len(nodeToShardsInfo) > 0 {
+		return fmt.Errorf("volume %d cannot be decoded: data shards are missing and no decoded volume exists to finish", vid)
+	}
+	var readonly bool // from before the unmount until the shards are deleted
+	if hasVolume {
+		var err error
+		if readonly, err = isVolumeReadonly(grpcDialOption, decoded, vid); err != nil {
+			return fmt.Errorf("status of volume %d on %s: %w", vid, decoded, err)
+		}
+	}
+	holders := nodeToShardsInfo
+	if readonly || len(nodeToShardsInfo) > 0 {
+		var err error
+		if holders, err = addUnmountedEcShards(grpcDialOption, topoInfo, collection, vid, nodeToShardsInfo); err != nil {
+			return err
+		}
+	}
+	if len(holders) == 0 {
+		return fmt.Errorf("no EC shards found for volume %d", vid)
+	}
+	if err := verifyDecodedVolumeBeforeDelete(grpcDialOption, decoded, vid); err != nil {
+		return fmt.Errorf("volume %d is already decoded on %s but did not verify, keeping its ec shards: %v", vid, decoded, err)
+	}
+	if readonly {
+		if _, err := repeatJournaledDeletes(grpcDialOption, decoded, holders, collection, vid); err != nil {
+			return fmt.Errorf("volume %d is already decoded on %s but may lack deletes, its ec shards are kept; repeat ec.decode -volumeId=%d: %w", vid, decoded, vid, err)
+		}
+	} else {
+		// A file deleted in a journal may have been written again since.
+		fmt.Printf("volume %d on %s takes writes again: files deleted while the interrupted run ended may be back\n", vid, decoded)
+	}
+	fmt.Printf("volume %d is already decoded on %s; deleting the ec shards the interrupted run left behind\n", vid, decoded)
+	return deleteDecodedEcShards(grpcDialOption, collection, holders, vid, decoded)
+}
+
+// addUnmountedEcShards adds the servers that have ec shards which the master does
+// not list, as an interrupted decode unmounted them.
+func addUnmountedEcShards(grpcDialOption grpc.DialOption, topoInfo *master_pb.TopologyInfo, collection string, vid needle.VolumeId, nodeToShardsInfo map[pb.ServerAddress]*erasure_coding.ShardsInfo) (map[pb.ServerAddress]*erasure_coding.ShardsInfo, error) {
+	anyShard := erasure_coding.NewShardsInfo()
+	for id := erasure_coding.ShardId(0); id < erasure_coding.MaxShardCount; id++ {
+		anyShard.Set(erasure_coding.NewShardInfo(id, 0))
+	}
+	holders := maps.Clone(nodeToShardsInfo)
+	var mu sync.Mutex
+	ewg := util.NewErrorWaitGroup(10)
+	EachDataNode(topoInfo, func(dc DataCenterId, rack RackId, dn *master_pb.DataNodeInfo) {
+		server := pb.NewServerAddressFromDataNode(dn)
+		if _, listed := nodeToShardsInfo[server]; listed {
+			return
+		}
+		ewg.Add(func() error {
+			hasIndex := false
+			if err := copyEcFile(grpcDialOption, server, collection, vid, ".ecx", 1, func([]byte) { hasIndex = true }); err != nil {
+				return fmt.Errorf("look for ec shards of volume %d on %s: %w", vid, server, err)
+			}
+			if hasIndex {
+				mu.Lock()
+				defer mu.Unlock()
+				holders[server] = anyShard
+			}
+			return nil
+		})
+	})
+	return holders, ewg.Wait()
+}
+
+func isVolumeReadonly(grpcDialOption grpc.DialOption, server pb.ServerAddress, vid needle.VolumeId) (readonly bool, err error) {
+	err = operation.WithVolumeServerClient(false, server, grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
+		resp, err := client.VolumeStatus(context.Background(), &volume_server_pb.VolumeStatusRequest{VolumeId: uint32(vid)})
+		readonly = resp.GetIsReadOnly()
+		return err
+	})
+	return readonly, err
 }
 
 // deleteDecodedEcShards deletes the shards and lets the decoded volume take
@@ -201,35 +273,144 @@ func finishDeletesOfDecodedVolume(grpcDialOption grpc.DialOption, target pb.Serv
 	}); err != nil {
 		return fmt.Errorf("stop writes to the decoded volume on %s: %w", target, err)
 	}
-	for location, si := range nodeToShardsInfo {
+	unmounted, err = repeatJournaledDeletes(grpcDialOption, target, nodeToShardsInfo, collection, vid)
+	return err
+}
+
+// repeatJournaledDeletes unmounts the shards and repeats the deletes of their
+// journals and indexes in the decoded volume. It returns the servers it unmounted them on.
+func repeatJournaledDeletes(grpcDialOption grpc.DialOption, target pb.ServerAddress, nodeToShardsInfo map[pb.ServerAddress]*erasure_coding.ShardsInfo, collection string, vid needle.VolumeId) (unmounted []pb.ServerAddress, err error) {
+	// Shard 0 first: that a data shard is missing tells a repeated ec.decode that
+	// this has begun.
+	locations := slices.SortedFunc(maps.Keys(nodeToShardsInfo), func(a, b pb.ServerAddress) int {
+		return slices.Compare(nodeToShardsInfo[a].Ids(), nodeToShardsInfo[b].Ids())
+	})
+	for _, location := range locations {
+		si := nodeToShardsInfo[location]
 		if err := UnmountEcShards(grpcDialOption, vid, location, si.Ids()); err != nil {
-			return fmt.Errorf("unmount ec shards %v on %s: %w", si.Ids(), location, err)
+			return unmounted, fmt.Errorf("unmount ec shards %v on %s: %w", si.Ids(), location, err)
 		}
 		unmounted = append(unmounted, location)
 	}
+	deleted, err := collectEcDeletes(grpcDialOption, unmounted, collection, vid)
+	if err != nil {
+		return unmounted, err
+	}
+	return unmounted, deleteJournaledNeedles(grpcDialOption, target, vid, deleted, 0)
+}
+
+// collectEcDeletes returns the needles deleted in the journals and indexes of the
+// holders. The indexes are copies of one, and deletes are marked in place, so one
+// of another size is cut off or of another encode. An empty one is a stub.
+func collectEcDeletes(grpcDialOption grpc.DialOption, holders []pb.ServerAddress, collection string, vid needle.VolumeId) (map[types.NeedleId]struct{}, error) {
 	deleted := make(map[types.NeedleId]struct{})
-	for _, location := range unmounted {
+	var indexHolder pb.ServerAddress
+	var indexSize int64
+	for _, location := range holders {
 		ids, err := readEcDeletionJournal(grpcDialOption, location, collection, vid)
 		if err != nil {
-			return fmt.Errorf("read the deletes journaled on %s: %w", location, err)
+			return nil, fmt.Errorf("read the deletes journaled on %s: %w", location, err)
 		}
 		maps.Copy(deleted, ids)
+		marked, size, err := readEcIndexDeletes(grpcDialOption, location, collection, vid)
+		if err != nil {
+			return nil, fmt.Errorf("read the deletes in the index on %s: %w", location, err)
+		}
+		if indexSize == 0 {
+			indexHolder, indexSize = location, size
+		} else if size != 0 && size != indexSize {
+			return nil, fmt.Errorf("the .ecx has %d bytes on %s and %d on %s: one is cut off or of another encode", indexSize, indexHolder, size, location)
+		}
+		for _, id := range marked {
+			deleted[id] = struct{}{}
+		}
 	}
-	return deleteJournaledNeedles(grpcDialOption, target, vid, deleted)
+	return deleted, nil
 }
+
+// ecCopyIdleTimeout ends a read of an ec file that no longer makes progress, so
+// that a server with a hung disk does not keep volumes readonly.
+var ecCopyIdleTimeout = 2 * time.Minute
+
+// repeatDeletesTimeout ends a batch of repeated deletes on such a server. The last
+// one syncs the volume, which can take minutes.
+var repeatDeletesTimeout = 10 * time.Minute
 
 // readEcDeletionJournal returns the needles in the .ecj of an ec shard holder.
 func readEcDeletionJournal(grpcDialOption grpc.DialOption, holder pb.ServerAddress, collection string, vid needle.VolumeId) (map[types.NeedleId]struct{}, error) {
 	decoder := erasure_coding.NewEcjIdDecoder()
-	err := operation.WithVolumeServerClient(true, holder, grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
-		stream, err := client.CopyFile(context.Background(), &volume_server_pb.CopyFileRequest{
+	err := copyEcFile(grpcDialOption, holder, collection, vid, ".ecj", math.MaxInt64, func(content []byte) { decoder.Write(content) })
+	return decoder.Ids(), err
+}
+
+// readEcIndexDeletes returns the needles marked deleted in the .ecx of an ec shard
+// holder, and its size. A rebuild there moves them from the .ecj, so read that one first.
+func readEcIndexDeletes(grpcDialOption grpc.DialOption, holder pb.ServerAddress, collection string, vid needle.VolumeId) (deleted []types.NeedleId, size int64, err error) {
+	// The server may have been built with the other offset size.
+	indexes := []*ecxDeletes{{rowSize: types.NeedleIdSize + 4 + types.SizeSize}, {rowSize: types.NeedleIdSize + 5 + types.SizeSize}}
+	if err := copyEcFile(grpcDialOption, holder, collection, vid, ".ecx", math.MaxInt64, func(content []byte) {
+		size += int64(len(content))
+		for _, index := range indexes {
+			index.write(content)
+		}
+	}); err != nil {
+		return nil, 0, err
+	}
+	for _, index := range indexes {
+		if len(index.rows) == 0 && !index.unsorted {
+			return index.deleted, size, nil
+		}
+	}
+	return nil, 0, errors.New("the .ecx is not a sorted index")
+}
+
+// ecxDeletes collects the deleted needles of an .ecx. Read with a wrong row size,
+// live needles look deleted, but the rows are not sorted then.
+type ecxDeletes struct {
+	rowSize  int
+	rows     []byte // not read yet
+	last     types.NeedleId
+	started  bool
+	unsorted bool
+	deleted  []types.NeedleId
+}
+
+func (d *ecxDeletes) write(content []byte) {
+	if d.unsorted {
+		return
+	}
+	d.rows = append(d.rows, content...)
+	for ; len(d.rows) >= d.rowSize; d.rows = d.rows[d.rowSize:] {
+		id := types.BytesToNeedleId(d.rows[:types.NeedleIdSize])
+		if d.started && id <= d.last {
+			d.unsorted = true
+			return
+		}
+		d.started, d.last = true, id
+		if types.BytesToSize(d.rows[d.rowSize-types.SizeSize : d.rowSize]).IsDeleted() {
+			d.deleted = append(d.deleted, id)
+		}
+	}
+}
+
+// copyEcFile passes up to size bytes of an ec file to receive, which is called at
+// least once if the server has the file.
+func copyEcFile(grpcDialOption grpc.DialOption, server pb.ServerAddress, collection string, vid needle.VolumeId, ext string, size uint64, receive func(content []byte)) error {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	idle := time.AfterFunc(ecCopyIdleTimeout, func() {
+		cancel(fmt.Errorf("no answer for %v", ecCopyIdleTimeout))
+	})
+	defer idle.Stop()
+	err := operation.WithVolumeServerClient(true, server, grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
+		stream, err := client.CopyFile(ctx, &volume_server_pb.CopyFileRequest{
 			VolumeId:                 uint32(vid),
-			Ext:                      ".ecj",
+			Ext:                      ext,
 			CompactionRevision:       math.MaxUint32,
-			StopOffset:               math.MaxInt64,
+			StopOffset:               size,
 			Collection:               collection,
 			IsEcVolume:               true,
-			IgnoreSourceFileNotFound: true, // nothing was deleted there
+			IgnoreSourceFileNotFound: true,
 		})
 		if err != nil {
 			return err
@@ -242,26 +423,34 @@ func readEcDeletionJournal(grpcDialOption grpc.DialOption, holder pb.ServerAddre
 			if err != nil {
 				return err
 			}
-			decoder.Write(resp.FileContent)
+			idle.Reset(ecCopyIdleTimeout)
+			receive(resp.FileContent)
 		}
 	})
-	return decoder.Ids(), err
+	if err != nil && ctx.Err() != nil {
+		err = context.Cause(ctx)
+	}
+	return err
 }
 
 // deleteJournaledNeedles deletes needles in a normal volume. Those it does not
-// have, or has deleted, are no error.
-func deleteJournaledNeedles(grpcDialOption grpc.DialOption, server pb.ServerAddress, vid needle.VolumeId, deleted map[types.NeedleId]struct{}) error {
+// have, or has deleted, are no error. It keeps those appended after
+// appendedByNs, unless that is zero.
+func deleteJournaledNeedles(grpcDialOption grpc.DialOption, server pb.ServerAddress, vid needle.VolumeId, deleted map[types.NeedleId]struct{}, appendedByNs uint64) error {
 	fileIds := make([]string, 0, len(deleted))
 	for id := range deleted {
 		fileIds = append(fileIds, needle.NewFileId(vid, uint64(id), 0).String())
 	}
 	deleteBatch := func(batch []string, fsync bool) error {
+		ctx, cancel := context.WithTimeout(context.Background(), repeatDeletesTimeout)
+		defer cancel()
 		if err := operation.WithVolumeServerClient(false, server, grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
-			resp, err := client.BatchDelete(context.Background(), &volume_server_pb.BatchDeleteRequest{
+			resp, err := client.BatchDelete(ctx, &volume_server_pb.BatchDeleteRequest{
 				FileIds:          batch,
 				SkipCookieCheck:  true, // a journal has no cookies
 				SkipReplicaCheck: true, // the caller sees to every copy
 				Fsync:            fsync,
+				AppendedByNs:     appendedByNs,
 			})
 			if err != nil {
 				return err
@@ -348,11 +537,9 @@ func missingDataShard(nodeToShardsInfo map[pb.ServerAddress]*erasure_coding.Shar
 }
 
 // regularVolumeHolder returns a server already serving vid as a regular
-// volume. A decode only finds one when an earlier run was interrupted between
+// volume, and the collection of it. A decode only finds one when an earlier run was interrupted between
 // regenerating the volume and deleting the shards it came from.
-func regularVolumeHolder(topoInfo *master_pb.TopologyInfo, vid needle.VolumeId) (pb.ServerAddress, bool) {
-	var holder pb.ServerAddress
-	found := false
+func regularVolumeHolder(topoInfo *master_pb.TopologyInfo, vid needle.VolumeId) (holder pb.ServerAddress, collection string, found bool) {
 	EachDataNode(topoInfo, func(dc DataCenterId, rack RackId, dn *master_pb.DataNodeInfo) {
 		if found {
 			return
@@ -361,13 +548,14 @@ func regularVolumeHolder(topoInfo *master_pb.TopologyInfo, vid needle.VolumeId) 
 			for _, vi := range diskInfo.VolumeInfos {
 				if needle.VolumeId(vi.Id) == vid {
 					holder = pb.NewServerAddressFromDataNode(dn)
+					collection = vi.Collection
 					found = true
 					return
 				}
 			}
 		}
 	})
-	return holder, found
+	return holder, collection, found
 }
 
 func verifyDecodedVolumeBeforeDelete(grpcDialOption grpc.DialOption, target pb.ServerAddress, vid needle.VolumeId) error {

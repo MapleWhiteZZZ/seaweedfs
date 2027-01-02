@@ -251,7 +251,7 @@ This section is the replication engine as a core component. Kubernetes volumes u
 
 **Catch-up and rebuild.** The engine decides per peer (`core/engine/state.go` `RecoveryDecision`):
 - **catch-up** when the gap is still in the primary's WAL: replay WAL entries. The decision is by length, so the catch-up first compares histories, as a heal does, and leaves a diverged replica to a rebuild (`core/transport/catchup_sender.go` `requireSharedHistory`);
-- **rebuild** when it is not: a dual-lane session copies the base image while also feeding live WAL entries, and the receiver arbitrates per LBA with a bitmap ("WAL has won base") (`core/recovery/doc.go`). After the base lane finishes, the seal before the barrier sends every write readable in the primary's store, or refuses and fails the session, and the barrier's close takes that sealed cut as its witness (`core/transport/wal_shipper.go` `SealSession`). While a rebuild is active, the primary's checkpoint is clamped to the session's pin floor so the WAL it needs is retained (`walstore.go` `persistCheckpointReleasing`).
+- **rebuild** when it is not: a dual-lane session copies the base image while also feeding live WAL entries, and the receiver arbitrates per LBA with a bitmap ("WAL has won base") (`core/recovery/doc.go`). The replica's log moves on with its checkpoints meanwhile, so a rebuild takes any number of guest writes (`walstore_map_checkpoint_v3.go` `publishCheckpointV3`). After the base lane finishes, the seal before the barrier sends every write readable in the primary's store, or refuses and fails the session, and the barrier's close takes that sealed cut as its witness (`core/transport/wal_shipper.go` `SealSession`). While a rebuild is active, the primary's checkpoint is clamped to the session's pin floor so the WAL it needs is retained (`walstore.go` `persistCheckpointReleasing`).
 
 **Promotion.** A replica is promotion-ready only if it is a member, reachable, caught up, has completed its fence at the current epoch, and has delivered the post-rebuild durable acknowledgement (`core/engine/promotion_ready.go` `BuildPromotionReadyFact`).
 
@@ -326,6 +326,8 @@ When local recovery fails, blockvolume reports a typed reason at once instead of
 - `wal_corrupt`: a WAL integrity failure (bad bounds, a damaged committed record);
 - `io_error`: an I/O error from the substrate;
 - `recovery_stalled`: anything unclassified, from the watchdog: no completed recovery work for the window.
+
+A replica that stopped in the middle of a rebuild has nothing to replay up to, but that is no failure: it starts, acknowledges nothing, and the next rebuild completes its image (`core/frontend/durable/provider.go` `RecoverVolume`).
 
 The reason is an unhealthy, not-eligible fact; blockmaster does not promote or serve from it. Recovery warnings such as `wal_hole_suspected` appear in status without changing health.
 

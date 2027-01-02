@@ -162,8 +162,7 @@ func TestDeleteHandlerOnEcVolume(t *testing.T) {
 	const vid = needle.VolumeId(44)
 	const chunkVolume, chunkFid = "849300225", "849300225,01637037d6"
 
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	require.NoError(t, err)
+	listener := listenLocal(t)
 	recorder := &deleteRecorder{}
 	server := grpc.NewServer()
 	volume_server_pb.RegisterVolumeServerServer(server, recorder)

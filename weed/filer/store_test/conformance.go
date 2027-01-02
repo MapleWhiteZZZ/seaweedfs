@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"sync"
 	"testing"
 	"time"
 
@@ -188,13 +189,28 @@ func TestFilerStoreConformance(t *testing.T, store filer.FilerStore) {
 
 	if scanner, ok := store.(filer.EntryScanner); ok {
 		t.Run("scan", func(t *testing.T) {
+			inOrder, _ := store.(filer.InOrderScanner)
 			scan := func(root string) map[string]bool {
-				seen := map[string]bool{}
+				var mu sync.Mutex // the store may read several directories at once
+				seen, twice, early := map[string]bool{}, []string{}, map[string]string{}
 				require.NoError(t, scanner.ScanEntries(ctx, util.FullPath(root), func(_ context.Context, e *filer.Entry) error {
-					require.False(t, seen[string(e.FullPath)], "%s seen twice", e.FullPath)
-					seen[string(e.FullPath)] = true
+					mu.Lock()
+					defer mu.Unlock()
+					path := string(e.FullPath)
+					if seen[path] {
+						twice = append(twice, path)
+					}
+					seen[path] = true
+					if child, found := early[path]; found && inOrder != nil && inOrder.ScansInOrder() {
+						return fmt.Errorf("%s came after %s", path, child)
+					}
+					dir, _ := e.FullPath.DirAndName()
+					if !seen[dir] {
+						early[dir] = path
+					}
 					return nil
 				}))
+				require.Empty(t, twice, "seen twice")
 				return seen
 			}
 			all := scan("/")
