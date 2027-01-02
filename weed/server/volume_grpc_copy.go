@@ -1355,6 +1355,15 @@ func (vs *VolumeServer) CopyFile(req *volume_server_pb.CopyFileRequest, stream v
 				fileName = tName
 			}
 		}
+		if id, err := strconv.Atoi(strings.TrimPrefix(req.Ext, ".ec")); err == nil && id < erasure_coding.MaxShardCount && req.Ext == erasure_coding.ToExt(id) {
+			intact, err := vs.store.IntactEcShardFile(req.Collection, needle.VolumeId(req.VolumeId), erasure_coding.ShardId(id))
+			if err != nil {
+				return status.Error(codes.FailedPrecondition, err.Error())
+			}
+			if intact != "" {
+				fileName = intact
+			}
+		}
 		if fileName == "" {
 			if req.IgnoreSourceFileNotFound {
 				return nil

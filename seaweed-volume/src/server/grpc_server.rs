@@ -2930,6 +2930,22 @@ impl VolumeServer for VolumeGrpcService {
                 return copy_ec_journals(paths, req).await;
             }
 
+            let shard_id = req
+                .ext
+                .strip_prefix(".ec")
+                .and_then(|id| id.parse::<ShardId>().ok())
+                .filter(|id| req.ext == format!(".ec{id:02}"));
+            let mut intact = None;
+            if let Some(shard_id) = shard_id {
+                let (state, collection) = (self.state.clone(), req.collection.clone());
+                intact = tokio::task::spawn_blocking(move || {
+                    intact_ec_shard_dir(&state, &collection, vid, shard_id)
+                })
+                .await
+                .map_err(|e| Status::internal(e.to_string()))??
+                .map(|dir| format!("{}/{}", dir, ec_base));
+            }
+
             // EC volume: search disk locations for the file
             let (mut found_path, indexes) = {
                 let store = self.state.store.read().unwrap();
@@ -2958,7 +2974,7 @@ impl VolumeServer for VolumeGrpcService {
             }
 
             match found_path {
-                Some(p) => file_name = p,
+                Some(p) => file_name = intact.unwrap_or(p),
                 None => {
                     if req.ignore_source_file_not_found {
                         let stream = tokio_stream::iter(Vec::new());
@@ -8903,6 +8919,79 @@ fn require_one_local_encode_run(
     Ok(())
 }
 
+/// The directory with the file of a shard that matches the checksums, if several
+/// disks have one: a disk can still have that of an older encode. `None` if there
+/// is no choice, or nothing to choose by, and an error if the disks have different
+/// checksums of the shard: nothing tells which encode is older. Mirrors Go's
+/// `Store.IntactEcShardFile`.
+fn intact_ec_shard_dir(
+    state: &VolumeServerState,
+    collection: &str,
+    vid: VolumeId,
+    shard_id: ShardId,
+) -> Result<Option<String>, Status> {
+    use crate::storage::erasure_coding::{ec_shard::EcVolumeShard, ec_volume::EcVolume};
+    let shard_file = |dir: &str| EcVolumeShard::new(dir, collection, vid, shard_id).file_name();
+    let dirs: Vec<String> = {
+        let store = state.store.read().unwrap();
+        let dirs = store.locations.iter().map(|loc| &loc.directory);
+        dirs.filter(|dir| std::path::Path::new(&shard_file(dir)).exists())
+            .cloned()
+            .collect()
+    };
+    if dirs.len() < 2 {
+        return Ok(None);
+    }
+    let (prot, status, ec_metadata_dirs) = {
+        let mut store = state.store.write().unwrap();
+        let ec_metadata_dirs = store.ec_metadata_dirs();
+        for ec_vol in store.find_all_ec_volumes_mut(vid) {
+            let _ = ec_vol.reload_bitrot_sidecar(&ec_metadata_dirs);
+        }
+        let (prot, status) = EcVolume::select_bitrot_protection(&store.find_all_ec_volumes(vid));
+        (prot, status, ec_metadata_dirs)
+    };
+    let Some(prot) = prot.filter(|_| status == ec_bitrot::BitrotStatus::On) else {
+        return Ok(None);
+    };
+    for dir in &ec_metadata_dirs {
+        let base = crate::storage::volume::volume_file_name(dir, collection, vid);
+        let path = ec_bitrot::bitrot_sidecar_path(&base, 0);
+        let other = match ec_bitrot::load_bitrot_sidecar(&path) {
+            Ok(other) => other,
+            Err(ec_bitrot::BitrotLoadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                continue;
+            }
+            Err(error) => {
+                tracing::warn!(%path, %error, ?dirs, "cannot choose between ec shards");
+                return Ok(None);
+            }
+        };
+        if !ec_bitrot::same_shard_checksums(&prot, &other, shard_id as u32) {
+            return Err(Status::failed_precondition(format!(
+                "ec volume {vid} has the checksums of different encodes, one in {path}: cannot choose between shard {shard_id} of {dirs:?}"
+            )));
+        }
+    }
+    let Some(entry) = ec_bitrot::shard_checksums(&prot, shard_id as u32) else {
+        return Ok(None);
+    };
+    Ok(dirs.into_iter().rev().find(|dir| {
+        let path = shard_file(dir);
+        match ec_bitrot::verify_shard_file_blocks(&path, entry, prot.block_size as i64) {
+            Ok(mismatched) if mismatched.is_empty() => true,
+            Ok(mismatched) => {
+                tracing::warn!(%path, blocks = mismatched.len(), "skip an ec shard that fails its bitrot checksum");
+                false
+            }
+            Err(error) => {
+                tracing::warn!(%path, %error, "skip an unreadable ec shard");
+                false
+            }
+        }
+    }))
+}
+
 /// Sends the ids in the delete journals of all disks, each once. A journal has
 /// only the deletes that its own disk took or received with a shard.
 async fn copy_ec_journals(
@@ -9624,7 +9713,7 @@ impl EcDecodeJob {
             vif_dat_file_size,
             large_block_size,
             small_block_size,
-            shard_dirs,
+            mut shard_dirs,
             needle_map_kind,
         } = self;
 
@@ -9668,6 +9757,12 @@ impl EcDecodeJob {
             )));
         }
 
+        for (shard_id, dir) in shard_dirs.iter_mut().enumerate() {
+            if let Some(intact) = intact_ec_shard_dir(state, &collection, vid, shard_id as ShardId)?
+            {
+                *dir = intact;
+            }
+        }
         let shard_paths: Vec<String> = shard_dirs
             .iter()
             .enumerate()
@@ -24096,6 +24191,85 @@ mod tests {
     async fn test_volume_ec_shards_to_volume_rejects_a_corrupt_data_shard() {
         let (service, _tmp, data, _idx, _) = make_split_idx_ec_decode_service(&[], false).await;
         assert_corrupt_data_shard_rejected(&service, &data).await;
+    }
+
+    /// A disk can still have a shard of an older encode, next to the current one
+    /// on another disk. A copy and a decode must take the current one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_ec_shard_of_an_older_encode_on_another_disk() {
+        for stale_disk_first in [false, true] {
+            let (service, tmp, data, idx, _) = make_split_idx_ec_decode_service(&[], false).await;
+            let other = tmp.path().join("other").to_str().unwrap().to_string();
+            std::fs::create_dir_all(&other).unwrap();
+            let current = std::fs::read(format!("{data}/1.ec00")).unwrap();
+            std::fs::write(format!("{other}/1.ec00"), vec![b'x'; current.len()]).unwrap();
+            {
+                let mut store = service.state.store.write().unwrap();
+                store.store_dirs = vec![data.clone(), other.clone()];
+                store
+                    .add_location(
+                        &other,
+                        &idx,
+                        10,
+                        DiskType::HardDrive,
+                        MinFreeSpace::Percent(0.0),
+                        Vec::new(),
+                    )
+                    .unwrap();
+                if stale_disk_first {
+                    store.locations.swap(0, 1);
+                }
+            }
+
+            let copy_request = volume_server_pb::CopyFileRequest {
+                volume_id: 1,
+                ext: ".ec00".to_string(),
+                compaction_revision: u32::MAX,
+                stop_offset: i64::MAX as u64,
+                is_ec_volume: true,
+                ..Default::default()
+            };
+
+            // Each disk has the checksums of its own shard: neither is known to
+            // be the older.
+            let mut prot = ec_bitrot::load_bitrot_sidecar(&format!("{data}/1.ecsum")).unwrap();
+            prot.shards[0].block_crc32c =
+                crate::storage::needle::crc::CRC::new(&vec![b'x'; current.len()])
+                    .0
+                    .to_le_bytes()
+                    .to_vec();
+            let stale_sidecar = format!("{other}/1.ecsum");
+            ec_bitrot::save_bitrot_sidecar(&stale_sidecar, &prot).unwrap();
+            let refused = service.copy_file(Request::new(copy_request.clone())).await;
+            assert_eq!(
+                refused.err().unwrap().code(),
+                tonic::Code::FailedPrecondition
+            );
+            let refused = service
+                .volume_ec_shards_to_volume(ec_shards_to_volume_request())
+                .await;
+            assert_eq!(
+                refused.err().unwrap().code(),
+                tonic::Code::FailedPrecondition
+            );
+            std::fs::remove_file(&stale_sidecar).unwrap();
+
+            let mut stream = service
+                .copy_file(Request::new(copy_request))
+                .await
+                .unwrap()
+                .into_inner();
+            let mut copied = Vec::new();
+            while let Some(response) = stream.next().await {
+                copied.extend(response.unwrap().file_content);
+            }
+            assert!(copied == current, "stale disk first: {stale_disk_first}");
+
+            service
+                .volume_ec_shards_to_volume(ec_shards_to_volume_request())
+                .await
+                .unwrap();
+        }
     }
 
     /// A rebuild's backfill writes the sidecar after the shards are mounted,

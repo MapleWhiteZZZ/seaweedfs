@@ -527,6 +527,11 @@ pub fn shard_checksums(prot: &EcBitrotProtection, shard_id: u32) -> Option<&EcSh
     prot.shards.iter().find(|s| s.shard_id == shard_id)
 }
 
+/// Whether two sidecars have the same checksums of a shard.
+pub fn same_shard_checksums(a: &EcBitrotProtection, b: &EcBitrotProtection, shard_id: u32) -> bool {
+    a.block_size == b.block_size && shard_checksums(a, shard_id) == shard_checksums(b, shard_id)
+}
+
 /// Reads a shard file at `path` in `block_size` chunks and compares each block's
 /// CRC32C against the manifest entry. Returns the list of mismatching block
 /// indices (empty == clean), or a fatal `io::Error` for genuine I/O problems.

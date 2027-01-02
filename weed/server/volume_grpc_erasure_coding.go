@@ -1764,6 +1764,15 @@ func (vs *VolumeServer) VolumeEcShardsToVolume(ctx context.Context, req *volume_
 		}
 	}
 	prot, bitrotStatus := erasure_coding.SelectBitrotProtection(ecVolumes)
+	for shardId := range shardFileNames {
+		intact, err := vs.store.IntactEcShardFile(req.Collection, needle.VolumeId(req.VolumeId), erasure_coding.ShardId(shardId))
+		if err != nil {
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		}
+		if intact != "" {
+			shardFileNames[shardId] = intact
+		}
+	}
 	if err := erasure_coding.VerifyEcVolumeDataShards(prot, bitrotStatus, shardFileNames); err != nil {
 		return nil, fmt.Errorf("ec volume %d: %w", req.VolumeId, err)
 	}

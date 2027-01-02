@@ -28,6 +28,7 @@ import (
 	"math/bits"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
@@ -452,6 +453,32 @@ func VerifyEcVolumeDataShards(prot *volume_server_pb.EcBitrotProtection, status 
 		}
 	}
 	return nil
+}
+
+// SameShardChecksums reports whether two sidecars have the same checksums of a shard.
+func SameShardChecksums(a, b *volume_server_pb.EcBitrotProtection, shardId ShardId) bool {
+	return a.BlockSize == b.BlockSize && proto.Equal(shardChecksums(a, uint32(shardId)), shardChecksums(b, uint32(shardId)))
+}
+
+// IntactShardFile returns the last of the files of a shard that matches the
+// checksums, or "" if none does.
+func IntactShardFile(prot *volume_server_pb.EcBitrotProtection, shardId ShardId, shardFileNames []string) string {
+	entry := shardChecksums(prot, uint32(shardId))
+	if entry == nil {
+		return ""
+	}
+	for _, shardPath := range slices.Backward(shardFileNames) {
+		mismatched, err := verifyShardFileBlocks(shardPath, entry, int64(prot.BlockSize))
+		if err != nil {
+			glog.Warningf("ec shard %d: skip unreadable %s: %v", shardId, shardPath, err)
+			continue
+		}
+		if len(mismatched) == 0 {
+			return shardPath
+		}
+		glog.Warningf("ec shard %d: skip %s, which fails its bitrot checksum in %d blocks", shardId, shardPath, len(mismatched))
+	}
+	return ""
 }
 
 // ComputeProtectionFromShards builds a complete EcBitrotProtection by reading

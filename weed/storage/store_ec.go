@@ -28,6 +28,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // errShardNotLocal indicates that the requested EC shard is simply not
@@ -629,6 +630,50 @@ func (s *Store) CollectEcShards(vid needle.VolumeId, shardFileNames []string) (e
 		}
 	}
 	return
+}
+
+// IntactEcShardFile returns the file of a shard that matches the checksums, if
+// several disks have one: a disk can still have that of an older encode. It
+// returns "" if there is no choice, or nothing to choose by, and an error if the
+// disks have different checksums of the shard: nothing tells which encode is older.
+func (s *Store) IntactEcShardFile(collection string, vid needle.VolumeId, shardId erasure_coding.ShardId) (string, error) {
+	var shardFileNames []string
+	for _, location := range s.Locations {
+		if location.IsUnavailable() {
+			continue
+		}
+		shardFileName := erasure_coding.EcShardFileName(collection, location.Directory, int(vid)) + erasure_coding.ToExt(int(shardId))
+		if util.FileExists(shardFileName) {
+			shardFileNames = append(shardFileNames, shardFileName)
+		}
+	}
+	if len(shardFileNames) < 2 {
+		return "", nil
+	}
+	ecVolumes := s.FindAllEcVolumes(vid)
+	ecMetadataDirs := s.EcMetadataDirs()
+	for _, ecVolume := range ecVolumes {
+		ecVolume.ReloadBitrotSidecar(ecMetadataDirs...)
+	}
+	prot, status := erasure_coding.SelectBitrotProtection(ecVolumes)
+	if status != erasure_coding.BitrotOn {
+		return "", nil
+	}
+	for _, dir := range ecMetadataDirs {
+		sidecarPath := erasure_coding.BitrotSidecarPath(erasure_coding.EcShardFileName(collection, dir, int(vid)), 0)
+		other, err := erasure_coding.LoadBitrotSidecar(sidecarPath)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			glog.Warningf("ec volume %d: cannot choose between %v: %v", vid, shardFileNames, err)
+			return "", nil
+		}
+		if !erasure_coding.SameShardChecksums(prot, other, shardId) {
+			return "", fmt.Errorf("ec volume %d has the checksums of different encodes, one in %s: cannot choose between %v", vid, sidecarPath, shardFileNames)
+		}
+	}
+	return erasure_coding.IntactShardFile(prot, shardId, shardFileNames), nil
 }
 
 // EcLayoutVolume returns the EcVolume of vid whose layout the shards on this
