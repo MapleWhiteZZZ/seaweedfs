@@ -113,6 +113,8 @@ type Target struct {
 	// Start, its state guarded by ctrlMu.
 	rights *hostRights
 
+	refusals frontend.Refusals // on a volume that writes through
+
 	stats targetStats
 }
 
@@ -549,13 +551,18 @@ func (t *Target) handleConn(conn net.Conn, login *openLogin) {
 	// breaking the next session's I/O with ErrBackendClosed.
 	// See sw-block/design/bugs/005_backend_close_cross_session.md.
 
+	if err := t.refusals.Take(ctx, backend); err != nil {
+		t.logger.Printf("nvme: volume %s takes no connection, its writes do not complete now: %v", t.cfg.VolumeID, err)
+		return
+	}
+
 	hcfg := t.cfg.Handler
 	hcfg.Backend = backend
 	hcfg.MetadataOnly = metadataOnly
 	handler := NewIOHandler(hcfg)
 
 	sess := newSession(conn, handler, t, t.cfg.SubsysNQN, t.logger)
-	sess.login = login
+	sess.login, sess.refusals = login, &t.refusals
 	err = sess.serve(ctx)
 	t.leave(sess)
 	if err != nil && !errors.Is(err, net.ErrClosed) {
@@ -578,6 +585,9 @@ func (t *Target) tryProbeBackend(ctx context.Context, openErr error) (frontend.B
 	backend, err := t.cfg.ProbeProvider.ProbeBackend(ctx, t.cfg.VolumeID)
 	if err != nil {
 		t.logger.Printf("nvme: ProbeBackend(%s): %v", t.cfg.VolumeID, err)
+		return nil, false, false
+	}
+	if frontend.WritesThrough(backend) {
 		return nil, false, false
 	}
 	t.logger.Printf("nvme: Provider.Open(%s): %v; using ANA metadata probe backend", t.cfg.VolumeID, openErr)

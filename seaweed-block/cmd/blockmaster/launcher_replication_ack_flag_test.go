@@ -21,3 +21,14 @@ func TestBlockmasterRefusesAnUnknownLauncherReplicationAck(t *testing.T) {
 		}
 	}
 }
+
+// blockvolume refuses --write-through with best-effort, so blockmaster does too:
+// otherwise no replica of a new volume would start.
+func TestBlockmasterRefusesWriteThroughWithBestEffort(t *testing.T) {
+	for ack, refused := range map[string]bool{"best-effort": true, "sync-quorum": false, "sync-all": false} {
+		f, err := parseFlags([]string{"--authority-store", t.TempDir(), "--launcher-write-through", "--launcher-replication-ack=" + ack})
+		if got := err != nil && strings.Contains(err.Error(), "--launcher-write-through requires"); got != refused || !refused && (err != nil || !f.launcherWriteThrough) {
+			t.Errorf("with %s: %v", ack, err)
+		}
+	}
+}
