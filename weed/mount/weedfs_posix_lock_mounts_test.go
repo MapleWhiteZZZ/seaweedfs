@@ -1613,3 +1613,42 @@ func TestHandoverTakesAChangeAlongThatWasNotTold(t *testing.T) {
 		t.Errorf("the next holder is told of %d, want 1000", got)
 	}
 }
+
+// An unlock that only lowers the lock at the filer, as another file of that name has a
+// read lock there, leaves nothing to unlock when it fails.
+func TestHandoverTakesAChangeAlongUnderALoweredLock(t *testing.T) {
+	const key = posixLockKeyPrefix + "/new"
+	fake, a, b := openSharedLockTestFile(t)
+	inode := a.inodeToPath.Lookup("/new", 2, false, false, a.fh.inode+1, true)
+	replaced := a
+	replaced.fh, _, _, _ = a.fhMap.AcquireFileHandle(a.WFS, inode, &filer_pb.Entry{Name: "new", Attributes: &filer_pb.FuseAttributes{Inode: inode, FileMode: 0o600}}, 0, 0)
+	replaced.fh.RememberPath("/new")
+	wantStatus(t, "lock the file to replace", replaced.lockf(f_WRLCK, 7, 0, 9), fuse.OK)
+	a.inodeToPath.MovePath("/tmp", "/new", 0)
+	a.fh.RememberPath("/new")
+	wantStatus(t, "lock", a.lockf(f_RDLCK, 7, 0, 9), fuse.OK)
+	a.ownChangeTsNs.Store(1000)
+	fake.asked()
+	fake.set(func() {
+		fake.before = func(*filer_pb.PosixLockRequest) (*filer_pb.PosixLockResponse, error) {
+			return nil, status.Error(codes.Aborted, "not now")
+		}
+	})
+	wantStatus(t, "unlock the replaced file", replaced.lockf(f_UNLCK, 7, 0, 9), fuse.OK)
+	if asked := fake.asked(); !slices.Equal(asked, []string{"TRY_LOCK /new"}) {
+		t.Fatalf("%v, want the lock lowered only", asked)
+	}
+	fake.set(func() { fake.before = nil })
+
+	handOverLocks(t, a, b)
+	b.ownChangeTsNs.Store(a.ownChangeTsNs.Load()) // crosses with the identity
+	b.renewPosixLeases()
+	if got := fake.locks.ChangedByOthers(key, posixlock.Session{Sid: a.posixSid + 1}); got != 1000 {
+		t.Errorf("the next holder is told of %d, want 1000", got)
+	}
+	b.settlePosixUnlocks()
+	held := fake.locks.Held(key)
+	if len(held) != 1 || held[0].Type != posixlock.Read || held[0].Start != 0 || held[0].End != 9 {
+		t.Errorf("%v is locked, want the read lock", held)
+	}
+}

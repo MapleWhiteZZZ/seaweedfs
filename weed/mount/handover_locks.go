@@ -40,7 +40,7 @@ import (
 //	WFS.posixLostKeys                dropped: only de-duplicates a warning.
 //	WFS.posixLocksHere               rebuilt: the next lock tells.
 //	WFS.ownChangeTsNs                crosses: the unlock may come with no change after the handover.
-//	WFS.posixUntold                  rebuilt: for the keys of posixUnsettled.
+//	WFS.posixUntold                  crosses: the holders on its keys go as unsettled.
 //
 // Whether -dlm is in effect crosses in the identity, and the importer refuses
 // another mode.
@@ -131,6 +131,10 @@ func (wfs *WFS) exportLocks(e *handoverEncoder, local []*hpb.LockSet) error {
 	})
 	for _, held := range known {
 		_, unsettled := wfs.posixUnsettled.Load(held)
+		if !unsettled {
+			// As when the unlock left a read lock there, and lowering it failed.
+			_, unsettled = wfs.posixUntold.Load(held.key)
+		}
 		holders[held.key] = append(holders[held.key], &hpb.RoutedHolder{Inode: held.inode, Owner: held.owner, IsFlock: held.flock,
 			Fh: wfs.posixKeys.openFile(held.lockHolder), Ranges: routedRanges(wfs.posixKeys.locks(held.lockHolder, held.key)), Unsettled: unsettled})
 		if _, locked := routed[held.key]; !locked {
