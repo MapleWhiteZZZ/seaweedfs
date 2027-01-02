@@ -20,7 +20,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
-	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
@@ -299,7 +298,7 @@ func (ms *MasterServer) LookupVolume(ctx context.Context, req *master_pb.LookupV
 			}
 			var auth string
 			if commaSep > 0 { // this is a file id
-				auth = string(security.GenJwtForVolumeServer(ms.guard.SigningKey(), ms.guard.ExpiresAfterSec(), baseFid(volumeOrFileId)))
+				auth = string(ms.writeJwt(volumeOrFileId, req.ChunkManifest))
 			}
 			if result.NotFound {
 				notFoundCount++
@@ -405,7 +404,12 @@ func (ms *MasterServer) collectStatistics() statisticsAggregate {
 	// What the disks still have free, on top of what the cluster already wrote,
 	// is the real ceiling.
 	if freeBytes, reported := ms.Topo.FreeBytes(); reported {
-		totalSize = min(totalSize, aggregate.cluster.UsedSize+freeBytes)
+		takenSize := aggregate.cluster.UsedSize
+		if ms.preallocateSize > 0 && takenSize < aggregate.cluster.TotalSize {
+			// what the volumes can still take is gone from the free bytes already
+			takenSize = aggregate.cluster.TotalSize
+		}
+		totalSize = min(totalSize, takenSize+freeBytes)
 	}
 	aggregate.totalSize = totalSize
 	return aggregate

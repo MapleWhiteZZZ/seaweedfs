@@ -446,23 +446,9 @@ func TestListDirectoryEntriesStopsAtUnreadableMember(t *testing.T) {
 	}
 }
 
-func TestDeleteExpiredEntryKeepsRecreatedValue(t *testing.T) {
+func TestDeleteEntryIf(t *testing.T) {
 	store, dir := newTestStore(t, "")
-
-	path := dir.Child("phoenix")
-	insertLogicallyExpiredTestEntry(t, store, path)
-	// a recreate lands after the lister decided to expire the old value
-	insertTestEntry(t, store, path, 0)
-
-	store.deleteExpiredEntry(context.Background(), dir, path, "phoenix")
-
-	if names := listNames(t, store, dir); len(names) != 1 || names[0] != "phoenix" {
-		t.Fatalf("listed %v, want [phoenix]", names)
-	}
-
-	if members := indexMembers(t, store, dir); len(members) != 1 || members[0] != "phoenix" {
-		t.Fatalf("directory index holds %v, want [phoenix]", members)
-	}
+	store_test.TestDeleteEntryIf(t, store, dir)
 }
 
 // TestScriptDigests checks that each pinned digest runScript sends with EVALSHA
@@ -737,9 +723,15 @@ func (h *afterCommand) ProcessPipelineHook(next redis.ProcessPipelineHook) redis
 	}
 }
 
-// Another filer creates the path while DeleteEntry is between dropping the value
-// and unlisting the name. The create found the name listed and added none.
+// Another filer creates the path while DeleteEntry or DeleteEntryIf is between dropping
+// the value and unlisting the name. The create found the name listed and added none.
 func TestDeleteEntryKeepsTheNameOfARecreatedEntry(t *testing.T) {
+	for _, conditional := range []bool{false, true} {
+		t.Run(fmt.Sprintf("conditional %v", conditional), func(t *testing.T) { testKeepsTheNameOfARecreatedEntry(t, conditional) })
+	}
+}
+
+func testKeepsTheNameOfARecreatedEntry(t *testing.T, conditional bool) {
 	for _, tc := range []struct {
 		name     string
 		recreate bool
@@ -758,7 +750,14 @@ func TestDeleteEntryKeepsTheNameOfARecreatedEntry(t *testing.T) {
 			store, dir := newTestStore(t, "")
 			path := dir.Child("file")
 			insertTestEntry(t, store, path, 0)
-			store.Client.AddHook(&afterCommand{failingCommands: failingCommands{name: "del"}, do: func(func() error) error {
+			deletes := "del"
+			if conditional {
+				deletes = "evalsha"
+				if err := store.Client.ScriptLoad(context.Background(), deleteIfUnchangedScript).Err(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			store.Client.AddHook(&afterCommand{failingCommands: failingCommands{name: deletes}, do: func(func() error) error {
 				if tc.recreate {
 					insertTestEntry(t, store, path, 0)
 				}
@@ -768,7 +767,11 @@ func TestDeleteEntryKeepsTheNameOfARecreatedEntry(t *testing.T) {
 				store.Client.AddHook(&afterCommand{failingCommands: failingCommands{name: "zrem"}, do: tc.removal})
 			}
 
-			if err := store.DeleteEntry(context.Background(), path); (err != nil) != tc.wantErr {
+			if conditional {
+				if gone, err := store.DeleteEntryIf(context.Background(), path, func(*filer.Entry) bool { return true }); err != nil || !gone {
+					t.Fatalf("DeleteEntryIf: gone %v, %v", gone, err)
+				}
+			} else if err := store.DeleteEntry(context.Background(), path); (err != nil) != tc.wantErr {
 				t.Fatalf("DeleteEntry: %v", err)
 			}
 
@@ -1020,5 +1023,28 @@ func TestUpdateEntryWithANegativeTtl(t *testing.T) {
 	}
 	if ttl, err := store.Client.TTL(ctx, store.getKey(string(path))).Result(); err != nil || ttl != -1 {
 		t.Fatalf("TTL = %v, %v; want none", ttl, err)
+	}
+}
+
+// Another filer renames the file after the update read it.
+func TestUpdateOnlyDoesNotStoreARenamedEntryAgain(t *testing.T) {
+	store, dir := newTestStore(t, "")
+	path := dir.Child("renamed")
+	entry := &filer.Entry{FullPath: path, Attr: filer.Attr{Crtime: time.Now(), Mode: 0644}}
+	ctx := filer.WithUpdateOnly(context.Background())
+	if err := store.InsertEntry(ctx, entry); err != nil {
+		t.Fatalf("InsertEntry: %v", err)
+	}
+	if err := store.UpdateEntry(ctx, entry); err != nil {
+		t.Fatalf("UpdateEntry of an entry that is there: %v", err)
+	}
+	if err := store.DeleteEntry(ctx, path); err != nil {
+		t.Fatalf("DeleteEntry: %v", err)
+	}
+	if err := store.UpdateEntry(ctx, entry); err != filer_pb.ErrNotFound {
+		t.Errorf("UpdateEntry: %v, want %v", err, filer_pb.ErrNotFound)
+	}
+	if _, err := store.FindEntry(ctx, path); err != filer_pb.ErrNotFound {
+		t.Errorf("FindEntry: %v, want %v", err, filer_pb.ErrNotFound)
 	}
 }

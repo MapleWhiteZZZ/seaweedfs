@@ -22,6 +22,15 @@ func (ma *MetaAggregator) TrackPeerForTesting(peer pb.ServerAddress) {
 	ma.initPeerWatermark(peer)
 }
 
+// LosePeerForTesting stands in for a tracked peer that could not be reached for so long
+// that nothing waits for it any more. Test support only.
+func (ma *MetaAggregator) LosePeerForTesting(peer pb.ServerAddress) {
+	ma.peerWatermarksLock.Lock()
+	defer ma.peerWatermarksLock.Unlock()
+	ma.peerRemovedAtNs[peer] = time.Now().UnixNano() - int64(peerWatermarkRemovalGrace) - 1
+	ma.dropExpiredRemovedPeersLocked()
+}
+
 // StartPeerForTesting is TrackPeerForTesting for a peer first followed from
 // startFrom, as OnPeerUpdate records it. Test support only.
 func (ma *MetaAggregator) StartPeerForTesting(peer pb.ServerAddress, startFrom time.Time) {
@@ -35,6 +44,15 @@ func (ma *MetaAggregator) StartPeerForTesting(peer pb.ServerAddress, startFrom t
 func (ma *MetaAggregator) ReportPeerWatermarksForTesting(peer pb.ServerAddress, deliveredTsNs, flushedTsNs int64) {
 	ma.advancePeerWatermark(peer, deliveredTsNs)
 	ma.advancePeerFlushWatermark(peer, flushedTsNs)
+}
+
+// ReportPeerReplayedForTesting stands in for a claim of peer that its changes
+// stamped up to tsNs are all sent, once they are replayed here. Test support only.
+func (ma *MetaAggregator) ReportPeerReplayedForTesting(peer pb.ServerAddress, tsNs int64) {
+	ma.peerChansLock.Lock()
+	stopChan := ma.peerChans[peer]
+	ma.peerChansLock.Unlock()
+	ma.notePeerReplayed(peer, stopChan, tsNs)
 }
 
 // NotePeerStoreForTesting records whether a tracked peer runs on this filer's

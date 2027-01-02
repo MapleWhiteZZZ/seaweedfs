@@ -149,6 +149,20 @@ sw-block ops generate-helm-values \
   --csi-image ghcr.io/seaweedfs/seaweed-block-csi:$TAG
 ```
 
+The largest volume that a node takes is 1 GiB. A larger PVC is Bound, but its
+volume gets no replica and its pod does not start. For another size add, for
+example, `--pool-size 100GiB` with a release that has the flag `--pool-size`.
+With an older one set `totalBytes` and `freeBytes`, in bytes, of each of
+`blockNodes` in `values.day1.yaml`. The size is not checked against the disk.
+
+blockmaster reads `blockNodes` only at its start. Before a later change, check on
+blockmaster's node that the directory of `blockmaster.stateHostPath` is there and
+holds the state of this blockmaster. Then run `helm upgrade`, with that path and
+`blockmaster.nodeSelector` as they are now, and restart blockmaster yourself; the upgrade does that only when it also changes something
+else of blockmaster. With an empty `blockmaster.stateHostPath` a restart loses
+the volumes. The [chart's README](../charts/seaweed-block/README.md)
+has the command.
+
 From v1.3.0 on you can leave out `--image` and `--csi-image`: the chart then starts the images of its own release.
 
 Use the images of the same release as the checkout: the chart passes flags
@@ -371,10 +385,13 @@ http://127.0.0.1:9334/
 The dashboard is read-only. It has no promote, repair, rebuild, delete,
 failback, backup, restore, or cleanup controls.
 
-To generate live evidence from blockmaster:
+To generate live evidence from blockmaster, forward its port to this machine.
+`kube-system` is the namespace of the stack; put yours there if it is another.
+`29333` is any free port of this machine, and the commands below use it. Do not
+take 9333: on the node where blockmaster runs, that port is taken.
 
 ```bash
-kubectl -n kube-system port-forward deploy/sw-blockmaster 9333:9333
+kubectl -n kube-system port-forward --address 127.0.0.1 deploy/sw-blockmaster 29333:9333
 ```
 
 In another terminal:
@@ -383,9 +400,9 @@ In another terminal:
 MASTER_TLS=(--master-tls-cert "$HOME/.sw-block-alpha-tls/operator-status.crt"
             --master-tls-key "$HOME/.sw-block-alpha-tls/operator-status.key"
             --master-ca "$HOME/.sw-block-alpha-tls/ca.crt")
-sw-block ops cluster --master-api 127.0.0.1:9333 "${MASTER_TLS[@]}"
-sw-block ops report --master-api 127.0.0.1:9333 "${MASTER_TLS[@]}" --out /tmp/sw-block-report
-sw-block ops dashboard --master-api 127.0.0.1:9333 "${MASTER_TLS[@]}" --listen 127.0.0.1:9334
+sw-block ops cluster --master-api 127.0.0.1:29333 "${MASTER_TLS[@]}"
+sw-block ops report --master-api 127.0.0.1:29333 "${MASTER_TLS[@]}" --out /tmp/sw-block-report
+sw-block ops dashboard --master-api 127.0.0.1:29333 "${MASTER_TLS[@]}" --listen 127.0.0.1:9334
 ```
 
 These read-only commands use the viewer certificate issued for `operator-status`

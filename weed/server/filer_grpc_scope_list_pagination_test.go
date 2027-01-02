@@ -3,7 +3,6 @@ package weed_server
 import (
 	"errors"
 	"io"
-	"net"
 	"testing"
 	"time"
 
@@ -30,10 +29,7 @@ func TestScopeListEntriesHidesFilerConfBeforePagination(t *testing.T) {
 		signingKey: func() security.SigningKey { return security.SigningKey(scopeTestKey) },
 	}, fs)
 
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	listener := listenLocal(t)
 	server := grpc.NewServer(fs.grpcScope.ServerOptions()...)
 	filer_pb.RegisterSeaweedFilerServer(server, fs)
 	go func() { _ = server.Serve(listener) }()

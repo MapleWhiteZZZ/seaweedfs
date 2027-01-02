@@ -109,8 +109,7 @@ func newShardTestFilerOn(t *testing.T, master pb.ServerAddress, store filer.File
 	t.Cleanup(cancel)
 	fs.masterCtx, fs.masterCancel = ctx, cancel
 	go fs.filer.MasterClient.KeepConnectedToMaster(ctx)
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
+	listener := listenLocal(t)
 	fs.option = &FilerOption{Masters: pb.NewServiceDiscoveryFromMap(map[string]pb.ServerAddress{"m": master}), Host: pb.NewServerAddressWithGrpcPort("127.0.0.1:1", listener.Addr().(*net.TCPAddr).Port)}
 	server := grpc.NewServer(fs.GrpcBucketServerOptions()...)
 	filer_pb.RegisterSeaweedFilerServer(server, fs)
@@ -383,16 +382,11 @@ func (f *linkRecordFiler) KvGet(ctx context.Context, _ *filer_pb.KvGetRequest) (
 }
 
 func TestLinkRecordFromAnOwnerWhileAnotherIsDown(t *testing.T) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
+	listener := listenLocal(t)
 	server := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(server, &linkRecordFiler{value: []byte("record")})
 	go server.Serve(listener)
 	defer server.Stop()
-	dead, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	deadPort := dead.Addr().(*net.TCPAddr).Port
-	dead.Close()
 
 	limit := notWriteOwnerRetryLimit
 	notWriteOwnerRetryLimit = 500 * time.Millisecond
@@ -403,7 +397,7 @@ func TestLinkRecordFromAnOwnerWhileAnotherIsDown(t *testing.T) {
 	fs.bucketShards.version, fs.bucketShards.leaseEnd = 1, time.Now().Add(time.Minute)
 	fs.bucketShards.shards = map[string]*master_pb.BucketShard{
 		"b": {Bucket: "b", Version: 1, Owner: string(pb.NewServerAddressWithGrpcPort("127.0.0.1:2", listener.Addr().(*net.TCPAddr).Port))},
-		"c": {Bucket: "c", Version: 1, Owner: string(pb.NewServerAddressWithGrpcPort("127.0.0.1:3", deadPort))},
+		"c": {Bucket: "c", Version: 1, Owner: string(pb.NewServerAddressWithGrpcPort("127.0.0.1:3", refusedPort))},
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -439,8 +433,7 @@ func (metadataFiler) ListEntries(_ *filer_pb.ListEntriesRequest, stream filer_pb
 }
 
 func TestForwardedStreamKeepsItsMetadata(t *testing.T) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
+	listener := listenLocal(t)
 	server := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(server, metadataFiler{})
 	go server.Serve(listener)
@@ -472,8 +465,7 @@ func TestForwardedStreamKeepsItsMetadata(t *testing.T) {
 // The token of a scoped caller, or of an HTTP one, may not allow these calls.
 func TestOwnerIsAskedAsAFiler(t *testing.T) {
 	owner := &linkRecordFiler{value: []byte("record")}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
+	listener := listenLocal(t)
 	server := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(server, owner)
 	go server.Serve(listener)
@@ -488,7 +480,7 @@ func TestOwnerIsAskedAsAFiler(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	ctx = metadata.NewIncomingContext(ctx, metadata.Pairs("authorization", "Bearer caller"))
-	_, err = fs.scopeFindEntry(ctx, "/buckets/b")
+	_, err := fs.scopeFindEntry(ctx, "/buckets/b")
 	require.NoError(t, err)
 	_, err = fs.scopeKvGet(ctx, filer.NewHardLinkId())
 	require.NoError(t, err)
@@ -502,17 +494,17 @@ func TestOwnerIsAskedAsAFiler(t *testing.T) {
 func TestLinkRecordWhileItsBucketMoves(t *testing.T) {
 	master := &shardMaster{leaseMs: 10_000}
 	address := startFakeMasterServerForLeaderLookup(t, master)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
 	id := filer.NewHardLinkId()
 	var filers []*FilerServer
 	for i, record := range []string{"", "old", "new"} {
 		fs := newShardTestFilerOn(t, address, newLevelDB3Store(t))
 		fs.option.Host = pb.ServerAddress(strings.Replace(string(fs.option.Host), ":1.", fmt.Sprintf(":%d.", i+1), 1))
-		require.NoError(t, fs.filer.Store.KvPut(filer.WithKvPath(ctx, "/buckets/b/f"), id, []byte(record+"record")))
-		require.NoError(t, fs.filer.Store.KvPut(filer.WithKvPath(ctx, "/buckets/b/f"), filer.LinkPathsKey(id), []byte(record+"paths")))
+		require.NoError(t, fs.filer.Store.KvPut(filer.WithKvPath(t.Context(), "/buckets/b/f"), id, []byte(record+"record")))
+		require.NoError(t, fs.filer.Store.KvPut(filer.WithKvPath(t.Context(), "/buckets/b/f"), filer.LinkPathsKey(id), []byte(record+"paths")))
 		filers = append(filers, fs)
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 	asked, old, next := filers[0], filers[1], filers[2]
 	master.set(1, old.option.Host, 10_000)
 	require.NoError(t, asked.renewBucketLease(ctx))
@@ -584,12 +576,8 @@ func serveFiler(t *testing.T, listener net.Listener, service filer_pb.SeaweedFil
 // A request can need the owner of another bucket than its own, or that of one
 // it learns of only later.
 func TestNestedCallsWaitForTheNextOwner(t *testing.T) {
-	dead, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	gone := pb.NewServerAddressWithGrpcPort("127.0.0.1:3", dead.Addr().(*net.TCPAddr).Port)
-	dead.Close()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
+	gone := pb.NewServerAddressWithGrpcPort("127.0.0.1:3", refusedPort)
+	listener := listenLocal(t)
 	next := serveFiler(t, listener, &linkRecordFiler{value: []byte("record")})
 
 	link := filer.NewHardLinkId()
@@ -698,8 +686,7 @@ func TestLostAnswersAreNotAskedForAgain(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			listener, err := net.Listen("tcp", "127.0.0.1:0")
-			require.NoError(t, err)
+			listener := listenLocal(t)
 			owner := &droppingFiler{Listener: listener, conns: make(chan net.Conn, 100)}
 			address := serveFiler(t, owner, owner)
 			if name == "HTTP" {

@@ -22,6 +22,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
+	"github.com/seaweedfs/seaweedfs/weed/storage/idx"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/storage/volume_info"
@@ -123,8 +124,9 @@ func (vs *VolumeServer) VolumeEcShardsGenerate(ctx context.Context, req *volume_
 	// harmless (the extra data is simply not indexed).
 	//
 	// The .ecx is staged and renamed into place only after the shards are
-	// synced: the loader drops shards that have no .ecx while the .dat is
-	// still there, so a crash mid-encode never leaves a mountable set.
+	// synced and the .vif has their layout: the loader drops shards that have
+	// no .ecx while the .dat is still there, so a crash mid-encode never
+	// leaves a mountable set.
 	if err := erasure_coding.WriteSortedFileFromIdx(v.IndexFileName(), ".ecx.tmp"); err != nil {
 		return nil, fmt.Errorf("WriteSortedFileFromIdx %s: %v", v.IndexFileName(), err)
 	}
@@ -133,12 +135,6 @@ func (vs *VolumeServer) VolumeEcShardsGenerate(ctx context.Context, req *volume_
 	ecBitrot, err := erasure_coding.WriteEcFiles(baseFileName, ecCtx)
 	if err != nil {
 		return nil, fmt.Errorf("WriteEcFiles %s: %v", baseFileName, err)
-	}
-	if err := os.Rename(stagedEcxFileName, v.IndexFileName()+".ecx"); err != nil {
-		return nil, fmt.Errorf("publish %s.ecx: %v", v.IndexFileName(), err)
-	}
-	if err := util.FsyncDir(filepath.Dir(v.IndexFileName())); err != nil {
-		return nil, fmt.Errorf("sync dir of %s.ecx: %v", v.IndexFileName(), err)
 	}
 	// Persist the generation-0 bitrot checksum sidecar (<base>.ecsum) alongside
 	// the shards so it travels with them during distribution (copy_ecsum_file).
@@ -185,6 +181,13 @@ func (vs *VolumeServer) VolumeEcShardsGenerate(ctx context.Context, req *volume_
 		// config is already on disk, so do not clean up the generated
 		// shard files; a restart will find them and the matching metadata.
 		glog.Warningf("SaveVolumeInfo %s saved but not crash-durable: %v", baseFileName, err)
+	}
+
+	if err := os.Rename(stagedEcxFileName, v.IndexFileName()+".ecx"); err != nil {
+		return nil, fmt.Errorf("publish %s.ecx: %v", v.IndexFileName(), err)
+	}
+	if err := util.FsyncDir(filepath.Dir(v.IndexFileName())); err != nil {
+		return nil, fmt.Errorf("sync dir of %s.ecx: %v", v.IndexFileName(), err)
 	}
 
 	shouldCleanup = false
@@ -668,6 +671,9 @@ func (vs *VolumeServer) VolumeEcShardsCopy(ctx context.Context, req *volume_serv
 		}
 
 		if stagedEcx != "" {
+			if err := vs.keepEcxDeletes(needle.VolumeId(req.VolumeId), stagedEcx); err != nil {
+				return fmt.Errorf("VolumeEcShardsCopy volume %d: keep the deletes of this server: %w", req.VolumeId, err)
+			}
 			created.track(ecxPath)
 			if err := commitStagedEcx(stagedEcx, ecxPath); err != nil {
 				return fmt.Errorf("VolumeEcShardsCopy volume %d: commit copied .ecx %s: %w", req.VolumeId, ecxPath, err)
@@ -816,6 +822,69 @@ func (vs *VolumeServer) stageEcCopyFile(client volume_server_pb.VolumeServerClie
 		return "", nil
 	}
 	return staging, nil
+}
+
+// keepEcxDeletes marks the needles in a staged index that the mounted indexes of
+// this server have as deleted. A rebuild moves the deletes of a journal into the
+// index beside it, so the source may not have them.
+func (vs *VolumeServer) keepEcxDeletes(vid needle.VolumeId, staged string) error {
+	type deletedNeedle struct {
+		key    types.NeedleId
+		offset types.Offset
+	}
+	deleted := make(map[deletedNeedle]struct{})
+	visited := make(map[string]struct{})
+	for _, location := range vs.store.Locations {
+		ev, mounted := location.FindEcVolume(vid)
+		if !mounted || location.IsUnavailable() {
+			continue
+		}
+		ecxPath := ev.EcIndexBaseFileName() + ".ecx"
+		if _, found := visited[ecxPath]; found {
+			continue
+		}
+		ecxFile, err := os.Open(ecxPath)
+		if err == nil {
+			err = idx.WalkIndexFile(ecxFile, 0, func(key types.NeedleId, offset types.Offset, size types.Size) error {
+				if size.IsDeleted() {
+					deleted[deletedNeedle{key, offset}] = struct{}{}
+				}
+				return nil
+			})
+			ecxFile.Close()
+		}
+		if err != nil {
+			// A failed disk must not keep the others from taking shards.
+			if _, _, quarantined := ev.GetIoErrorState(); quarantined {
+				glog.Warningf("ec volume %d: skip the deletes of quarantined %s: %v", vid, ecxPath, err)
+				continue
+			}
+			return fmt.Errorf("read %s: %w", ecxPath, err)
+		}
+		visited[ecxPath] = struct{}{}
+	}
+	if len(deleted) == 0 {
+		return nil
+	}
+
+	stagedFile, err := os.OpenFile(staged, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	defer stagedFile.Close()
+	var entry int64
+	if err := idx.WalkIndexFile(stagedFile, 0, func(key types.NeedleId, offset types.Offset, size types.Size) error {
+		position := entry
+		entry += types.NeedleMapEntrySize
+		// At another offset it is not the needle that was deleted.
+		if _, found := deleted[deletedNeedle{key, offset}]; !found || size.IsDeleted() {
+			return nil
+		}
+		return erasure_coding.MarkNeedleDeleted(stagedFile, position)
+	}); err != nil {
+		return err
+	}
+	return stagedFile.Sync()
 }
 
 // commitStagedEcx installs a staged index at ecxPath. An index already there
@@ -1513,7 +1582,11 @@ func (vs *VolumeServer) VolumeEcBlobDelete(ctx context.Context, req *volume_serv
 	// server resolves the volume through the first runtime, so it records
 	// last: a failure on any other leaves it live and the retry fans out again.
 	var pending []*erasure_coding.EcVolume
-	for i, localEcVolume := range vs.store.FindAllEcVolumes(needle.VolumeId(req.VolumeId)) {
+	localEcVolumes := vs.store.FindAllEcVolumes(needle.VolumeId(req.VolumeId))
+	if len(localEcVolumes) == 0 {
+		return nil, status.Errorf(codes.NotFound, "ec volume %d not found", req.VolumeId)
+	}
+	for i, localEcVolume := range localEcVolumes {
 		live, err := isLiveInLocalEcVolume(localEcVolume, req, i > 0)
 		if err != nil {
 			return nil, err

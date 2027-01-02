@@ -195,10 +195,7 @@ type committingFiler struct {
 
 func startCommittingFiler(t *testing.T, store *renameTestStore, owner *committingFiler) *committingFiler {
 	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	lis := listenLocal(t)
 	f := &committingFiler{addr: pb.NewServerAddressWithGrpcPort(lis.Addr().String(), lis.Addr().(*net.TCPAddr).Port), store: store, owner: owner}
 	pb.InvalidateGrpcConnection(f.addr.ToGrpcAddress())
 	srv := grpc.NewServer()

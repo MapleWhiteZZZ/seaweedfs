@@ -1088,7 +1088,7 @@ var (
 			Namespace: Namespace,
 			Subsystem: subsystemS3,
 			Name:      "notification_skipped_records_total",
-			Help:      "Bucket event records a forwarder skipped because they cannot be decoded or rendered.",
+			Help:      "Bucket event records a forwarder skipped because they cannot be decoded or rendered, or the destination refuses them for their size or their content.",
 		}, []string{"target", "reason"})
 
 	S3NotificationLagGauge = prometheus.NewGaugeVec(
@@ -1184,7 +1184,7 @@ var (
 			Subsystem: subsystemS3Lifecycle,
 			Name:      "cursor_min_ts_ns",
 			Help:      "Per-shard min cursor timestamp in nanoseconds since epoch (lag = now - min).",
-		}, []string{"shard"})
+		}, []string{"filer_group", "shard"})
 
 	S3LifecycleEventCounter = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
@@ -1266,19 +1266,19 @@ var (
 			Subsystem: subsystemS3Lifecycle,
 			Name:      "daily_run_last_walked_ns",
 			Help:      "Per-shard timestamp (UnixNano) of the most recent successful walker fire. 0 means the shard hasn't completed a walk yet.",
-		}, []string{"shard"})
+		}, []string{"filer_group", "shard"})
 
 	// S3LifecycleDailyRunLastFullPassTimestampSeconds is when the last
 	// lifecycle pass that covered every shard and every lifecycle policy
 	// without an error finished. Partial, failed and cancelled passes leave
 	// it alone, unlike the per-shard cursor and walk gauges.
-	S3LifecycleDailyRunLastFullPassTimestampSeconds = prometheus.NewGauge(
+	S3LifecycleDailyRunLastFullPassTimestampSeconds = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: Namespace,
 			Subsystem: subsystemS3Lifecycle,
 			Name:      "daily_run_last_full_pass_timestamp_seconds",
 			Help:      "Unix time the last fully successful lifecycle pass finished. 0 means none is known yet.",
-		})
+		}, []string{"filer_group"})
 
 	AdminMaintenanceTasksByStatus = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{

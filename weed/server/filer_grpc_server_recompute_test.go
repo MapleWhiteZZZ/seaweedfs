@@ -2,9 +2,11 @@ package weed_server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -69,6 +71,39 @@ func TestRecomputeLatestEmitsPointerUpdateEvent(t *testing.T) {
 	}
 	if e.notification.OldEntry != nil && len(e.notification.OldEntry.Extended["latest-vid"]) != 0 {
 		t.Fatalf("event old entry already had pointer: %+v", e.notification.OldEntry)
+	}
+}
+
+// The name of the prior latest version is that of a child of the scanned folder.
+func TestRecomputeLatestDemotesOnlyChildren(t *testing.T) {
+	const dir, other = "/buckets/b/obj.versions", "/buckets/b/other.versions/v_1"
+	const key = s3_constants.ExtLatestVersionFileNameKey
+	store := newRenameTestStore()
+	store.entries[dir] = newDirectoryEntry(dir, 10)
+	store.entries[dir].Extended = map[string][]byte{key: []byte("../other.versions/v_1")}
+	const newest = "v_19000000000000000000000000000001"
+	store.entries[dir+"/"+newest] = newFileEntry(dir+"/"+newest, 11)
+	store.entries[other] = newFileEntry(other, 12)
+	swapNotificationQueue(t, &captureQueue{})
+	server := &FilerServer{filer: newRenameTestFiler(t, store)}
+
+	_, _, err := server.latestVersionedConditionEntry(t.Context(), dir)
+	if !errors.Is(err, errNoLatestVersionPointer) {
+		t.Errorf("latestVersionedConditionEntry: %v, want no pointer", err)
+	}
+	if _, err := server.applyObjectMutation(t.Context(), &filer_pb.ObjectMutation{
+		Type:      filer_pb.ObjectMutation_RECOMPUTE_LATEST,
+		Directory: "/buckets/b",
+		Name:      "obj.versions",
+		Recompute: &filer_pb.Recompute{ScanDir: dir, NameToKey: key, DemoteKey: "noncurrent-since", DemoteValue: []byte("999")},
+	}, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(findTestEntry(t, store, dir).Extended[key]); got != newest {
+		t.Errorf("pointer = %q, want %q", got, newest)
+	}
+	if got := findTestEntry(t, store, other).Extended["noncurrent-since"]; got != nil {
+		t.Errorf("%s was stamped %q", other, got)
 	}
 }
 
@@ -784,6 +819,111 @@ func TestRecomputeLatestPassesOverObjectsOfOtherKeys(t *testing.T) {
 			}
 			if got := string(findTestEntry(t, store, dir).Extended[key]); got != tc.want {
 				t.Fatalf("latest = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// A delete of a version leaves the others alone, so it does not read them either: whether the
+// folder is empty is told by one entry, and the latest version by two if the first one goes.
+func TestDeleteOfAVersionDoesNotReadTheOthers(t *testing.T) {
+	const dir = "/buckets/b/obj.versions"
+	const key = s3_constants.ExtLatestVersionFileNameKey
+	store := &versionListStore{renameTestStore: newRenameTestStore()}
+	store.entries["/buckets/b"], store.entries[dir] = newDirectoryEntry("/buckets/b", 9), newDirectoryEntry(dir, 10)
+	var names []string // from the newest on
+	for i := range 12 {
+		names = append(names, fmt.Sprintf("v_68%030x", i))
+		store.entries[dir+"/"+names[i]] = newFileEntry(dir+"/"+names[i], uint64(i+11))
+	}
+	store.entries[dir].Extended = map[string][]byte{key: []byte(names[0])}
+	swapNotificationQueue(t, &captureQueue{})
+	server := &FilerServer{filer: newRenameTestFiler(t, store), option: &FilerOption{}, entryLockTable: util.NewLockTable[util.FullPath]()}
+	listed := func(what string, want ...int64) {
+		t.Helper()
+		if !slices.Equal(store.limits, want) {
+			t.Errorf("%s: listed up to %v entries, want %v", what, store.limits, want)
+		}
+		store.limits = nil
+	}
+
+	if resp, err := server.DeleteEntry(t.Context(), &filer_pb.DeleteEntryRequest{Directory: "/buckets/b", Name: "obj.versions"}); err != nil || !filer.IsNonEmptyFolderError(errors.New(resp.Error)) {
+		t.Fatalf("delete of the folder: %v, %v", resp, err)
+	}
+	listed("delete of the folder", 2)
+
+	remove := func(name, latest string) {
+		t.Helper()
+		resp, err := server.ObjectTransaction(t.Context(), &filer_pb.ObjectTransactionRequest{LockKey: "/buckets/b/obj", Mutations: []*filer_pb.ObjectMutation{
+			{Type: filer_pb.ObjectMutation_RECOMPUTE_LATEST, Directory: "/buckets/b", Name: "obj.versions", Recompute: &filer_pb.Recompute{
+				ScanDir: dir, NameToKey: key, ExcludeName: name, OnlyIfCurrentName: name,
+			}},
+			{Type: filer_pb.ObjectMutation_DELETE, Directory: dir, Name: name, IsDeleteData: true, RemoveEmptyParent: true},
+		}})
+		if err != nil || resp.Error != "" {
+			t.Fatalf("delete %s: %v, %v", name, resp, err)
+		}
+		if folder := store.entries[dir]; latest == "" && folder != nil {
+			t.Fatal("the empty folder stays")
+		} else if latest != "" && string(folder.Extended[key]) != latest {
+			t.Errorf("without %s the latest version is %s, want %s", name, folder.Extended[key], latest)
+		}
+	}
+	remove(names[5], names[0])
+	listed("delete of an older version", 2)
+	remove(names[0], names[1])
+	listed("delete of the latest version", 2, 2)
+	store.entries[dir+"/0"] = newDirectoryEntry(dir+"/0", 40) // sorts before the versions
+	remove(names[1], names[2])
+	listed("delete of the latest version behind something else", 2, math.MaxInt32-1, 2)
+	delete(store.entries, dir+"/0")
+	for i, name := range names[6:] {
+		remove(name, names[2])
+		store.limits = nil
+		if i == 0 && store.entries[dir+"/"+name] != nil {
+			t.Errorf("%s is still there", name)
+		}
+	}
+	remove(names[4], names[2])
+	remove(names[3], names[2])
+	store.limits = nil
+	remove(names[2], "")
+	listed("delete of the only version", 2, 2, filer.PaginationSize) // the last one is for what came into it meanwhile
+}
+
+// SQL stores and Cassandra hand over one entry more than they are asked for.
+type oneMoreStore struct {
+	*renameTestStore
+}
+
+func (s *oneMoreStore) ListDirectoryPrefixedEntries(ctx context.Context, dir util.FullPath, start string, inclusive bool, limit int64, prefix string, each filer.ListEachEntryFunc) (string, error) {
+	return s.renameTestStore.ListDirectoryPrefixedEntries(ctx, dir, start, inclusive, limit+1, prefix, each)
+}
+
+// The older version id format sorts from the oldest on, so the latest version is behind the others.
+func TestDeleteOfTheLatestVersionInTheOlderFormat(t *testing.T) {
+	const dir = "/buckets/b/obj.versions"
+	const key = s3_constants.ExtLatestVersionFileNameKey
+	rename := newRenameTestStore()
+	for name, store := range map[string]filer.FilerStore{"exact": rename, "one more": &oneMoreStore{rename}} {
+		t.Run(name, func(t *testing.T) {
+			var names []string // from the oldest on
+			for i := range 8 {
+				names = append(names, fmt.Sprintf("v_17%030x", i))
+				rename.entries[dir+"/"+names[i]] = newFileEntry(dir+"/"+names[i], uint64(i+11))
+			}
+			rename.entries[dir] = newDirectoryEntry(dir, 10)
+			rename.entries[dir].Extended = map[string][]byte{key: []byte(names[7])}
+			swapNotificationQueue(t, &captureQueue{})
+			server := &FilerServer{filer: newRenameTestFiler(t, store)}
+			if _, err := server.applyObjectMutation(t.Context(), &filer_pb.ObjectMutation{
+				Type: filer_pb.ObjectMutation_RECOMPUTE_LATEST, Directory: "/buckets/b", Name: "obj.versions",
+				Recompute: &filer_pb.Recompute{ScanDir: dir, NameToKey: key, ExcludeName: names[7], OnlyIfCurrentName: names[7]},
+			}, false, nil); err != nil {
+				t.Fatal(err)
+			}
+			if got := string(findTestEntry(t, rename, dir).Extended[key]); got != names[6] {
+				t.Errorf("latest = %q, want %q", got, names[6])
 			}
 		})
 	}

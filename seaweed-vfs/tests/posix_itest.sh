@@ -65,6 +65,26 @@ echo "more" >>"$TD/copy.txt"
 [ "$(cat "$TD/copy.txt")" = "$(cat "$f"; echo more)" ] && pass "cp -p, then append" \
     || fail "cp -p, then append: $(cat "$TD/copy.txt" 2>&1)"
 
+# the size once the file is closed, when its times or mode were set after the last
+# write, as the File.Copy of .NET does
+got=$(python3 - "$TD" 2>&1 <<'PY'
+import os, sys
+for name, change in (("utime", lambda fd: os.utime(fd, (1, 1))), ("fchmod", lambda fd: os.fchmod(fd, 0o600))):
+    path = f"{sys.argv[1]}/sized_{name}"
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o644)
+    for _ in range(100):
+        os.write(fd, bytes(81920))
+    change(fd)
+    sizes = [os.fstat(fd).st_size]
+    os.close(fd)
+    sizes.append(os.stat(path).st_size)
+    if sizes != [8192000] * 2:
+        sys.exit(f"{name}: {sizes}, want 8192000")
+PY
+)
+[ $? -eq 0 ] && pass "size after a write, then utime or fchmod" \
+    || fail "size after a write, then utime or fchmod: ${got##*$'\n'}"
+
 # stat / size
 sz=$(stat -c %s "$f" 2>/dev/null) && [ "$sz" -gt 0 ] \
     && pass "stat size ($sz bytes)" || fail "stat size"
@@ -103,6 +123,16 @@ if mkdir "$d" 2>/dev/null; then
 else
     fail "mkdir"
 fi
+
+# fsync of a directory, as databases do after they add or rename a file
+got=$(python3 - "$TD" 2>&1 <<'PY'
+import os, sys
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY)
+os.fsync(fd)
+os.fdatasync(fd)
+PY
+)
+[ $? -eq 0 ] && pass "fsync of a directory" || fail "fsync of a directory: ${got##*$'\n'}"
 
 # unlink
 u="$TD/gone.txt"
@@ -264,6 +294,78 @@ elif unsupported "$err"; then
 else
     fail "mkfifo: $err"
 fi
+
+# ---- a folder with the set-group-ID bit -----------------------------------
+got=$(python3 - "$TD/team" "$(stat -f -c %T "$TD")" <<'PY' 2>&1
+import os, stat, sys, time
+top, root = sys.argv[1], os.geteuid() == 0
+others = [1] if root else [g for g in os.getgroups() if g != os.getegid()]
+if not others:
+    sys.exit("skip: needs a second group")
+os.umask(0o022)
+os.mkdir(top)
+os.chown(top, -1, others[0])
+os.chmod(top, 0o2777)
+os.chdir(top)
+
+def create(name, mode=0o644):
+    os.close(os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode))
+
+def check(name):
+    st = os.lstat(name)
+    if st.st_gid != others[0] or stat.S_ISDIR(st.st_mode) != bool(st.st_mode & stat.S_ISGID):
+        print(name, "has group", st.st_gid, "and mode", oct(st.st_mode))
+
+create("file")
+os.mkdir("dir")
+os.mkdir("dir/dir")
+os.symlink("file", "link")
+os.mkfifo("fifo")
+names = ["file", "dir", "dir/dir", "link", "fifo"]
+for name in names:
+    check(name)
+time.sleep(1.5)  # past the attribute caches
+for name in names:
+    check(name)
+
+def program(name, gid, groups):  # "denied" if the mount is not for other users
+    pid = os.fork()
+    if pid == 0:
+        os.setgroups(groups)
+        os.setgid(gid)
+        os.setuid(12345)
+        try:
+            create(name + ".plain")
+        except PermissionError:
+            os._exit(3)
+        try:
+            create(name, 0o2755)
+        except OSError as e:
+            print(name, e, flush=True)
+        os._exit(0)
+    if os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 3:
+        return "denied"
+    return os.path.exists(name) and bool(os.stat(name).st_mode & stat.S_ISGID)
+
+if root:
+    got = program("outsider", 12345, []), program("member", others[0], [])
+    if sys.argv[2] != "nfs":  # its server may look up the other groups itself (manage-gids)
+        got += (program("other", 12345, others),)
+    if set(got) == {"denied"}:
+        print("denied")
+    elif got[0] is not False or not all(each is True for each in got[1:]):
+        print("set-group-ID programs of an outsider and of members:", *got)
+PY
+)
+case "$got" in
+    "") pass "a set-group-ID folder passes on its group" ;;
+    denied)
+        pass "a set-group-ID folder passes on its group"
+        skip "set-group-ID programs in it" "the mount is not for other users"
+        ;;
+    skip*) skip "set-group-ID folder" "$got" ;;
+    *) fail "a set-group-ID folder passes on its group: $got" ;;
+esac
 
 # ---- statfs (probe) -------------------------------------------------------
 err=$(df -P "$MNT" 2>&1)

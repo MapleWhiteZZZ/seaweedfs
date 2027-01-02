@@ -95,10 +95,7 @@ func newAppendRaceFilers(t *testing.T) (owner, other *FilerServer, store *append
 		} else {
 			f.Store = filer.NewFilerStoreWrapper(ownerWrites)
 		}
-		lis, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatalf("listen: %v", err)
-		}
+		lis := listenLocal(t)
 		return &FilerServer{
 			filer:          f,
 			option:         &FilerOption{SaveToFilerLimit: 64, MaxMB: 1},
