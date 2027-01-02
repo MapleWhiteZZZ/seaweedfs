@@ -313,6 +313,7 @@ type Host struct {
 
 	frontendMu      sync.RWMutex
 	frontendTargets []*control.FrontendTarget
+	guestSources    map[string]func() int // by protocol
 	// recordBound reports whether the durable provider is bound to the
 	// volume's record by its own write (Block 1.2); set by SetRecordBound.
 	recordBound atomic.Pointer[func() bool]
@@ -976,10 +977,27 @@ func (h *Host) SetFrontendTargets(targets []*control.FrontendTarget) {
 	h.frontendTargets = cloneFrontendTargets(targets)
 }
 
+// SetGuestSource registers how many guests are connected now through the
+// frontend of this protocol ("iscsi", "nvme"), for the heartbeat.
+func (h *Host) SetGuestSource(protocol string, connected func() int) {
+	h.frontendMu.Lock()
+	defer h.frontendMu.Unlock()
+	if h.guestSources == nil {
+		h.guestSources = map[string]func() int{}
+	}
+	h.guestSources[protocol] = connected
+}
+
 func (h *Host) frontendTargetsSnapshot() []*control.FrontendTarget {
 	h.frontendMu.RLock()
 	defer h.frontendMu.RUnlock()
-	return cloneFrontendTargets(h.frontendTargets)
+	out := cloneFrontendTargets(h.frontendTargets)
+	for _, t := range out {
+		if connected := h.guestSources[t.Protocol]; connected != nil {
+			t.Guests = proto.Uint32(uint32(connected()))
+		}
+	}
+	return out
 }
 
 func cloneFrontendTargets(in []*control.FrontendTarget) []*control.FrontendTarget {
@@ -1633,6 +1651,9 @@ func (h *Host) applyFactAt(fact *control.AssignmentFact, expect uint64) {
 	h.adpt.OnAssignment(info)
 	h.log.Printf("blockvolume: volume %s adopted as PRIMARY at %s@%d (EV=%d) process=%q server=%q data=%q ctrl=%q",
 		h.cfg.VolumeID, info.ReplicaID, info.Epoch, info.EndpointVersion, h.cfg.ServerID, fact.ServerId, fact.DataAddr, fact.CtrlAddr)
+	if p, ok := rv.(interface{ ProbeBehind() }); ok && rv != nil {
+		p.ProbeBehind()
+	}
 	if h.cfg.ReadyMarker != nil && info.Epoch > 0 && h.readyOnce.CompareAndSwap(false, true) {
 		select {
 		case h.cfg.ReadyMarker <- info:
